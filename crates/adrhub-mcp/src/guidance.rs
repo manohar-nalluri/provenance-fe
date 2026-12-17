@@ -172,7 +172,10 @@ and its Rules. If the record cites a Spec, check the change against get_spec too
 3. Report each conflict with the ADR ID and the Rule or decision it breaks. A conflict is \
 resolved either by changing the code or by a new Decision Record that Supersedes the old \
 one, never by ignoring the record.
-4. Check that code implementing a decision cites its ADR ID in a comment, and that comments \
-citing a Superseded ID are updated to the latest record in its chain.
+4. Check that code implementing a decision cites its ADR ID in a comment. A comment citing a \
+Superseded ID is correct as written, because get_adr answers with the latest record in its chain: \
+never remove or rewrite it. Flag any change that removes a citation unless the same change cites \
+that ADR ID again in a file the record Affects, or the latest record in its chain no longer \
+Affects that file. That a record is Superseded is not a reason to drop its citation.
 5. Flag decisions the change makes that no Decision Record covers yet; record them as the \
 `authoring` guide describes.";
