@@ -1,0 +1,56 @@
+//! Tool errors: returned to the Agent as MCP tool errors (not protocol errors), each a plain
+//! sentence saying what to do next.
+
+use std::path::PathBuf;
+
+use rmcp::model::{CallToolResult, ContentBlock};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ToolError {
+    #[error(
+        "No repo path: pass `repo_path` (the absolute path of the repo you are working in), \
+         or connect from a client that advertises MCP roots."
+    )]
+    NoRepoPath,
+    #[error("The MCP root `{0}` is not a local folder. Pass `repo_path` explicitly.")]
+    RootNotAFolder(String),
+    #[error("`{}` does not exist. Pass the absolute path of the repo you are working in as `repo_path`.", .0.display())]
+    PathMissing(PathBuf),
+    #[error("`{}` is not inside a git repository. Pass the path of the repo you are working in as `repo_path`.", .0.display())]
+    NotGitRepo(PathBuf),
+    #[error(
+        "The repo at `{}` has no `origin` remote, so ADR Hub can't tell which Project it is. \
+         Ask the developer to add one (`git remote add origin <url>`).", .0.display()
+    )]
+    NoOrigin(PathBuf),
+    #[error(
+        "The `origin` remote `{0}` is not a recognisable git URL (expected `host/owner/repo` \
+         over SSH or HTTPS). Ask the developer to fix the remote."
+    )]
+    BadRemote(String),
+    #[error(
+        "Git `user.email` is not set for the repo at `{}`. Ask the developer to set it \
+         (`git config user.email you@example.com`).", .0.display()
+    )]
+    NoEmail(PathBuf),
+    #[error(
+        "Project `{0}` is not linked in ADR Hub yet. Ask the developer to open the ADR Hub app \
+         and link this repo, then try again."
+    )]
+    ProjectNotLinked(String),
+    #[error("git could not be run ({0}). Ask the developer to check that git is installed.")]
+    Git(String),
+    #[error(
+        "The Local DB could not be reached ({0}). Ask the developer to check that ADR Hub \
+         (or its MongoDB) is running."
+    )]
+    Db(#[from] mongodb::error::Error),
+}
+
+/// Turns a tool's outcome into what the Agent receives.
+pub fn respond(outcome: Result<String, ToolError>) -> CallToolResult {
+    match outcome {
+        Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+        Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
+    }
+}
