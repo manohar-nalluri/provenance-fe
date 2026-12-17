@@ -81,6 +81,10 @@ dependencies = [
 name = "adrhub-app"
 version = "0.1.0"
 dependencies = [
+ "adrhub-agent",
+ "adrhub-domain",
+ "adrhub-mcp",
+ "adrhub-store",
  "adrhub-sync-client",
  "async-channel",
  "base64 0.22.1",
@@ -91,6 +95,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror",
  "ureq",
  "url",

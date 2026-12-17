@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+adrhub-agent = { path = "../adrhub-agent" }
+adrhub-domain = { path = "../adrhub-domain" }
+adrhub-store = { path = "../adrhub-store" }
 adrhub-sync-client = { path = "../adrhub-sync-client" }
 async-channel = "2"
 base64 = "0.22"
@@ -17,3 +20,7 @@ sha2 = "0.10"
 thiserror = "2"
 ureq = { version = "3", features = ["json"] }
 url = "2"
+
+[dev-dependencies]
+adrhub-mcp = { path = "../adrhub-mcp" }
+tempfile = "3"

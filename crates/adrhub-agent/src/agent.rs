@@ -43,6 +43,12 @@ pub struct HookCommand {
     pub args: Vec<String>,
 }
 
+/// Supplies a note for the Agent when a Task resumes after waiting for Answers, e.g.
+/// which ADRs it had looked at changed in the meantime. Handed over with the Answers.
+pub trait ResumeNotice: Send + Sync {
+    fn notice(&self, task: &ConversationId, project: &Project) -> Option<String>;
+}
+
 /// The current time; replaced in tests.
 pub trait Clock: Send + Sync {
     fn now(&self) -> SystemTime;
@@ -74,6 +80,7 @@ pub struct AgentConfig {
     pub history_kept_for: Duration,
     /// How long before expiry to warn.
     pub expiry_warning: Duration,
+    pub resume_notice: Option<Arc<dyn ResumeNotice>>,
 }
 
 impl AgentConfig {
@@ -91,6 +98,7 @@ impl AgentConfig {
             clock: Arc::new(SystemClock),
             history_kept_for: Duration::from_secs(30 * DAY),
             expiry_warning: Duration::from_secs(5 * DAY),
+            resume_notice: None,
         }
     }
 }
@@ -358,7 +366,13 @@ impl Agent {
     }
 
     fn resume_with_answers(&self, conversation: &mut Conversation, batch: QuestionBatch) -> Result<(), AgentError> {
-        let handoff = Handoff { answers: conversation.record.answers.clone(), notice: None };
+        let notice = self
+            .shared
+            .config
+            .resume_notice
+            .as_ref()
+            .and_then(|n| n.notice(&conversation.record.id, &conversation.record.project));
+        let handoff = Handoff { answers: conversation.record.answers.clone(), notice };
         hook::write_handoff(&self.shared.config.answers_dir, &batch.tool_use_id, &handoff)
             .map_err(|e| AgentError::Io(format!("could not hand the Answers over: {e}")))?;
         self.spawn(conversation, Launch::Resume)?;
