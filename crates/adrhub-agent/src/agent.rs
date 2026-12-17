@@ -11,6 +11,7 @@ use serde_json::json;
 
 use crate::{
     conversation::{ConversationEvent, ConversationId, ConversationKind, ConversationState, Project},
+    records::{ConversationRecord, InMemoryRecordStore, RecordStore},
     driver::{ExitStatus, LaunchSpec, LineReader, LineWriter, ProcessControl, ProcessDriver},
     installation::{self, Installation},
     launch::{self, Launch, PermissionSetup},
@@ -36,6 +37,8 @@ pub struct AgentConfig {
     pub mcp_server: McpServerCommand,
     /// Appended to every launch (e.g. `--model`).
     pub extra_args: Vec<String>,
+    /// Where Conversation records are kept across restarts.
+    pub records: Arc<dyn RecordStore>,
 }
 
 impl AgentConfig {
@@ -46,6 +49,7 @@ impl AgentConfig {
             program: installation::default_program(),
             mcp_server: McpServerCommand { program: app, args: vec!["mcp".into()] },
             extra_args: vec![],
+            records: Arc::new(InMemoryRecordStore::new()),
         }
     }
 }
@@ -70,10 +74,8 @@ struct Shared {
 }
 
 struct Conversation {
-    kind: ConversationKind,
-    project: Project,
-    setup: PermissionSetup,
-    state: ConversationState,
+    record: ConversationRecord,
+    records: Arc<dyn RecordStore>,
     process: Option<Live>,
     next_generation: u64,
     subscribers: Vec<async_channel::Sender<ConversationEvent>>,
@@ -91,9 +93,16 @@ impl Conversation {
     }
 
     fn set_state(&mut self, state: ConversationState) {
-        if self.state != state {
-            self.state = state.clone();
+        if self.record.state != state {
+            self.record.state = state.clone();
+            self.save();
             self.emit(ConversationEvent::StateChanged(state));
+        }
+    }
+
+    fn save(&mut self) {
+        if let Err(e) = self.records.save(&self.record) {
+            self.emit(ConversationEvent::Error(format!("could not save the Conversation: {e}")));
         }
     }
 
@@ -110,12 +119,34 @@ impl Conversation {
 }
 
 impl Agent {
+    /// Load the saved Conversations. A turn the app quit in the middle of cannot
+    /// continue: a Chat becomes the User's turn again and a running Task is Failed.
     pub fn new(config: AgentConfig) -> Result<Self, AgentError> {
+        let mut conversations = HashMap::new();
+        for mut record in config.records.load_all().map_err(|e| AgentError::Store(e.to_string()))? {
+            if record.state == ConversationState::Running {
+                record.state = match record.kind {
+                    ConversationKind::Chat => ConversationState::Idle,
+                    ConversationKind::Task => {
+                        ConversationState::Failed { reason: "the app quit while this Task was running".into() }
+                    }
+                };
+                config.records.save(&record).map_err(|e| AgentError::Store(e.to_string()))?;
+            }
+            let conversation = Conversation {
+                record,
+                records: config.records.clone(),
+                process: None,
+                next_generation: 0,
+                subscribers: vec![],
+            };
+            conversations.insert(conversation.record.id.clone(), conversation);
+        }
         Ok(Self {
             shared: Arc::new(Shared {
                 config,
                 installation: OnceLock::new(),
-                conversations: Mutex::new(HashMap::new()),
+                conversations: Mutex::new(conversations),
             }),
         })
     }
@@ -135,26 +166,51 @@ impl Agent {
         self.check_installation()?;
         let id = ConversationId::new();
         let setup = self.chat_setup(&project);
+        self.start(id, ConversationKind::Chat, project, setup)
+    }
+
+    fn start(
+        &self,
+        id: ConversationId,
+        kind: ConversationKind,
+        project: Project,
+        setup: PermissionSetup,
+    ) -> Result<Started, AgentError> {
         let mut conversations = self.shared.conversations.lock().unwrap();
         let mut conversation = Conversation {
-            kind: ConversationKind::Chat,
-            project,
-            setup,
-            state: ConversationState::Idle,
+            record: ConversationRecord {
+                id: id.clone(),
+                kind,
+                project,
+                setup,
+                state: match kind {
+                    ConversationKind::Chat => ConversationState::Idle,
+                    ConversationKind::Task => ConversationState::Running,
+                },
+                pending: None,
+                answers: Default::default(),
+                waiting_since: None,
+                expiry_warned: false,
+            },
+            records: self.shared.config.records.clone(),
             process: None,
             next_generation: 0,
             subscribers: vec![],
         };
         let events = conversation.subscribe();
-        self.spawn(&id, &mut conversation, Launch::Start)?;
+        self.spawn(&mut conversation, Launch::Start)?;
+        conversation.save();
         conversations.insert(id.clone(), conversation);
         Ok(Started { id, events })
     }
 
-    /// Send the User's message to a Chat.
+    /// Send the User's message to a Chat, resuming it first if no Agent is running.
     pub fn send(&self, id: &ConversationId, text: &str) -> Result<(), AgentError> {
         let mut conversations = self.shared.conversations.lock().unwrap();
         let conversation = conversations.get_mut(id).ok_or(AgentError::UnknownConversation)?;
+        if conversation.process.is_none() {
+            self.spawn(conversation, Launch::Resume)?;
+        }
         conversation.write(&protocol::user_message(text))?;
         conversation.set_state(ConversationState::Running);
         Ok(())
@@ -164,10 +220,27 @@ impl Agent {
     pub fn interrupt(&self, id: &ConversationId) -> Result<(), AgentError> {
         let mut conversations = self.shared.conversations.lock().unwrap();
         let conversation = conversations.get_mut(id).ok_or(AgentError::UnknownConversation)?;
-        if conversation.process.is_none() || conversation.state != ConversationState::Running {
+        if conversation.process.is_none() || conversation.record.state != ConversationState::Running {
             return Ok(());
         }
         conversation.write(&protocol::interrupt_request(&format!("interrupt-{}", uuid::Uuid::new_v4())))
+    }
+
+    /// Start an Agent process for a Chat that has none, picking up its history by id.
+    /// Refused when the Conversation already has one.
+    pub fn resume(&self, id: &ConversationId) -> Result<(), AgentError> {
+        let mut conversations = self.shared.conversations.lock().unwrap();
+        let conversation = conversations.get_mut(id).ok_or(AgentError::UnknownConversation)?;
+        self.spawn(conversation, Launch::Resume)
+    }
+
+    /// Every saved Conversation, including ones from before the app last quit.
+    pub fn conversations(&self) -> Vec<ConversationRecord> {
+        self.shared.conversations.lock().unwrap().values().map(|c| c.record.clone()).collect()
+    }
+
+    pub fn conversation(&self, id: &ConversationId) -> Option<ConversationRecord> {
+        self.shared.conversations.lock().unwrap().get(id).map(|c| c.record.clone())
     }
 
     /// A new event stream for a Conversation, starting from now.
@@ -177,7 +250,7 @@ impl Agent {
     }
 
     pub fn state(&self, id: &ConversationId) -> Option<ConversationState> {
-        self.shared.conversations.lock().unwrap().get(id).map(|c| c.state.clone())
+        self.shared.conversations.lock().unwrap().get(id).map(|c| c.record.state.clone())
     }
 
     fn mcp_config(&self, project: &Project, task: Option<&ConversationId>) -> String {
@@ -205,15 +278,16 @@ impl Agent {
     }
 
     /// Launch the Agent for `conversation`, refusing if it already has a process.
-    fn spawn(&self, id: &ConversationId, conversation: &mut Conversation, how: Launch) -> Result<(), AgentError> {
+    fn spawn(&self, conversation: &mut Conversation, how: Launch) -> Result<(), AgentError> {
         if conversation.process.is_some() {
             return Err(AgentError::AlreadyRunning);
         }
         let config = &self.shared.config;
+        let record = &conversation.record;
         let spec = LaunchSpec {
             program: config.program.clone(),
-            args: launch::arguments(id.as_str(), how, &conversation.setup, &config.extra_args),
-            working_folder: conversation.project.working_folder.clone(),
+            args: launch::arguments(record.id.as_str(), how, &record.setup, &config.extra_args),
+            working_folder: record.project.working_folder.clone(),
         };
         let spawned = config.driver.spawn(&spec).map_err(|e| match e {
             crate::driver::SpawnError::NotFound(_) => AgentError::NotInstalled,
@@ -225,7 +299,7 @@ impl Agent {
         conversation.process = Some(Live { generation, stdin: spawned.stdin, control: control.clone() });
 
         let shared = self.shared.clone();
-        let id = id.clone();
+        let id = conversation.record.id.clone();
         let stdout = spawned.stdout;
         thread::Builder::new()
             .name(format!("agent-{id}"))
@@ -289,7 +363,7 @@ impl Shared {
     fn on_exit(&self, id: &ConversationId, generation: u64, status: ExitStatus) {
         self.with_live(id, generation, |c| {
             c.process = None;
-            if c.state == ConversationState::Running {
+            if c.record.state == ConversationState::Running {
                 c.emit(ConversationEvent::TurnEnded { interrupted: true });
                 c.emit(ConversationEvent::Error(exit_reason(status)));
             }

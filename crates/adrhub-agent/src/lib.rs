@@ -13,6 +13,7 @@ pub mod hook;
 pub mod installation;
 pub mod launch;
 mod protocol;
+pub mod records;
 
 pub use agent::{Agent, AgentConfig, Events, McpServerCommand, Started};
 pub use conversation::{

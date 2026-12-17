@@ -14,6 +14,8 @@ pub enum AgentError {
     AlreadyRunning,
     #[error("could not start the Agent: {0}")]
     Spawn(String),
+    #[error("could not read or save Conversations: {0}")]
+    Store(String),
     #[error("could not talk to the Agent: {0}")]
     Io(String),
 }
