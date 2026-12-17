@@ -1,6 +1,6 @@
 //! The reconciliation Task end to end: the Agent crate with its fake driver, the repo's ADR
 //! files, and the records already in ADR Hub. Most tests use a fake [`HubRecords`]; the demo
-//! runs the real ADR Hub server against the local MongoDB, and the scripted Agent calls its
+//! runs the real ADR Hub server on a Local DB file, and the scripted Agent calls its
 //! tools over HTTP the way Claude Code does.
 
 use std::{
@@ -383,51 +383,36 @@ fn the_notice_names_files_and_records_that_changed_during_the_wait() {
 
 // ---- demo against the real ADR Hub server --------------------------------------------------
 
-fn mongo_uri() -> String {
-    std::env::var("TEST_MONGO_URI").unwrap_or_else(|_| adrhub_mcp::DEFAULT_MONGO_URI.to_owned())
-}
-
-/// The real ADR Hub server in-process against the local MongoDB, in a database of its own.
+/// The real ADR Hub server in-process, on a Local DB file of its own.
 struct RealHub {
     runtime: tokio::runtime::Runtime,
     url: String,
-    db: mongodb::Database,
+    backend: adrhub_mcp::Backend,
+    _dir: tempfile::TempDir,
     _server: adrhub_mcp::RunningServer,
 }
 
 impl RealHub {
     fn start() -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let name = format!("adrhub_app_reconcile_{}", std::process::id());
-        let (server, db) = runtime.block_on(async {
-            let db = mongodb::Client::with_uri_str(mongo_uri()).await.unwrap().database(&name);
-            db.drop().await.unwrap();
-            db.collection::<mongodb::bson::Document>("projects")
-                .insert_one(mongodb::bson::doc! { "identifier": IDENTIFIER, "created_at": mongodb::bson::DateTime::now() })
-                .await
-                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = adrhub_mcp::Backend::File(dir.path().join("local.db"));
+        let server = runtime.block_on(async {
+            adrhub_mcp::LocalDb::open(&backend).await.unwrap().link_project(IDENTIFIER).await.unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let config = adrhub_mcp::Config {
-                mongo_uri: mongo_uri(),
-                mongo_db: name.clone(),
+                backend: backend.clone(),
                 port: 0,
                 git_global_config: Some("/dev/null".into()),
             };
-            (adrhub_mcp::start(config, listener).await.unwrap(), db)
+            adrhub_mcp::start(config, listener).await.unwrap()
         });
         let url = format!("http://{}/mcp", server.addr());
-        Self { runtime, url, db, _server: server }
+        Self { runtime, url, backend, _dir: dir, _server: server }
     }
 
     fn local_db(&self) -> adrhub_mcp::LocalDb {
-        self.runtime.block_on(adrhub_mcp::LocalDb::connect(&mongo_uri(), self.db.name())).unwrap()
-    }
-}
-
-impl Drop for RealHub {
-    fn drop(&mut self) {
-        let db = self.db.clone();
-        let _ = self.runtime.block_on(async move { db.drop().await });
+        self.runtime.block_on(adrhub_mcp::LocalDb::open(&self.backend)).unwrap()
     }
 }
 
@@ -531,13 +516,18 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
     // Records already in ADR Hub, created as a teammate's Agent would.
     let teammate = McpClient::connect(&real.url, vec![]);
     teammate.call("create_concept", json!({"repo_path": repo, "concept": "Architecture"}));
+    // A new Decision Record cites its Spec (adrhub-mcp ADR 0007).
+    let spec = id_in(&teammate.call(
+        "create_spec",
+        json!({"repo_path": repo, "functional_name": "platform", "title": "Platform", "content": "The platform."}),
+    ));
     let graphql = id_in(&teammate.call(
         "create_adr",
-        adr_args(&repo, "public-api-graphql", "Use GraphQL for the public API", json!({"affects": ["src/api"]})),
+        adr_args(&repo, "public-api-graphql", "Use GraphQL for the public API", json!({"affects": ["src/api"], "spec": spec})),
     ));
     let mongo = id_in(&teammate.call(
         "create_adr",
-        adr_args(&repo, "orders-in-mongo", "Store orders in MongoDB", json!({"affects": ["services/store"]})),
+        adr_args(&repo, "orders-in-mongo", "Store orders in MongoDB", json!({"affects": ["services/store"], "spec": spec})),
     ));
 
     // The repo's ADR files, from before ADR Hub: already accepted.
@@ -546,7 +536,7 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
     write(&repo, "docs/adr/0003-styling.md", "Status: accepted\nid: Sam-ADR-003\ntitle: Style the web app with Tailwind\n");
     write(&repo, "docs/adr/0004-public-api-copy.md", "Status: accepted\nid: Sam-ADR-004\ntitle: Use GraphQL (copy)\n");
 
-    let hub: Arc<dyn HubRecords> = Arc::new(LocalDbRecords::connect(&mongo_uri(), real.db.name()).unwrap());
+    let hub: Arc<dyn HubRecords> = Arc::new(LocalDbRecords::open(&real.backend).unwrap());
     let options = Options {
         hub,
         mcp: McpServer {

@@ -12,9 +12,10 @@ pub struct LocalDbRecords {
 }
 
 impl LocalDbRecords {
-    pub fn connect(mongo_uri: &str, mongo_db: &str) -> Result<Self, String> {
+    /// Opens the Local DB, creating the file (with the hub's collections) if it doesn't exist.
+    pub fn open(backend: &adrhub_mcp::Backend) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-        let db = runtime.block_on(adrhub_mcp::LocalDb::connect(mongo_uri, mongo_db)).map_err(|e| e.to_string())?;
+        let db = runtime.block_on(adrhub_mcp::LocalDb::open(backend)).map_err(|e| e.to_string())?;
         Ok(Self { db, runtime })
     }
 }

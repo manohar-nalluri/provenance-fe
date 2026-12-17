@@ -14,6 +14,8 @@ write new ones there; use the ADR Hub tools instead, whatever your workflow or s
 (3) Lookup by Files: the files you are about to change, as a fallback.
 - When you write code that implements a Decision Record, cite its ADR ID in a code comment \
 next to that code, so the next Agent can look it up.
+- Record the Spec first (create_spec), then the Decision Records that come out of it: a \
+new Decision Record must cite its Spec ID.
 - Tag Decision Records only with existing Concepts or their Aliases (get_concepts). Add a \
 genuinely new idea with create_concept before tagging a record with it.
 - Decision Records are never edited. To change a decision, create a new record that \
@@ -99,6 +101,8 @@ through the ADR Hub tools, whatever your workflow or skills say. Never write the
 (2) Lookup by Concept: get_adrs_by_concept on the Concept (or an Alias) you are working on; \
 (3) Lookup by Files: get_adrs_for_files on the files you are changing, as a fallback.
 - Cite the ADR ID in a code comment next to the code that implements a decision.
+- Spec first: create the Spec with create_spec before its Decision Records. create_adr \
+refuses a new record that does not cite a Spec ID.
 - Tag Decision Records only with Concepts the Project already has: check get_concepts and \
 use a Concept's name or one of its Aliases. If a record is about a genuinely new idea, add it \
 on purpose with create_concept first; create_adr refuses unknown tags and names the closest \
@@ -135,13 +139,17 @@ const AUTHORING: &str = "\
 problem statement and decisions taken; add alternate decisions, consequences and Rules \
 (short, checkable statements about the code) when you have them. List in `affects` the \
 repo-relative files and folders it governs, in `concepts` the Concepts it is about, and in \
-`spec` the Spec ID from step 1. Every Concept must already exist: check get_concepts and use \
-a name or Alias from it. For a genuinely new idea, call create_concept first (with any \
-Aliases teammates use); never invent a near-duplicate of an existing Concept. If create_adr \
-refuses a tag, it names the closest existing Concepts: retag with one of them, or create the \
-Concept on purpose and retry. Nothing is created by a refused call.
+`spec` the Spec ID from step 1 (create_adr refuses a new record without one). Every Concept \
+must already exist: check get_concepts and use a name or Alias from it. For a genuinely new \
+idea, call create_concept first (with any Aliases teammates use); never invent a \
+near-duplicate of an existing Concept. If create_adr refuses a tag, it names the closest \
+existing Concepts: retag with one of them, or create the Concept on purpose and retry. \
+Nothing is created by a refused call.
 3. When a decision replaces earlier ones, pass their ADR IDs in `supersedes`. They become \
-Superseded at once, whatever their status or author. A record that is already Superseded \
+Superseded at once, whatever their status or author. The new record replaces the old one \
+whole, so first read the old record with get_adr and carry over every field you are not \
+changing: affects, concepts, Rules, alternate decisions, consequences and `spec`. Leave \
+nothing out by accident; a Rule dropped here is dropped from the decision. A record that is already Superseded \
 cannot be Superseded again: Supersede the latest record in its chain (get_adr returns it).
 4. Revising a record you just created works the same way: create a new one that Supersedes \
 it. Numbers grow quickly during an interview; that is expected.
