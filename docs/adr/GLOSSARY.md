@@ -69,10 +69,19 @@ Term: Chat input
 Description: The text box in the chat pane. It takes text from the macOS text system, keeps a caret, sends on Enter and grows up to 6 lines. Its send button becomes a stop button while a reply runs.
 
 Term: Sync
-Description: Replacing the ADRs of each Imported repository with the current ADRs from the global DB, by re-running the Project link. The global DB wins.
+Description: Replacing or updating the ADRs of each Imported repository with the current ADRs from the global DB, by re-running the Project link. It also brings Specs and Concepts. The global DB wins; an ADR that clashes with an unsent local ADR becomes a Conflict instead.
 
 Term: Sync interval
 Description: The 10 minutes between automatic Syncs while the Main window is open.
 
 Term: Refresh
 Description: The button in the Main window's middle pane that runs a Sync at once instead of waiting for the Sync interval.
+
+Term: Conflict
+Description: A hub ADR pulled by Sync that overrides an unsent local ADR: the same ADR id with different content, or different ADRs whose Affects overlap and whose Rules contradict. The Agent tries to resolve it first; otherwise the User chooses Theirs or Superseded choice.
+
+Term: Theirs
+Description: The User's choice on a Conflict to keep the hub ADR and not apply the local one.
+
+Term: Superseded choice
+Description: The User's choice on a Conflict to keep the local ADR as a new ADR that supersedes the hub's. No record is edited or deleted.

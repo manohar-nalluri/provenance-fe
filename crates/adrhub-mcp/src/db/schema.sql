@@ -91,3 +91,13 @@ CREATE TABLE IF NOT EXISTS reconciliation_log (
     project_id TEXT GENERATED ALWAYS AS (json_extract(doc, '$.project_id."$oid"')) VIRTUAL
 );
 CREATE INDEX IF NOT EXISTS reconciliation_log_task ON reconciliation_log (json_extract(doc, '$.task'));
+
+-- conflicts: a hub record and an unsent local one that cannot both stand (Sync). At most one
+-- open conflict per (project_id, hub ADR, local ADR); a resolved one frees the pair.
+CREATE TABLE IF NOT EXISTS conflicts (
+    _id TEXT PRIMARY KEY,
+    doc TEXT NOT NULL CHECK (json_valid(doc)),
+    project_id TEXT GENERATED ALWAYS AS (json_extract(doc, '$.project_id."$oid"')) VIRTUAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS conflicts_open_pair ON conflicts (project_id, json_extract(doc, '$.hub.adr_id'), json_extract(doc, '$.local.adr_id'))
+    WHERE json_extract(doc, '$.state') = 'open';

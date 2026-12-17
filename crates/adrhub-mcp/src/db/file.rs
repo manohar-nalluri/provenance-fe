@@ -20,7 +20,7 @@ use serde::{Serialize, de::DeserializeOwned};
 const SCHEMA: &str = include_str!("schema.sql");
 
 /// The document tables `schema.sql` creates: the only names ever put into SQL text.
-const COLLECTIONS: [&str; 7] = [
+const COLLECTIONS: [&str; 8] = [
     "users",
     "projects",
     "links",
@@ -28,6 +28,7 @@ const COLLECTIONS: [&str; 7] = [
     "specs",
     "concepts",
     "reconciliation_log",
+    "conflicts",
 ];
 
 /// Where an earlier version of the file kept the Concept Glossary (see
@@ -169,6 +170,21 @@ impl Docs<'_> {
         )
     }
 
+    /// The document of `collection` with this `_id`.
+    // ADR: Sam-ADR-014
+    pub fn find_by_id<T: DeserializeOwned>(
+        &self,
+        collection: &str,
+        id: ObjectId,
+    ) -> Result<Option<T>, FileError> {
+        let table = table(collection);
+        let sql = format!("SELECT doc FROM {table} WHERE _id = ?1");
+        Ok(self
+            .query(table, &sql, params![id.to_hex()])?
+            .into_iter()
+            .next())
+    }
+
     /// The first document [`Docs::find`] would return.
     pub fn find_one<T: DeserializeOwned>(
         &self,
@@ -226,6 +242,27 @@ impl Docs<'_> {
         let id = doc
             .get_object_id("_id")
             .map_err(|e| FileError::document(table, e))?;
+        change(&mut doc);
+        doc.insert("_id", id);
+        self.0.execute(
+            &format!("UPDATE {table} SET doc = ?1 WHERE _id = ?2"),
+            params![encode(doc), id.to_hex()],
+        )?;
+        Ok(true)
+    }
+
+    /// Changes the document with this `_id`, in place. Returns whether it exists.
+    // ADR: Sam-ADR-014
+    pub fn update_by_id(
+        &self,
+        collection: &str,
+        id: ObjectId,
+        change: impl FnOnce(&mut Document),
+    ) -> Result<bool, FileError> {
+        let table = table(collection);
+        let Some(mut doc) = self.find_by_id::<Document>(table, id)? else {
+            return Ok(false);
+        };
         change(&mut doc);
         doc.insert("_id", id);
         self.0.execute(

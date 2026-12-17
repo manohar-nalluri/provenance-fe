@@ -75,10 +75,45 @@ pub struct BulkAdr {
     pub adr: AdrInput,
 }
 
-/// ADRs changed since the previous Sync, and the `since` for the next one.
+/// A Spec as the backend returns it (`SpecView`).
+// ADR: Sam-ADR-012
+// ADR: Sam-ADR-014
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubSpec {
+    pub project_id: String,
+    pub spec_id: String,
+    pub title: String,
+    pub content: String,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// A Concept as the backend returns it (`ConceptView`).
+// ADR: Sam-ADR-012
+// ADR: Sam-ADR-014
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubConcept {
+    pub project_id: String,
+    pub concept: String,
+    pub aliases: Vec<String>,
+    pub created_by: String,
+    pub updated_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// ADRs, Specs and Concepts changed since the previous Sync, and the `since`
+/// for the next one. An older backend omits `specs` and `concepts`.
+// ADR: Sam-ADR-012
+// ADR: Sam-ADR-014
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct SyncPage {
     pub adrs: Vec<HubAdr>,
+    #[serde(default)]
+    pub specs: Vec<HubSpec>,
+    #[serde(default)]
+    pub concepts: Vec<HubConcept>,
     pub synced_at: String,
 }
 
@@ -281,6 +316,27 @@ mod tests {
         let page: SyncPage = serde_json::from_str(&sync_body()).unwrap();
         assert_eq!(page.adrs, vec![view]);
         assert_eq!(page.synced_at, "2026-01-03T00:00:00Z");
+    }
+
+    #[test]
+    fn sync_page_parses_specs_and_concepts() {
+        let body = r##"{"adrs":[],"specs":[{"project_id":"p1","spec_id":"2026-12-18-x.md","title":"S","content":"# S","created_by":"a@b.c","created_at":"2026-01-01T12:00:00Z","updated_at":"2026-01-02T12:00:00Z","extra":1}],"concepts":[{"project_id":"p1","concept":"Sync","aliases":["Pull"],"created_by":"a@b.c","updated_by":"d@e.f","created_at":"2026-01-01T12:00:00Z","updated_at":"2026-01-02T12:00:00Z"}],"synced_at":"2026-01-03T00:00:00Z"}"##;
+        let page: SyncPage = serde_json::from_str(body).unwrap();
+        assert_eq!(page.specs.len(), 1);
+        assert_eq!(page.specs[0].spec_id, "2026-12-18-x.md");
+        assert_eq!(page.specs[0].content, "# S");
+        assert_eq!(page.specs[0].updated_at, "2026-01-02T12:00:00Z");
+        assert_eq!(page.concepts.len(), 1);
+        assert_eq!(page.concepts[0].concept, "Sync");
+        assert_eq!(page.concepts[0].aliases, vec!["Pull".to_owned()]);
+        assert_eq!(page.concepts[0].updated_by, "d@e.f");
+    }
+
+    #[test]
+    fn sync_page_without_new_fields_defaults_to_empty() {
+        let page: SyncPage = serde_json::from_str(&sync_body()).unwrap();
+        assert!(page.specs.is_empty());
+        assert!(page.concepts.is_empty());
     }
 
     #[test]

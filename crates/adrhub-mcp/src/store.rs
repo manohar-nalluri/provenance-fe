@@ -18,6 +18,7 @@ use mongodb::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    conflict::{ConflictDoc, ConflictState},
     db::{Db, DbError, FileError, file::Docs},
     ids,
     rule_check::{self, CheckStatus, RuleCheck},
@@ -355,6 +356,18 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
             IndexModel::builder()
                 .keys(doc! { "project_id": 1, "keys": 1 })
                 .options(unique().build())
+                .build(),
+        ),
+        // ADR: Sam-ADR-014
+        (
+            CONFLICTS,
+            IndexModel::builder()
+                .keys(doc! { "project_id": 1, "hub.adr_id": 1, "local.adr_id": 1 })
+                .options(
+                    unique()
+                        .partial_filter_expression(doc! { "state": ConflictState::Open.as_str() })
+                        .build(),
+                )
                 .build(),
         ),
     ];
@@ -865,17 +878,15 @@ pub async fn mark_pushed(
     })
 }
 
-/// Stores a record received from the hub, already marked as pushed. A record with unsent local
-/// changes is left alone. Returns whether the Local DB changed.
+/// Stores a record received from the hub, already marked as pushed; the hub's version replaces
+/// any local one, so the caller must have checked for conflicts first.
+// ADR: Sam-ADR-014
 pub async fn upsert_hub_adr(
     db: &Db,
     project_id: ObjectId,
     received: &AdrDoc,
 ) -> Result<bool, DbError> {
     let existing = find_adr(db, project_id, &received.adr_id).await?;
-    if existing.as_ref().is_some_and(|adr| adr.pushed_at.is_none()) {
-        return Ok(false);
-    }
     let mut adr = received.clone();
     adr.project_id = project_id;
     adr.pushed_at = Some(DateTime::now());
@@ -912,6 +923,113 @@ pub async fn upsert_hub_adr(
         }
     }
     Ok(true)
+}
+
+/// Stores a Spec received from the hub, marked as pushed; the hub's version replaces any local
+/// one with the same `spec_id`.
+// ADR: Sam-ADR-014
+pub async fn upsert_hub_spec(
+    db: &Db,
+    project_id: ObjectId,
+    received: &SpecDoc,
+) -> Result<(), DbError> {
+    let existing = find_spec(db, project_id, &received.spec_id).await?;
+    let mut spec = received.clone();
+    spec.project_id = project_id;
+    spec.pushed_at = Some(DateTime::now());
+    match (db, existing) {
+        (Db::Mongo(db), None) => {
+            db.collection::<SpecDoc>(SPECS).insert_one(&spec).await?;
+        }
+        (Db::File(f), None) => f.write(|d| d.insert(SPECS, &spec).map(|_| ()))?,
+        (db, Some(_)) => {
+            let mut fields =
+                mongodb::bson::to_document(&spec).map_err(|e| FileError::document(SPECS, e))?;
+            fields.remove("project_id");
+            fields.remove("spec_id");
+            match db {
+                Db::Mongo(db) => {
+                    db.collection::<Document>(SPECS)
+                        .update_one(
+                            doc! { "project_id": project_id, "spec_id": &spec.spec_id },
+                            doc! { "$set": fields },
+                        )
+                        .await?;
+                }
+                Db::File(f) => f.write(|d| {
+                    d.update(SPECS, Some(project_id), "spec_id", &spec.spec_id, |doc| {
+                        for (key, value) in fields {
+                            doc.insert(key, value);
+                        }
+                    })
+                    .map(|_| ())
+                })?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stores a Concept received from the hub, marked as pushed; the hub's version replaces the
+/// local Concept with the same name (compared as [`concept_key`]). Refused as
+/// [`ConceptError::Taken`] when a different local Concept already has one of its names.
+// ADR: Sam-ADR-014
+pub async fn upsert_hub_concept(
+    db: &Db,
+    project_id: ObjectId,
+    received: &ConceptDoc,
+) -> Result<(), ConceptError> {
+    let known = concepts(db, project_id).await?;
+    let key = concept_key(&received.concept);
+    let existing = known.iter().find(|c| concept_key(&c.concept) == key);
+    let names: Vec<String> = std::iter::once(received.concept.clone())
+        .chain(received.aliases.iter().cloned())
+        .collect();
+    if let Some(taken) = clash_in(&known, &names, existing.map(|c| c.concept.as_str())) {
+        return Err(taken);
+    }
+    let mut concept = received.clone();
+    concept.project_id = project_id;
+    concept.pushed_at = Some(DateTime::now());
+    let Some(existing) = existing else {
+        match db {
+            Db::Mongo(db) => {
+                db.collection::<ConceptDoc>(CONCEPTS)
+                    .insert_one(&concept)
+                    .await?;
+            }
+            Db::File(f) => f.write(|d| d.insert(CONCEPTS, &concept).map(|_| ()))?,
+        }
+        return Ok(());
+    };
+    let mut fields =
+        mongodb::bson::to_document(&concept).map_err(|e| FileError::document(CONCEPTS, e))?;
+    fields.remove("project_id");
+    match db {
+        Db::Mongo(db) => {
+            db.collection::<Document>(CONCEPTS)
+                .update_one(
+                    doc! { "project_id": project_id, "concept": &existing.concept },
+                    doc! { "$set": fields },
+                )
+                .await?;
+        }
+        Db::File(f) => f.write(|d| {
+            d.update(
+                CONCEPTS,
+                Some(project_id),
+                "concept",
+                &existing.concept,
+                |doc| {
+                    for (key, value) in fields {
+                        doc.insert(key, value);
+                    }
+                },
+            )
+            .map(|_| ())
+        })?,
+    }
+    Ok(())
 }
 
 /// Every Decision Record of the Project, any status, ordered by ADR ID.
@@ -2283,4 +2401,252 @@ fn command_code(e: &mongodb::error::Error) -> Option<i32> {
         ErrorKind::Write(WriteFailure::WriteError(w)) => Some(w.code),
         _ => None,
     }
+}
+
+// ADR: Sam-ADR-014
+pub const CONFLICTS: &str = "conflicts";
+
+/// Stores a conflict. Returns false, storing nothing, when an open conflict between the same
+/// two records already exists.
+// ADR: Sam-ADR-014
+pub async fn insert_conflict(db: &Db, conflict: &ConflictDoc) -> Result<bool, DbError> {
+    match db {
+        Db::Mongo(db) => match db
+            .collection::<ConflictDoc>(CONFLICTS)
+            .insert_one(conflict)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if command_code(&e) == Some(11000) => Ok(false),
+            Err(e) => Err(e.into()),
+        },
+        Db::File(f) => match f.write(|d| d.insert(CONFLICTS, conflict)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_duplicate_key() => Ok(false),
+            Err(e) => Err(e.into()),
+        },
+    }
+}
+
+/// The Project's unresolved conflicts, oldest first.
+// ADR: Sam-ADR-014
+pub async fn open_conflicts(db: &Db, project_id: ObjectId) -> Result<Vec<ConflictDoc>, DbError> {
+    let mut conflicts: Vec<ConflictDoc> = match db {
+        Db::Mongo(db) => {
+            db.collection::<ConflictDoc>(CONFLICTS)
+                .find(doc! { "project_id": project_id, "state": ConflictState::Open.as_str() })
+                .sort(doc! { "created_at": 1, "_id": 1 })
+                .await?
+                .try_collect()
+                .await?
+        }
+        Db::File(f) => {
+            let mut all: Vec<ConflictDoc> = f.read(|d| d.all(CONFLICTS, Some(project_id)))?;
+            all.retain(|conflict| conflict.state == ConflictState::Open);
+            all
+        }
+    };
+    conflicts.sort_by_key(|conflict| conflict.created_at);
+    Ok(conflicts)
+}
+
+// ADR: Sam-ADR-014
+pub async fn find_conflict(db: &Db, id: ObjectId) -> Result<Option<ConflictDoc>, DbError> {
+    Ok(match db {
+        Db::Mongo(db) => {
+            db.collection::<ConflictDoc>(CONFLICTS)
+                .find_one(doc! { "_id": id })
+                .await?
+        }
+        Db::File(f) => f.read(|d| d.find_by_id(CONFLICTS, id))?,
+    })
+}
+
+/// Sets a conflict's state. Returns whether the conflict exists.
+// ADR: Sam-ADR-014
+pub async fn set_conflict_state(
+    db: &Db,
+    id: ObjectId,
+    state: ConflictState,
+) -> Result<bool, DbError> {
+    Ok(match db {
+        Db::Mongo(db) => {
+            db.collection::<Document>(CONFLICTS)
+                .update_one(
+                    doc! { "_id": id },
+                    doc! { "$set": { "state": state.as_str() } },
+                )
+                .await?
+                .matched_count
+                == 1
+        }
+        Db::File(f) => f.write(|d| {
+            d.update_by_id(CONFLICTS, id, |doc| {
+                doc.insert("state", state.as_str());
+            })
+        })?,
+    })
+}
+
+/// Sets the reason the Agent gave for leaving a conflict open. Returns whether the conflict exists.
+// ADR: Sam-ADR-014
+pub async fn set_conflict_reason(db: &Db, id: ObjectId, reason: &str) -> Result<bool, DbError> {
+    Ok(match db {
+        Db::Mongo(db) => {
+            db.collection::<Document>(CONFLICTS)
+                .update_one(
+                    doc! { "_id": id },
+                    doc! { "$set": { "agent_reason": reason } },
+                )
+                .await?
+                .matched_count
+                == 1
+        }
+        Db::File(f) => f.write(|d| {
+            d.update_by_id(CONFLICTS, id, |doc| {
+                doc.insert("agent_reason", reason);
+            })
+        })?,
+    })
+}
+
+/// The (hub `adr_id`, local `adr_id`, hub `updated_at`, local `updated_at`, both in milliseconds)
+/// of the Project's conflicts already resolved, which must not be detected again unless either
+/// record changed since.
+// ADR: Sam-ADR-014
+pub async fn resolved_pairs(
+    db: &Db,
+    project_id: ObjectId,
+) -> Result<HashSet<(String, String, i64, i64)>, DbError> {
+    let resolved: Vec<ConflictDoc> = match db {
+        Db::Mongo(db) => {
+            db.collection::<ConflictDoc>(CONFLICTS)
+                .find(doc! {
+                    "project_id": project_id,
+                    "state": { "$ne": ConflictState::Open.as_str() },
+                })
+                .await?
+                .try_collect()
+                .await?
+        }
+        Db::File(f) => {
+            let mut all: Vec<ConflictDoc> = f.read(|d| d.all(CONFLICTS, Some(project_id)))?;
+            all.retain(|conflict| conflict.state != ConflictState::Open);
+            all
+        }
+    };
+    Ok(resolved
+        .into_iter()
+        .map(|conflict| {
+            (
+                conflict.hub.adr_id,
+                conflict.local.adr_id,
+                conflict.hub.updated_at.timestamp_millis(),
+                conflict.local.updated_at.timestamp_millis(),
+            )
+        })
+        .collect())
+}
+
+/// Creates a new unsent record from `local`'s content that Supersedes `local`'s own targets and
+/// `hub_adr_id`, with a fresh ID of the author's (`local.created_by`) numbering. `local` itself
+/// is not touched. Idempotent: a record already created this way for `hub_adr_id` is reused.
+// ADR: Sam-ADR-014
+pub async fn insert_superseding_copy(
+    db: &Db,
+    project_id: ObjectId,
+    local: &AdrDoc,
+    hub_adr_id: &str,
+) -> Result<AdrDoc, DbError> {
+    let prefix = ids::prefix(&ids::author_hash(&local.created_by), ids::Kind::Adr);
+    let functional_name = local
+        .adr_id
+        .splitn(4, '_')
+        .nth(3)
+        .and_then(ids::functional_name)
+        .or_else(|| ids::functional_name(&local.title))
+        .unwrap_or_else(|| "adr".to_owned());
+    let all = all_adrs(db, project_id).await?;
+    if let Some(existing) = all.iter().find(|adr| {
+        adr.supersedes.iter().any(|target| target == hub_adr_id) && same_copy_content(adr, local)
+    }) {
+        return Ok(existing.clone());
+    }
+    let number = next_number(all.iter().map(|adr| adr.adr_id.as_str()), &prefix);
+    let now = DateTime::now();
+    let mut supersedes = local.supersedes.clone();
+    if !supersedes.iter().any(|target| target == hub_adr_id) {
+        supersedes.push(hub_adr_id.to_owned());
+    }
+    let mut copy = local.clone();
+    copy.project_id = project_id;
+    copy.adr_id = ids::mint(&prefix, number, &functional_name);
+    copy.supersedes = supersedes;
+    copy.superseded_by = None;
+    copy.created_at = now;
+    copy.updated_at = now;
+    copy.pushed_at = None;
+    match db {
+        Db::Mongo(db) => {
+            db.collection::<AdrDoc>(ADRS).insert_one(&copy).await?;
+        }
+        Db::File(f) => f.write(|d| d.insert(ADRS, &copy).map(|_| ()))?,
+    }
+    Ok(copy)
+}
+
+/// Makes the local record `adr_id` Supersede `hub_adr_id` as well, in place: adds it to
+/// `supersedes` (once), bumps `updated_at` and leaves the record unsent. Returns whether the
+/// record exists.
+// ADR: Sam-ADR-014
+pub async fn add_superseded_target(
+    db: &Db,
+    project_id: ObjectId,
+    adr_id: &str,
+    hub_adr_id: &str,
+) -> Result<bool, DbError> {
+    let Some(adr) = find_adr(db, project_id, adr_id).await? else {
+        return Ok(false);
+    };
+    let mut supersedes = adr.supersedes;
+    if !supersedes.iter().any(|target| target == hub_adr_id) {
+        supersedes.push(hub_adr_id.to_owned());
+    }
+    let now = DateTime::now();
+    Ok(match db {
+        Db::Mongo(db) => {
+            db.collection::<Document>(ADRS)
+                .update_one(
+                    doc! { "project_id": project_id, "adr_id": adr_id },
+                    doc! { "$set": { "supersedes": &supersedes, "updated_at": now, "pushed_at": Bson::Null } },
+                )
+                .await?
+                .matched_count
+                == 1
+        }
+        Db::File(f) => f.write(|d| {
+            d.update(ADRS, Some(project_id), "adr_id", adr_id, |doc| {
+                doc.insert("supersedes", supersedes);
+                doc.insert("updated_at", now);
+                doc.insert("pushed_at", Bson::Null);
+            })
+        })?,
+    })
+}
+
+/// Whether `copy` carries `local`'s content: every field except ids, timestamps, `pushed_at`,
+/// `supersedes` and `superseded_by`.
+// ADR: Sam-ADR-014
+fn same_copy_content(copy: &AdrDoc, local: &AdrDoc) -> bool {
+    copy.status == local.status
+        && copy.title == local.title
+        && copy.problem_statement == local.problem_statement
+        && copy.decisions_taken == local.decisions_taken
+        && copy.alternate_decisions == local.alternate_decisions
+        && copy.consequences == local.consequences
+        && copy.affects == local.affects
+        && copy.concepts == local.concepts
+        && copy.rules == local.rules
+        && copy.spec == local.spec
+        && copy.created_by == local.created_by
 }

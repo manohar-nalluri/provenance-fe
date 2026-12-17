@@ -283,6 +283,18 @@ impl Agent {
         self.start(&mut conversations, id, ConversationKind::Task, project, setup, Some(goal))
     }
 
+    /// Start a Task that can use no tool and reach no MCP server: it can only reply with text.
+    /// Otherwise like [`Agent::start_task`].
+    pub fn start_toolless_task(&self, project: Project, goal: &str) -> Result<Started, AgentError> {
+        self.check_installation()?;
+        let id = ConversationId::new();
+        let mut conversations = self.shared.conversations.lock().unwrap();
+        if conversations.values().any(|c| c.is_task() && c.record.project.id == project.id && !c.record.state.is_final()) {
+            return Err(AgentError::TaskAlreadyRunning);
+        }
+        self.start(&mut conversations, id, ConversationKind::Task, project, setup::toolless_setup(), Some(goal))
+    }
+
     fn start(
         &self,
         conversations: &mut HashMap<ConversationId, Conversation>,
