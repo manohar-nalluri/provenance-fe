@@ -8,7 +8,7 @@ use std::{
 use futures_util::TryStreamExt;
 use mongodb::{
     ClientSession, Database, IndexModel,
-    bson::{DateTime, Document, doc, oid::ObjectId},
+    bson::{Bson, DateTime, Document, doc, oid::ObjectId},
     error::{ErrorKind, TRANSIENT_TRANSACTION_ERROR, WriteFailure},
     options::IndexOptions,
 };
@@ -51,10 +51,16 @@ pub struct ConceptDoc {
     pub updated_by: String,
     pub created_at: DateTime,
     pub updated_at: DateTime,
+    /// When the hub accepted this Concept as it is now; empty (null, or missing on records
+    /// written before the field) until then. The MCP server only ever empties it; the sync
+    /// loop sets it. Specs and Decision Records carry the same marker.
+    #[serde(default)]
+    pub pushed_at: Option<DateTime>,
 }
 
 impl ConceptDoc {
-    /// A new Concept named `name` (tidied) with `aliases` (tidied), created by `email` now.
+    /// A new Concept named `name` (tidied) with `aliases` (tidied), created by `email` now and
+    /// not yet pushed to the hub.
     pub fn new(project_id: ObjectId, email: &str, name: &str, aliases: &[String]) -> Self {
         let concept = tidy_concept(name);
         let aliases: Vec<String> = aliases.iter().map(|a| tidy_concept(a)).collect();
@@ -68,6 +74,7 @@ impl ConceptDoc {
             updated_by: email.to_owned(),
             created_at: now,
             updated_at: now,
+            pushed_at: None,
         }
     }
 }
@@ -170,13 +177,25 @@ pub struct AdrDoc {
     pub updated_by: String,
     pub created_at: DateTime,
     pub updated_at: DateTime,
+    /// When the hub accepted this record; see [`ConceptDoc::pushed_at`].
+    #[serde(default)]
+    pub pushed_at: Option<DateTime>,
 }
 
 /// Creates the indexes the server relies on. Idempotent. An index the backend already made
 /// with other options is left as it is.
 async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
     let unique = || IndexOptions::builder().unique(true);
+    // What the sync loop has yet to push: `pushed_at` null or missing, per Project.
+    let unsent = || {
+        IndexModel::builder()
+            .keys(doc! { "project_id": 1, "pushed_at": 1 })
+            .build()
+    };
     let indexes = [
+        (SPECS, unsent()),
+        (CONCEPTS, unsent()),
+        (ADRS, unsent()),
         (
             ADRS,
             IndexModel::builder()
@@ -705,6 +724,7 @@ async fn insert_adr(
         updated_by: email.to_owned(),
         created_at: now,
         updated_at: now,
+        pushed_at: None,
     };
     adrs.insert_one(&adr).session(&mut *session).await?;
 
@@ -758,6 +778,9 @@ pub struct SpecDoc {
     pub created_by: String,
     pub created_at: DateTime,
     pub updated_at: DateTime,
+    /// When the hub accepted this Spec; see [`ConceptDoc::pushed_at`].
+    #[serde(default)]
+    pub pushed_at: Option<DateTime>,
 }
 
 /// A Spec to create, already validated.
@@ -840,6 +863,7 @@ pub async fn create_spec(
             created_by: email.to_owned(),
             created_at: now,
             updated_at: now,
+            pushed_at: None,
         };
         match specs.insert_one(&spec).await {
             Ok(_) => return Ok(spec),
@@ -993,7 +1017,8 @@ pub enum ConceptError {
 }
 
 /// Appends `aliases` (tidied, none of them already the Concept's) to the Concept named exactly
-/// `concept`, recording `email` as its last updater. All or nothing: the unique `keys` index
+/// `concept`, recording `email` as its last updater and marking the Concept unsent (empty
+/// `pushed_at`). All or nothing: the unique `keys` index
 /// refuses the batch if another Concept has any of these names.
 pub async fn add_aliases(
     db: &Database,
@@ -1019,7 +1044,12 @@ pub async fn add_aliases(
             doc! {
                 "$push": { "aliases": { "$each": &aliases } },
                 "$addToSet": { "keys": { "$each": &keys } },
-                "$set": { "updated_by": email, "updated_at": DateTime::now() },
+                // New Aliases are news to the hub: the sync loop must push the Concept again.
+                "$set": {
+                    "updated_by": email,
+                    "updated_at": DateTime::now(),
+                    "pushed_at": Bson::Null,
+                },
             },
         )
         .await;

@@ -137,6 +137,50 @@ impl TestEnv {
             .unwrap_or_else(|| panic!("no Concept {concept} in `concepts`"))
     }
 
+    /// The one stored document in `collection` matching `filter`: for fields only the sync
+    /// loop reads (such as `pushed_at`), which no tool shows.
+    pub async fn stored(
+        &self,
+        collection: &str,
+        filter: mongodb::bson::Document,
+    ) -> mongodb::bson::Document {
+        self.db
+            .collection::<mongodb::bson::Document>(collection)
+            .find_one(filter.clone())
+            .await
+            .expect("read stored document")
+            .unwrap_or_else(|| panic!("nothing in `{collection}` matches {filter}"))
+    }
+
+    /// Marks every document in `collection` as accepted by the hub, as the sync loop does after
+    /// a push. Setup only.
+    pub async fn mark_pushed(&self, collection: &str) {
+        self.db
+            .collection::<mongodb::bson::Document>(collection)
+            .update_many(doc! {}, doc! { "$set": { "pushed_at": DateTime::now() } })
+            .await
+            .expect("mark pushed");
+    }
+
+    /// This test's Local DB, for reading what only the sync loop reads (`pushed_at`).
+    pub fn raw_db(&self) -> &mongodb::Database {
+        &self.db
+    }
+
+    /// The key patterns of `collection`'s indexes.
+    pub async fn index_keys(&self, collection: &str) -> Vec<mongodb::bson::Document> {
+        use futures_util::TryStreamExt;
+        self.db
+            .collection::<mongodb::bson::Document>(collection)
+            .list_indexes()
+            .await
+            .expect("list indexes")
+            .map_ok(|i| i.keys)
+            .try_collect()
+            .await
+            .expect("read indexes")
+    }
+
     /// An Agent connection that advertises no MCP roots.
     pub async fn connect(&self) -> RunningService<RoleClient, Agent> {
         self.connect_with_roots(None).await
