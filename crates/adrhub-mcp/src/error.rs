@@ -123,16 +123,16 @@ pub enum ToolError {
     )]
     Contention,
     #[error(
-        "The Local DB could not be reached ({0}). Ask the developer to check that ADR Hub \
-         (or its MongoDB) is running."
+        "The Local DB could not be read or written ({0}). Ask the developer to check that ADR \
+         Hub is running and its Local DB is reachable."
     )]
-    Db(#[from] mongodb::error::Error),
+    Db(#[from] crate::db::DbError),
     #[error(
         "The Local DB could not be readied for this version of ADR Hub ({0}), so nothing was \
-         written. Reading still works. Ask the developer to check the ADR Hub logs and MongoDB \
-         permissions, then try again."
+         written. Reading still works. Ask the developer to check the ADR Hub logs and the \
+         Local DB, then try again."
     )]
-    NotPrepared(mongodb::error::Error),
+    NotPrepared(crate::db::DbError),
 }
 
 /// Turns a tool's outcome into what the Agent receives.

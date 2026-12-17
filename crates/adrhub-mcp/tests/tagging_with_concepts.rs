@@ -6,7 +6,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{Agent, TestEnv, call};
+use common::{Agent, TestEnv, call, with_spec};
 use rmcp::{RoleClient, service::RunningService};
 use serde_json::{Value, json};
 
@@ -63,9 +63,13 @@ async fn an_unknown_tag_is_refused_naming_the_closest_concepts_and_nothing_is_wr
         .await
         .ok();
 
-    let err = call(&agent, "create_adr", adr_args(&repo, &["tax-rounding"]))
-        .await
-        .err();
+    let err = call(
+        &agent,
+        "create_adr",
+        with_spec(&agent, adr_args(&repo, &["tax-rounding"])).await,
+    )
+    .await
+    .err();
 
     assert!(err.contains("`tax-rounding`"), "{err}");
     assert!(err.contains("`Tax Rounding`"), "close match: {err}");
@@ -87,7 +91,11 @@ async fn every_unknown_tag_is_listed_even_when_others_are_known() {
     let err = call(
         &agent,
         "create_adr",
-        adr_args(&repo, &["Invoice", "Ledger", "  Payment   Terms "]),
+        with_spec(
+            &agent,
+            adr_args(&repo, &["Invoice", "Ledger", "  Payment   Terms "]),
+        )
+        .await,
     )
     .await
     .err();
@@ -114,9 +122,13 @@ async fn at_most_five_close_concepts_are_named_closest_first() {
         concept(&agent, &repo, name, &[]).await;
     }
 
-    let err = call(&agent, "create_adr", adr_args(&repo, &["tax"]))
-        .await
-        .err();
+    let err = call(
+        &agent,
+        "create_adr",
+        with_spec(&agent, adr_args(&repo, &["tax"])).await,
+    )
+    .await
+    .err();
 
     let named: Vec<&str> = names
         .into_iter()
@@ -136,7 +148,7 @@ async fn an_alias_close_to_the_tag_names_its_concept() {
     let err = call(
         &agent,
         "create_adr",
-        adr_args(&repo, &["billing-documents"]),
+        with_spec(&agent, adr_args(&repo, &["billing-documents"])).await,
     )
     .await
     .err();
@@ -153,7 +165,7 @@ async fn an_alias_tag_is_stored_as_its_concepts_name_once() {
     let text = call(
         &agent,
         "create_adr",
-        adr_args(&repo, &["rounding rule", "TAX ROUNDING"]),
+        with_spec(&agent, adr_args(&repo, &["rounding rule", "TAX ROUNDING"])).await,
     )
     .await
     .ok();
@@ -181,7 +193,7 @@ async fn importing_an_adr_file_still_adds_unknown_tags_as_concepts() {
     std::fs::write(repo.join(file), "title: Use Postgres\n").unwrap();
     let agent = env.connect().await;
 
-    let mut args = adr_args(&repo, &["Storage"]);
+    let mut args = with_spec(&agent, adr_args(&repo, &["Storage"])).await;
     args["file"] = json!(file);
     args["reason"] = json!("Still the team's decision");
     args["status"] = json!("accepted");

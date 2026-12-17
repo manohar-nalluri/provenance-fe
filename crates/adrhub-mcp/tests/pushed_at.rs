@@ -6,7 +6,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::{Agent, TestEnv, call};
+use common::{Agent, TestEnv, call, with_spec};
 use mongodb::bson::{Bson, DateTime, Document, doc, oid::ObjectId};
 use rmcp::{RoleClient, service::RunningService};
 use serde_json::json;
@@ -79,15 +79,19 @@ async fn a_created_record_is_unsent() {
     call(
         &agent,
         "create_adr",
-        json!({
-            "repo_path": sam,
-            "functional_name": "line-tax",
-            "title": "Round tax per line",
-            "problem_statement": "Totals disagree by a cent.",
-            "decisions_taken": "Round each line, then sum.",
-            "affects": ["src/billing"],
-            "concepts": ["Tax Rounding"],
-        }),
+        with_spec(
+            &agent,
+            json!({
+                "repo_path": sam,
+                "functional_name": "line-tax",
+                "title": "Round tax per line",
+                "problem_statement": "Totals disagree by a cent.",
+                "decisions_taken": "Round each line, then sum.",
+                "affects": ["src/billing"],
+                "concepts": ["Tax Rounding"],
+            }),
+        )
+        .await,
     )
     .await
     .ok();
@@ -135,15 +139,19 @@ async fn pushed_concept(env: &TestEnv, agent: &Conn, sam: &PathBuf, concept: &st
     call(
         agent,
         "create_adr",
-        json!({
-            "repo_path": sam,
-            "functional_name": "line-tax",
-            "title": "Round tax per line",
-            "problem_statement": "Totals disagree by a cent.",
-            "decisions_taken": "Round each line, then sum.",
-            "affects": ["src/billing"],
-            "concepts": [concept],
-        }),
+        with_spec(
+            agent,
+            json!({
+                "repo_path": sam,
+                "functional_name": "line-tax",
+                "title": "Round tax per line",
+                "problem_statement": "Totals disagree by a cent.",
+                "decisions_taken": "Round each line, then sum.",
+                "affects": ["src/billing"],
+                "concepts": [concept],
+            }),
+        )
+        .await,
     )
     .await
     .ok();
@@ -203,6 +211,7 @@ async fn adding_only_names_the_concept_has_leaves_it_pushed() {
 
 #[tokio::test]
 async fn unsent_specs_concepts_and_records_are_indexed_by_project() {
+    mongo_only!();
     let (env, sam) = setup().await;
     // The server prepares the Local DB in the background; a tool call waits for it.
     call(
@@ -224,19 +233,12 @@ async fn unsent_specs_concepts_and_records_are_indexed_by_project() {
 
 /// Unsent documents of `collection`, found the way the sync loop looks for them.
 async fn unsent(env: &TestEnv, collection: &str) -> Vec<Document> {
-    use futures_util::TryStreamExt;
-    env.raw_db()
-        .collection::<Document>(collection)
-        .find(doc! { "pushed_at": null })
-        .await
-        .expect("find unsent")
-        .try_collect()
-        .await
-        .expect("read unsent")
+    env.unsent(collection).await
 }
 
 #[tokio::test]
 async fn old_records_are_unsent_and_records_from_the_hub_stay_pushed() {
+    mongo_only!();
     let mut env = TestEnv::seeded(|db| async move {
         let project_id = ObjectId::new();
         let now = DateTime::now();

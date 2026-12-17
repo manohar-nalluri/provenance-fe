@@ -7,7 +7,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use adrhub_mcp::reconciliation::{LogEntry, Outcome};
-use common::{TestEnv, call};
+use common::{TestEnv, call, with_spec};
 use serde_json::{Value, json};
 
 const PROJECT: &str = "github.com/acme/widgets";
@@ -121,9 +121,13 @@ async fn an_imported_file_can_supersede_a_record_already_in_adr_hub() {
     hub.remove("file");
     hub.remove("reason");
     let old = field(
-        &call(&agent, "create_adr", Value::Object(hub.clone()))
-            .await
-            .ok(),
+        &call(
+            &agent,
+            "create_adr",
+            with_spec(&agent, Value::Object(hub.clone())).await,
+        )
+        .await
+        .ok(),
         "ID",
     );
 
@@ -342,7 +346,9 @@ async fn records_created_outside_reconciliation_still_start_pending() {
     for key in ["file", "reason", "status"] {
         args.as_object_mut().unwrap().remove(key);
     }
-    call(&agent, "create_adr", args).await.ok();
+    call(&agent, "create_adr", with_spec(&agent, args).await)
+        .await
+        .ok();
     assert_eq!(
         env.local_db().await.records(&repo).await.unwrap()[0].status,
         "pending"
@@ -394,7 +400,12 @@ async fn a_file_replaced_by_a_record_already_in_adr_hub_joins_that_records_chain
     for key in ["file", "reason", "status"] {
         hub.as_object_mut().unwrap().remove(key);
     }
-    let replacer = field(&call(&agent, "create_adr", hub).await.ok(), "ID");
+    let replacer = field(
+        &call(&agent, "create_adr", with_spec(&agent, hub).await)
+            .await
+            .ok(),
+        "ID",
+    );
 
     let task = env.connect_as_task("task-8").await;
     let text = call(

@@ -98,25 +98,17 @@ async fn spec_numbers_count_separately_from_adrs() {
     let Setup { env, sam } = setup().await;
     let agent = env.connect().await;
 
-    call(
-        &agent,
-        "create_adr",
-        json!({
-            "repo_path": sam,
-            "functional_name": "round-tax-per-line",
-            "title": "Round tax per line",
-            "problem_statement": "Totals are off by a cent.",
-            "decisions_taken": "Round each line.",
-            "affects": ["src/billing"],
-            "concepts": ["Tax Rounding"],
-        }),
-    )
-    .await
-    .ok();
-
     let first = create_spec(&agent, &sam, "invoice-tax", "Invoice tax").await;
+    let adr = call(&agent, "create_adr", adr_citing(&sam, &first))
+        .await
+        .ok();
     let second = create_spec(&agent, &sam, "Refunds!", "Refunds").await;
+
     assert_eq!(first, format!("{SAM_HASH}_Spec_001_invoice-tax"));
+    assert_eq!(
+        id_of(&adr),
+        format!("{SAM_HASH}_ADR_001_round-tax-per-line")
+    );
     assert_eq!(second, format!("{SAM_HASH}_Spec_002_refunds"));
 }
 
@@ -186,6 +178,41 @@ async fn adr_citing_a_missing_spec_is_an_error_and_nothing_is_created() {
         .await
         .ok();
     assert!(list.contains("No matching Decision Records"), "{list}");
+}
+
+#[tokio::test]
+async fn new_adr_without_a_spec_is_an_error_and_nothing_is_created() {
+    let Setup { env, sam } = setup().await;
+    let agent = env.connect().await;
+    let mut args = adr_citing(&sam, "unused");
+    args.as_object_mut().unwrap().remove("spec");
+
+    let err = call(&agent, "create_adr", args).await.err();
+    assert!(err.contains("create_spec"), "{err}");
+
+    let list = call(&agent, "list_adrs", json!({ "repo_path": sam }))
+        .await
+        .ok();
+    assert!(list.contains("No matching Decision Records"), "{list}");
+}
+
+#[tokio::test]
+async fn a_revision_may_omit_the_spec() {
+    let Setup { env, sam } = setup().await;
+    let agent = env.connect().await;
+    let spec = create_spec(&agent, &sam, "invoice-tax", "Invoice tax").await;
+    let old = id_of(
+        &call(&agent, "create_adr", adr_citing(&sam, &spec))
+            .await
+            .ok(),
+    );
+    let mut revision = adr_citing(&sam, "unused");
+    let fields = revision.as_object_mut().unwrap();
+    fields.remove("spec");
+    fields.insert("supersedes".to_owned(), json!([old]));
+
+    let text = call(&agent, "create_adr", revision).await.ok();
+    assert!(text.contains(&format!("**Supersedes:** {old}")), "{text}");
 }
 
 #[tokio::test]

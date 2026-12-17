@@ -71,7 +71,7 @@ The Project must already exist in the Local DB's `projects` collection. Linking 
 | `get_adrs_by_concept` | Fetch the records tagged with a Concept or Alias                   |
 | `get_adrs_for_files`  | Fetch the records whose Affects cover files you are about to change |
 | `list_adrs`           | Get one-line summaries, filtered by keyword, Concept, status or `mine` |
-| `create_adr`          | Record a new decision (Pending), optionally Superseding older ones |
+| `create_adr`          | Record a new decision (Pending) citing its Spec, optionally Superseding older ones |
 | `add_aliases`         | Give a Concept another name                                        |
 | `create_spec`         | Store an agreed Spec                                               |
 | `get_spec`            | Fetch a Spec by ID                                                 |

@@ -4,7 +4,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::{Agent, TestEnv, call};
+use common::{Agent, TestEnv, call, with_spec};
 use rmcp::{RoleClient, service::RunningService};
 use serde_json::{Value, json};
 
@@ -28,16 +28,20 @@ async fn create_with(
     let text = call(
         agent,
         "create_adr",
-        json!({
-            "repo_path": repo,
-            "functional_name": functional_name,
-            "title": format!("Title of {functional_name}"),
-            "problem_statement": "Invoice totals disagree with the tax authority by a cent.",
-            "decisions_taken": "Round tax on each line, then sum.",
-            "affects": affects,
-            "concepts": ["Tax Rounding"],
-            "supersedes": supersedes,
-        }),
+        with_spec(
+            agent,
+            json!({
+                "repo_path": repo,
+                "functional_name": functional_name,
+                "title": format!("Title of {functional_name}"),
+                "problem_statement": "Invoice totals disagree with the tax authority by a cent.",
+                "decisions_taken": "Round tax on each line, then sum.",
+                "affects": affects,
+                "concepts": ["Tax Rounding"],
+                "supersedes": supersedes,
+            }),
+        )
+        .await,
     )
     .await
     .ok();

@@ -18,8 +18,7 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 adrhub-agent = { path = ".", features = ["fake"] }
-# The opt-in contract test runs the real ADR Hub server against the local MongoDB.
+# The opt-in contract test runs the real ADR Hub server on a Local DB file.
 adrhub-mcp = { path = "../adrhub-mcp" }
-mongodb = "3.10"
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 tempfile = "3"

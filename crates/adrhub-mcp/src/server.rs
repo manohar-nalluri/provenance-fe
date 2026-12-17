@@ -2,7 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use mongodb::{Database, bson::oid::ObjectId};
+use mongodb::bson::oid::ObjectId;
 use rmcp::{
     ErrorData, Peer, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -18,6 +18,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::{
+    db::Db,
     error::{ToolError, respond},
     guidance::{INSTRUCTIONS, Topic},
     ids,
@@ -29,7 +30,7 @@ use crate::{
 
 /// Shared by every connection.
 pub(crate) struct Shared {
-    pub db: Database,
+    pub db: Db,
     pub git_global_config: Option<PathBuf>,
     /// Set once [`store::prepare`] has readied the Local DB; retried on the next call if it failed.
     pub prepared: tokio::sync::OnceCell<()>,
@@ -37,7 +38,7 @@ pub(crate) struct Shared {
 
 impl Shared {
     /// Readies the Local DB once (see [`store::prepare`]); a failed attempt is retried next time.
-    pub async fn prepare(&self) -> Result<(), mongodb::error::Error> {
+    pub async fn prepare(&self) -> Result<(), crate::db::DbError> {
         self.prepared
             .get_or_try_init(|| store::prepare(&self.db))
             .await
@@ -75,7 +76,7 @@ impl AdrHub {
         }
     }
 
-    fn db(&self) -> &Database {
+    fn db(&self) -> &Db {
         &self.shared.db
     }
 
@@ -287,7 +288,8 @@ pub struct CreateAdrArgs {
     /// Short, checkable statements the decision imposes on code.
     #[serde(default)]
     pub rules: Vec<String>,
-    /// Spec ID of the Spec this decision came out of, if any.
+    /// Spec ID of the Spec this decision came out of. Required for a new record: create the
+    /// Spec first with create_spec. May be omitted only when `supersedes` is given.
     #[serde(default)]
     pub spec: Option<String>,
     /// ADR IDs of the records this one replaces. Records are never edited: to revise a
@@ -342,6 +344,20 @@ impl CreateAdrArgs {
             supersedes: tidy_list(self.supersedes),
         })
     }
+}
+
+/// Spec first (ADR 0007): a new decision must come out of a Spec. A revision (Supersede) may
+/// omit it, so records made before this rule can still be revised. Applies to `create_adr`
+/// only, not to records imported from a repo's existing ADR files.
+fn require_spec(new: &NewAdr) -> Result<(), ToolError> {
+    if new.spec.is_none() && new.supersedes.is_empty() {
+        return Err(ToolError::Invalid(
+            "`spec` is required for a new Decision Record. Create the Spec first with \
+             `create_spec`, then pass its Spec ID as `spec`."
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The normalised Functional Name, or an error with an example for this kind of record.
@@ -577,10 +593,12 @@ impl AdrHub {
     #[tool(
         description = "Record a new architecture decision in ADR Hub (never as a file in the repo). \
         Use when an interview or task settles a decision. Give a Functional Name and the \
-        content; the server mints the ADR ID, stores the record as pending and returns it. \
-        To revise a decision, pass the old ADR IDs in `supersedes`. Tag it only with \
-        existing Concepts or their Aliases (get_concepts); for a new idea call create_concept \
-        first. An unknown tag refuses the whole call, naming the closest existing Concepts. \
+        content, and the Spec ID it came out of (create the Spec first with create_spec); \
+        the server mints the ADR ID, stores the record as pending and returns it. \
+        To revise a decision, pass the old ADR IDs in `supersedes`, carrying over every field \
+        of the old record you are not changing. Tag it only with existing Concepts or their \
+        Aliases (get_concepts); for a new idea call create_concept first. An unknown tag \
+        refuses the whole call, naming the closest existing Concepts. \
         Cite the returned ADR ID in code comments next to the code that implements it. Records \
         are never edited."
     )]
@@ -849,6 +867,7 @@ impl AdrHub {
     ) -> Result<String, ToolError> {
         let repo_path = args.repo_path.clone();
         let new = args.validate()?;
+        require_spec(&new)?;
         let ctx = self.resolve_to_write(repo_path.as_deref(), peer).await?;
         let adr = store::create_adr(self.db(), ctx.project_id, &ctx.repo.email, &new).await?;
         Ok(render::adr(&adr, &ctx.repo.identifier))

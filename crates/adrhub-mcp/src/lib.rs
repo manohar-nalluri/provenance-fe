@@ -2,6 +2,7 @@
 //! Glossary from the Local DB, over Streamable HTTP on localhost.
 
 mod config;
+mod db;
 mod error;
 mod guidance;
 mod ids;
@@ -19,7 +20,11 @@ use rmcp::transport::streamable_http_server::{
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-pub use config::{Config, ConfigError, DEFAULT_MONGO_DB, DEFAULT_MONGO_URI, DEFAULT_PORT};
+pub use config::{
+    Backend, Config, ConfigError, DEFAULT_MONGO_DB, DEFAULT_MONGO_URI, DEFAULT_PORT,
+    default_local_db_path,
+};
+pub use db::{DbError, FileError};
 pub use reconciliation::{LocalDb, PERMISSION_PROMPT_TOOL, TASK_HEADER};
 
 /// Browser origins allowed to reach the server; requests without an `Origin` (Agents) pass.
@@ -60,17 +65,17 @@ impl RunningServer {
 pub enum StartError {
     #[error("could not read the listening address: {0}")]
     Io(#[from] std::io::Error),
-    #[error("could not configure the MongoDB client: {0}")]
-    Mongo(#[from] mongodb::error::Error),
+    #[error("could not open the Local DB: {0}")]
+    Db(#[from] DbError),
 }
 
-/// Starts serving MCP at `/mcp` on `listener`. The MongoDB client connects lazily, so the
-/// server starts even when the Local DB is down; tools then report it.
+/// Starts serving MCP at `/mcp` on `listener`. A Local DB file is opened (and created, with
+/// the hub's collections, if needed) right away; a MongoDB client connects lazily, so the
+/// server starts even when MongoDB is down, and tools then report it.
 pub async fn start(config: Config, listener: TcpListener) -> Result<RunningServer, StartError> {
     let addr = listener.local_addr()?;
-    let client = mongodb::Client::with_uri_str(&config.mongo_uri).await?;
     let shared = Arc::new(server::Shared {
-        db: client.database(&config.mongo_db),
+        db: db::Db::open(&config.backend).await?,
         git_global_config: config.git_global_config.clone(),
         prepared: Default::default(),
     });
