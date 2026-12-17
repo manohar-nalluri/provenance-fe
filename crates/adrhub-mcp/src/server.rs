@@ -258,7 +258,7 @@ impl CreateAdrArgs {
         };
         let optional =
             |value: Option<String>| value.map(|v| v.trim().to_owned()).unwrap_or_default();
-        let new = NewAdr {
+        Ok(NewAdr {
             functional_name,
             title: required("title", self.title)?,
             problem_statement: required("problem_statement", self.problem_statement)?,
@@ -277,18 +277,22 @@ impl CreateAdrArgs {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             supersedes: tidy_list(self.supersedes),
-        };
-        // Spec first: a new decision must come out of a Spec. A revision (Supersede) may omit
-        // it, so records made before this rule can still be revised.
-        if new.spec.is_none() && new.supersedes.is_empty() {
-            return Err(ToolError::Invalid(
-                "`spec` is required for a new Decision Record. Create the Spec first with \
-                 `create_spec`, then pass its Spec ID as `spec`."
-                    .to_owned(),
-            ));
-        }
-        Ok(new)
+        })
     }
+}
+
+/// Spec first (ADR 0007): a new decision must come out of a Spec. A revision (Supersede) may
+/// omit it, so records made before this rule can still be revised. Applies to `create_adr`
+/// only, not to records imported from a repo's existing ADR files.
+fn require_spec(new: &NewAdr) -> Result<(), ToolError> {
+    if new.spec.is_none() && new.supersedes.is_empty() {
+        return Err(ToolError::Invalid(
+            "`spec` is required for a new Decision Record. Create the Spec first with \
+             `create_spec`, then pass its Spec ID as `spec`."
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The normalised Functional Name, or an error with an example for this kind of record.
@@ -643,6 +647,7 @@ impl AdrHub {
     ) -> Result<String, ToolError> {
         let repo_path = args.repo_path.clone();
         let new = args.validate()?;
+        require_spec(&new)?;
         let ctx = self.resolve(repo_path.as_deref(), peer).await?;
         self.shared
             .indexes

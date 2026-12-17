@@ -6,7 +6,7 @@
 
 **Status:** done
 
-Spec: user story 48 (revised); ADR 0006.
+Spec: user story 48 (revised); ADR 0007.
 
 - [x] `create_adr` with no `spec` and no `supersedes` → tool error naming `create_spec`; nothing is created
 - [x] Errors for blank required fields still name the field (they are checked before the Spec rule)
