@@ -6,7 +6,7 @@ use crate::store::{AdrDoc, ChainNode, SpecDoc};
 
 /// A Decision Record as markdown in the team's field order: status, ID, title, Affects,
 /// Concepts, problem statement, decisions taken, alternate decisions, consequences,
-/// Supersedes, Superseded by, Rules, Project, Spec.
+/// Supersedes, Superseded by, Rules, Rule Checks, Project, Spec.
 pub fn adr(adr: &AdrDoc, project: &str) -> String {
     let mut out = String::new();
     let affects: Vec<String> = adr.affects.iter().map(|a| format!("`{a}`")).collect();
@@ -28,6 +28,21 @@ pub fn adr(adr: &AdrDoc, project: &str) -> String {
     );
     let rules: String = adr.rules.iter().map(|r| format!("- {r}\n")).collect();
     section(&mut out, "Rules", rules.trim_end());
+    let checks: String = adr
+        .rule_checks
+        .iter()
+        .map(|c| {
+            format!(
+                "- Rule {} · {} · {}: `{}` · {}\n",
+                c.rule,
+                c.language,
+                c.status.as_str(),
+                c.pattern,
+                c.message
+            )
+        })
+        .collect();
+    section(&mut out, "Rule Checks", checks.trim_end());
     let _ = writeln!(out, "\n**Project:** {project}");
     let _ = writeln!(out, "**Spec:** {}", adr.spec.as_deref().unwrap_or("none"));
     out

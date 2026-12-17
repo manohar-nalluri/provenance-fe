@@ -1,6 +1,7 @@
 //! ADR Hub MCP server: gives coding Agents the Project's Decision Records, Specs and Concept
 //! Glossary from the Local DB, over Streamable HTTP on localhost.
 
+pub mod check;
 mod config;
 mod db;
 mod error;
@@ -9,6 +10,7 @@ mod ids;
 mod project;
 pub mod reconciliation;
 mod render;
+pub mod rule_check;
 mod server;
 mod store;
 

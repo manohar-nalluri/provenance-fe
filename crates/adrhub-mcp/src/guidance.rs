@@ -151,19 +151,31 @@ Nothing is created by a refused call.
 3. When a decision replaces earlier ones, pass their ADR IDs in `supersedes`. They become \
 Superseded at once, whatever their status or author. The new record replaces the old one \
 whole, so first read the old record with get_adr and carry over every field you are not \
-changing: affects, concepts, Rules, alternate decisions, consequences and `spec`. Leave \
-nothing out by accident; a Rule dropped here is dropped from the decision. A record that is already Superseded \
+changing: affects, concepts, Rules, `rule_checks`, alternate decisions, consequences and \
+`spec`. Leave nothing out by accident; a Rule dropped here is dropped from the decision. A record that is already Superseded \
 cannot be Superseded again: Supersede the latest record in its chain (get_adr returns it).
 4. Revising a record you just created works the same way: create a new one that Supersedes \
 it. Numbers grow quickly during an interview; that is expected.
 5. New records start Pending; the ADR Hub app marks them Accepted or Rejected later. Never \
 try to change a status yourself.
 6. When you implement the decision, cite the returned ADR ID in a code comment next to the \
-code, e.g. `// Decision: <ADR ID>`.";
+code, e.g. `// Decision: <ADR ID>`.
+7. For every Rule a code pattern can express, add a Rule Check in `rule_checks`: the Rule's \
+1-based position, the ast-grep language, an ast-grep pattern matching code that breaks it \
+(e.g. `$A as f64` for \"money is never a float\") and a message. Patterns only, never scripts; \
+create_adr refuses one that does not parse. To add or change a Rule Check later, while working \
+on that code, pass the record's ADR ID in `supersedes` with its decision unchanged: the record \
+is updated in place and keeps its ADR ID. A new or changed Rule Check is Pending, and only \
+warns, until it is Accepted.";
 
 const REVIEW: &str = "\
 ## Workflow
 
+0. If the repository has Provenance Guardrails (`.provenance/guardrails.md`), first run the \
+check command that file names, as `check --base <merge-base> --json`, over the whole branch. \
+Report every failure (each must be fixed before anything else) and every warning. Its \
+`governed` list names the only Decision Records the change touches: if it is empty, stop here, \
+nothing more to review; otherwise read only those records in step 1.
 1. Collect the decisions that govern the change: get_adr for every ADR ID cited in the \
 changed code's comments, get_adrs_by_concept for the Concepts involved, and \
 get_adrs_for_files for every changed file and folder.
@@ -172,7 +184,10 @@ and its Rules. If the record cites a Spec, check the change against get_spec too
 3. Report each conflict with the ADR ID and the Rule or decision it breaks. A conflict is \
 resolved either by changing the code or by a new Decision Record that Supersedes the old \
 one, never by ignoring the record.
-4. Check that code implementing a decision cites its ADR ID in a comment, and that comments \
-citing a Superseded ID are updated to the latest record in its chain.
+4. Check that code implementing a decision cites its ADR ID in a comment. A comment citing a \
+Superseded ID is correct as written, because get_adr answers with the latest record in its chain: \
+never remove or rewrite it. Flag any change that removes a citation unless the same change cites \
+that ADR ID again in a file the record Affects, or the latest record in its chain no longer \
+Affects that file. That a record is Superseded is not a reason to drop its citation.
 5. Flag decisions the change makes that no Decision Record covers yet; record them as the \
 `authoring` guide describes.";

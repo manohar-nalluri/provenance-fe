@@ -14,6 +14,10 @@ pub struct AdrSummary {
     pub title: String,
     pub status: String,
     pub affects: Vec<String>,
+    /// Rule Checks waiting for the User's review; filled in from the Local DB, never sent by
+    /// the hub.
+    #[serde(default)]
+    pub pending_rule_checks: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +281,7 @@ pub(crate) mod tests {
                 title: "T".into(),
                 status: "accepted".into(),
                 affects: vec!["src/".into()],
+                pending_rule_checks: 0,
             }]
         );
         let request = handle.join().unwrap().remove(0);

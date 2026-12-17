@@ -40,6 +40,12 @@ pub const SYNCING_LABEL: &str = "Syncing…";
 pub const EMPTY_STATE_LABEL: &str = "Import a repository to get started";
 pub const NO_SELECTION_LABEL: &str = "Select a repository";
 pub const SIGN_OUT_LABEL: &str = "Sign out";
+pub const GUARDRAILS_MISSING_LABEL: &str = "! Guardrails are not added for this repository";
+pub const GUARDRAILS_HOOK_MISSING_LABEL: &str =
+    "! The Guardrails pre-commit hook was removed, so commits are not checked";
+pub const GUARDRAILS_OLD_LABEL: &str = "! Guardrails are out of date";
+pub const ADD_GUARDRAILS_LABEL: &str = "Add Guardrails";
+pub const REMOVE_GUARDRAILS_LABEL: &str = "Remove Guardrails";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryRow {
@@ -113,6 +119,8 @@ pub struct AdrRowModel {
     pub affects: String,
     pub status_label: String,
     pub status: AdrStatus,
+    /// "N Rule Checks to review", while some wait for the User to accept them.
+    pub rule_checks_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,9 +134,41 @@ pub struct RepositoryPaneModel {
     pub name: String,
     pub remote_url: String,
     pub adr_count_label: String,
+    pub guardrails: GuardrailsModel,
     pub tabs: Vec<TabModel>,
     pub adr_rows: Vec<AdrRowModel>,
     pub conflict_card: ConflictCardModel,
+}
+
+/// The Guardrails line in the Selected repository's header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardrailsModel {
+    /// Shown while Guardrails are missing or out of date.
+    pub warning: Option<&'static str>,
+    /// Add Guardrails, or Remove Guardrails once they are added.
+    pub action_label: &'static str,
+}
+
+fn guardrails_model(repository: &SavedRepository) -> GuardrailsModel {
+    use crate::features::guardrails::{self, Staleness, Status};
+    match guardrails::status(&repository.path, repository.guardrails.as_ref()) {
+        Status::NotAdded => GuardrailsModel {
+            warning: Some(GUARDRAILS_MISSING_LABEL),
+            action_label: ADD_GUARDRAILS_LABEL,
+        },
+        Status::Added => GuardrailsModel {
+            warning: None,
+            action_label: REMOVE_GUARDRAILS_LABEL,
+        },
+        Status::OutOfDate(stale) => GuardrailsModel {
+            warning: Some(if stale.contains(&Staleness::HookMissing) {
+                GUARDRAILS_HOOK_MISSING_LABEL
+            } else {
+                GUARDRAILS_OLD_LABEL
+            }),
+            action_label: REMOVE_GUARDRAILS_LABEL,
+        },
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,11 +218,14 @@ impl MainWindowModel {
                 name,
                 remote_url,
                 adr_count_label,
+                guardrails,
                 tabs,
                 adr_rows,
                 conflict_card,
             }) => {
                 texts.extend([name.as_str(), remote_url, adr_count_label]);
+                texts.extend(guardrails.warning);
+                texts.push(guardrails.action_label);
                 texts.extend(tabs.iter().map(|tab| tab.label.as_str()));
                 for row in adr_rows {
                     texts.extend([row.adr_id.as_str(), &row.title, &row.status_label]);
@@ -292,12 +335,18 @@ fn adr_row(adr: &AdrSummary) -> AdrRowModel {
         AdrStatus::Superseded => "Superseded".to_owned(),
         AdrStatus::Other => adr.status.clone(),
     };
+    let rule_checks_label = match adr.pending_rule_checks {
+        0 => None,
+        1 => Some("1 Rule Check to review".to_owned()),
+        n => Some(format!("{n} Rule Checks to review")),
+    };
     AdrRowModel {
         adr_id: adr.adr_id.clone(),
         title: adr.title.clone(),
         affects: adr.affects.join(", "),
         status_label,
         status,
+        rule_checks_label,
     }
 }
 
@@ -306,6 +355,7 @@ fn repository_pane(repository: &SavedRepository) -> RepositoryPaneModel {
         name: repository_name(&repository.path),
         remote_url: redact_credentials(&repository.remote_url),
         adr_count_label: adr_count_label(repository.adrs.len()),
+        guardrails: guardrails_model(repository),
         tabs: tabs(status_counts(&repository.adrs)),
         adr_rows: repository.adrs.iter().map(adr_row).collect(),
         conflict_card: ConflictCardModel {
@@ -616,8 +666,13 @@ fn tab_pill(tab: TabModel) -> impl IntoElement {
         .child(tab.label)
 }
 
-fn adr_list_row(row: AdrRowModel) -> impl IntoElement {
+pub const ACCEPT_RULE_CHECKS_LABEL: &str = "Accept";
+
+/// One Decision Record in the list; `on_accept` accepts its Rule Checks waiting for review.
+fn adr_list_row(row: AdrRowModel, on_accept: Option<ClickHandler>) -> impl IntoElement {
     let (status_text, status_fill) = row.status.colors();
+    let waiting = row.rule_checks_label.clone().zip(on_accept);
+    let adr_id = row.adr_id.clone();
     div()
         .flex()
         .items_center()
@@ -649,6 +704,37 @@ fn adr_list_row(row: AdrRowModel) -> impl IntoElement {
                             .text_color(theme::muted())
                             .truncate()
                             .child(row.affects),
+                    )
+                })
+                .when_some(waiting, |column, (label, on_accept)| {
+                    column.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .rounded_md()
+                                    .bg(theme::warning_bg())
+                                    .text_color(theme::warning_text())
+                                    .text_xs()
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("accept-rule-checks-{adr_id}")))
+                                    .debug_selector(move || format!("accept-rule-checks-{adr_id}"))
+                                    .px_2()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .child(ACCEPT_RULE_CHECKS_LABEL)
+                                    .on_click(on_accept),
+                            ),
                     )
                 }),
         )
@@ -692,10 +778,57 @@ fn conflict_card(model: ConflictCardModel) -> impl IntoElement {
         )
 }
 
+/// The Guardrails line under the repository name: a warning while they are missing or out of
+/// date, and the pill that adds or removes them.
+fn guardrails_line(
+    model: GuardrailsModel,
+    on_guardrails: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .debug_selector(|| "guardrails".to_owned())
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .when_some(model.warning, |line, warning| {
+            line.child(
+                div()
+                    .debug_selector(|| "guardrails-warning".to_owned())
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme::warning_bg())
+                    .text_color(theme::warning_text())
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(warning),
+            )
+        })
+        .child(
+            div()
+                .id("guardrails-action")
+                .debug_selector(|| "guardrails-action".to_owned())
+                .flex_none()
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .border_1()
+                .border_color(theme::border())
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .hover(|hover| hover.bg(theme::surface_hover()))
+                .child(model.action_label)
+                .on_click(on_guardrails),
+        )
+}
+
 fn middle_pane(
     model: MiddlePaneModel,
     on_import: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     refresh: Option<(bool, impl Fn(&ClickEvent, &mut Window, &mut App) + 'static)>,
+    on_guardrails: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_accept_checks: &dyn Fn(String) -> ClickHandler,
 ) -> impl IntoElement {
     let pane = div()
         .flex_1()
@@ -764,7 +897,8 @@ fn middle_pane(
                                     .text_color(theme::muted())
                                     .child(detail.adr_count_label),
                             ),
-                    ),
+                    )
+                    .child(guardrails_line(detail.guardrails, on_guardrails)),
             )
             .child(actions(model.import_label, on_import, refresh)),
     )
@@ -785,7 +919,13 @@ fn middle_pane(
             .flex_col()
             .gap_2()
             .overflow_y_scroll()
-            .children(detail.adr_rows.into_iter().map(adr_list_row))
+            .children(detail.adr_rows.into_iter().map(|row| {
+                let on_accept = row
+                    .rule_checks_label
+                    .is_some()
+                    .then(|| on_accept_checks(row.adr_id.clone()));
+                adr_list_row(row, on_accept)
+            }))
             .child(conflict_card(detail.conflict_card)),
     )
 }
@@ -802,6 +942,8 @@ fn middle_pane(
 ///     syncing: Whether a Sync is running; the Refresh pill then shows `Syncing…`.
 ///     on_refresh: Runs when the User clicks Refresh.
 ///     on_sign_out: Runs when the User clicks Sign out.
+///     on_guardrails: Runs when the User clicks Add Guardrails or Remove Guardrails.
+///     on_accept_checks: Builds the click handler that accepts a record's Rule Checks.
 ///     chat: The chat pane, drawn on the right while any repository is imported.
 #[allow(clippy::too_many_arguments)]
 pub fn view(
@@ -814,6 +956,8 @@ pub fn view(
     syncing: bool,
     on_refresh: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_sign_out: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_guardrails: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_accept_checks: &dyn Fn(String) -> ClickHandler,
     chat: Option<AnyElement>,
 ) -> impl IntoElement {
     let MainWindowModel {
@@ -828,7 +972,7 @@ pub fn view(
         .bg(theme::bg())
         .text_color(theme::text())
         .child(left_panel(left, selected, on_select, on_sign_out))
-        .child(middle_pane(middle, on_import, refresh))
+        .child(middle_pane(middle, on_import, refresh, on_guardrails, on_accept_checks))
         .children(chat.filter(|_| show_chat))
 }
 
@@ -853,6 +997,7 @@ mod tests {
             title: format!("Title of {adr_id}"),
             status: status.to_owned(),
             affects: affects.iter().map(|path| (*path).to_owned()).collect(),
+            pending_rule_checks: 0,
         }
     }
 
@@ -863,6 +1008,7 @@ mod tests {
             project_id: "project-1".to_owned(),
             identifier: "APP".to_owned(),
             adrs,
+            guardrails: None,
         }
     }
 
@@ -880,6 +1026,59 @@ mod tests {
         let path = folder.path().join(name);
         std::fs::create_dir(&path).unwrap();
         saved(&path.display().to_string(), adrs)
+    }
+
+    #[test]
+    fn the_header_should_warn_until_guardrails_are_added_and_then_offer_to_remove_them() {
+        use crate::features::guardrails::{self, Choice, SkillChoice};
+        let folder = TempDir::new().unwrap();
+        let mut repository = existing_repository(&folder, "app", Vec::new());
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repository.path)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(git.success());
+        let guardrails_of = |repository: &SavedRepository| {
+            let model = main_window_model(
+                &Profile::new("sam@example.com"),
+                std::slice::from_ref(repository),
+                Some(&repository.path),
+                None,
+            );
+            match model.middle.content {
+                MiddleContent::Repository(pane) => pane.guardrails,
+                MiddleContent::Hint(hint) => panic!("no repository pane: {hint}"),
+            }
+        };
+
+        let before = guardrails_of(&repository);
+        assert_eq!(before.warning, Some(GUARDRAILS_MISSING_LABEL));
+        assert_eq!(before.action_label, ADD_GUARDRAILS_LABEL);
+
+        let choice = Choice {
+            hook: true,
+            skill: SkillChoice::None,
+            command: "/bin/true".into(),
+        };
+        repository.guardrails = Some(guardrails::add(&repository.path, &choice, &[]).unwrap());
+        let after = guardrails_of(&repository);
+        assert_eq!(after.warning, None);
+        assert_eq!(after.action_label, REMOVE_GUARDRAILS_LABEL);
+    }
+
+    #[test]
+    fn a_row_with_rule_checks_waiting_should_say_how_many_and_offer_accept() {
+        let mut waiting = adr("A-1", "accepted", &[]);
+        waiting.pending_rule_checks = 2;
+        let mut one = adr("A-2", "accepted", &[]);
+        one.pending_rule_checks = 1;
+        let none = adr("A-3", "accepted", &[]);
+
+        assert_eq!(adr_row(&waiting).rule_checks_label.as_deref(), Some("2 Rule Checks to review"));
+        assert_eq!(adr_row(&one).rule_checks_label.as_deref(), Some("1 Rule Check to review"));
+        assert_eq!(adr_row(&none).rule_checks_label, None);
     }
 
     #[test]
@@ -1037,6 +1236,7 @@ mod tests {
                 affects: "src/api, docs".to_owned(),
                 status_label: "Accepted".to_owned(),
                 status: AdrStatus::Accepted,
+                rule_checks_label: None,
             }
         );
         assert_eq!(pane.adr_rows[1].status_label, "Proposed");
@@ -1127,6 +1327,8 @@ mod tests {
                     move |_, _, _| refreshes.set(refreshes.get() + 1)
                 },
                 move |_, _, _| sign_outs.set(sign_outs.get() + 1),
+                |_, _, _| {},
+                &|_| Box::new(|_, _, _| {}),
                 Some(
                     div()
                         .debug_selector(|| "chat-pane".to_owned())

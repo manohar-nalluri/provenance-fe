@@ -38,11 +38,25 @@ pub struct AgentServices {
     pub reconciliation: Arc<Reconciliation>,
     /// Keeps the embedded ADR Hub server running, when the app started it.
     server: Option<EmbeddedServer>,
+    /// The ADR Hub settings the server runs with, to start it again from the menu bar.
+    config: adrhub_mcp::Config,
 }
 
 struct EmbeddedServer {
-    _runtime: tokio::runtime::Runtime,
-    _server: adrhub_mcp::RunningServer,
+    runtime: tokio::runtime::Runtime,
+    server: adrhub_mcp::RunningServer,
+}
+
+impl EmbeddedServer {
+    /// Asks the server to stop and lets it finish on its own thread: open Agent connections
+    /// may take a while to close, and the caller is the UI thread.
+    fn stop(self) {
+        self.server.shutdown();
+        let EmbeddedServer { runtime, server } = self;
+        let _ = thread::Builder::new().name("adrhub-mcp-stop".into()).spawn(move || {
+            let _ = runtime.block_on(server.wait());
+        });
+    }
 }
 
 impl gpui::Global for AgentServices {}
@@ -86,6 +100,7 @@ impl AgentServices {
         // Opening the Local DB creates it on first launch.
         let hub = Arc::new(LocalDbRecords::open(&config.backend).map_err(StartError::LocalDb)?);
         let (url, server) = serve(config.clone())?;
+        let server_config = config.clone();
 
         let mcp = McpServer {
             url,
@@ -114,7 +129,34 @@ impl AgentServices {
             ticker.tick();
         })?;
 
-        Ok(Self { agent, gate, reconciliation, server })
+        Ok(Self { agent, gate, reconciliation, server, config: server_config })
+    }
+
+    /// Where the ADR Hub server listens.
+    pub fn server_addr(&self) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, self.config.port))
+    }
+
+    /// Where the Local DB lives.
+    pub fn local_db(&self) -> &adrhub_mcp::Backend {
+        &self.config.backend
+    }
+
+    /// Stops the ADR Hub server the app runs (Stop in the menu bar).
+    pub fn stop_server(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.stop();
+        }
+    }
+
+    /// Starts the ADR Hub server again (Start in the menu bar), unless something already
+    /// listens on its port.
+    pub fn start_server(&mut self) -> Result<(), StartError> {
+        if self.server.is_none() {
+            let (_, server) = serve(self.config.clone())?;
+            self.server = server;
+        }
+        Ok(())
     }
 
     /// Whether the app runs the ADR Hub server itself (rather than using one already running).
@@ -143,7 +185,7 @@ fn serve(config: adrhub_mcp::Config) -> Result<(String, Option<EmbeddedServer>),
         adrhub_mcp::start(config, listener).await.map_err(|e| io::Error::other(e.to_string()))
     })?;
     let url = format!("http://{}/mcp", server.addr());
-    Ok((url, Some(EmbeddedServer { _runtime: runtime, _server: server })))
+    Ok((url, Some(EmbeddedServer { runtime, server })))
 }
 
 #[cfg(test)]

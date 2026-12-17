@@ -24,7 +24,12 @@ use crate::{
         auth::{Auth, EndReason, LoginView, SessionEvent},
         chat::{self, ChatPane, ChatStore},
         conflicts::GateStatus,
+        guardrails::{
+            self,
+            view::{DialogEvent, GuardrailsDialog},
+        },
         home,
+        menu_bar::{self, login_item},
         repo_import::{
             self, ApiLinker, ImportEvent, ImportModel, ImportView, ImportViewEvent, LinkState, Linker,
         },
@@ -111,6 +116,8 @@ struct Root {
     storage: Storage,
     notices: Vec<SharedString>,
     popup: Option<ImportPopup>,
+    /// The Add Guardrails dialog, while open.
+    guardrails_dialog: Option<(Entity<GuardrailsDialog>, Subscription)>,
     imports: Vec<ImportSession>,
     /// Links that finished while the same email's list was still loading.
     pending: Vec<(SharedString, SavedRepository)>,
@@ -295,6 +302,7 @@ impl Root {
             storage: Storage::Unavailable,
             notices: Vec::new(),
             popup: None,
+            guardrails_dialog: None,
             imports: Vec::new(),
             pending: Vec::new(),
             syncing: false,
@@ -397,6 +405,15 @@ impl Root {
         self.notices = startup_notices(&self.storage, &loaded);
         self.saved = loaded.repositories;
         self.saved_owner = Some(email.clone());
+        let with_guardrails: Vec<PathBuf> = self
+            .saved
+            .iter()
+            .filter(|r| r.guardrails.is_some())
+            .map(|r| r.path.clone())
+            .collect();
+        for path in with_guardrails {
+            self.check_guardrails(&path);
+        }
         let (waiting, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|(owner, _)| *owner == email);
@@ -578,9 +595,198 @@ impl Root {
 
     fn select(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if let Screen::SignedIn { selected, .. } = &mut self.screen {
-            *selected = Some(path);
+            *selected = Some(path.clone());
+            self.check_guardrails(&path);
             self.sync_chat(cx);
             cx.notify();
+        }
+    }
+
+    /// Add Guardrails or Remove Guardrails, clicked in the Selected repository's header.
+    fn guardrails_clicked(&mut self, cx: &mut Context<Self>) {
+        let Screen::SignedIn {
+            selected: Some(path),
+            ..
+        } = &self.screen
+        else {
+            return;
+        };
+        let path = path.clone();
+        let Some(repository) = self.saved.iter().find(|r| r.path == path) else {
+            return;
+        };
+        match guardrails::status(&repository.path, repository.guardrails.as_ref()) {
+            guardrails::Status::NotAdded => {
+                let skills = home_folder()
+                    .map(|home| guardrails::discover_skills(&home, &path))
+                    .unwrap_or_default();
+                let dialog = cx.new(|cx| GuardrailsDialog::new(path, skills, cx));
+                let subscription =
+                    cx.subscribe(&dialog, |this, dialog, event: &DialogEvent, cx| {
+                        let repository = dialog.read(cx).repository.clone();
+                        this.guardrails_dialog = None;
+                        if let DialogEvent::Add { hook, skill } = event {
+                            this.add_guardrails(repository, *hook, skill.clone(), cx);
+                        }
+                        cx.notify();
+                    });
+                self.guardrails_dialog = Some((dialog, subscription));
+            }
+            _ => self.remove_guardrails(&path),
+        }
+        cx.notify();
+    }
+
+    /// Accepts the Rule Checks of record `adr_id` in the Selected repository, which the User
+    /// reviewed, then syncs so the hub (and so every teammate) gets them Accepted.
+    fn accept_rule_checks(&mut self, adr_id: String, cx: &mut Context<Self>) {
+        let Screen::SignedIn {
+            selected: Some(path),
+            ..
+        } = &self.screen
+        else {
+            return;
+        };
+        let (Some(repository), Some(services)) = (
+            self.saved.iter().find(|r| &r.path == path),
+            &self.services,
+        ) else {
+            return;
+        };
+        let identifier = repository.identifier.clone();
+        let path = path.clone();
+        let syncer = services.syncer.clone();
+        cx.spawn(async move |this, cx| {
+            let accepted = cx
+                .background_spawn({
+                    let adr_id = adr_id.clone();
+                    async move { syncer.accept_rule_checks(&identifier, &adr_id) }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match accepted {
+                    Ok(_) => {
+                        if let Some(adr) = this
+                            .saved
+                            .iter_mut()
+                            .find(|r| r.path == path)
+                            .and_then(|r| r.adrs.iter_mut().find(|a| a.adr_id == adr_id))
+                        {
+                            adr.pending_rule_checks = 0;
+                        }
+                        this.save_saved();
+                        this.sync_now(cx);
+                    }
+                    Err(e) => this.add_notice(format!("Could not accept the Rule Checks: {e}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The launch check for one repository: rewrites an older Guardrails file, follows the
+    /// app to where it is now, and puts back a review-skill block a plugin update removed. A
+    /// removed hook is only reported.
+    fn check_guardrails(&mut self, path: &std::path::Path) {
+        let Some(repository) = self.saved.iter().find(|r| r.path == path) else {
+            return;
+        };
+        let Some(installed) = repository.guardrails.clone() else {
+            return;
+        };
+        let (Some(home), Ok(command)) = (home_folder(), std::env::current_exe()) else {
+            return;
+        };
+        let repairable = match guardrails::status(path, Some(&installed)) {
+            guardrails::Status::NotAdded => return,
+            guardrails::Status::Added => false,
+            guardrails::Status::OutOfDate(stale) => stale.iter().any(|s| {
+                matches!(
+                    s,
+                    guardrails::Staleness::OldFile | guardrails::Staleness::SkillBlockMissing
+                )
+            }),
+        };
+        if !repairable && installed.command == command {
+            return;
+        }
+        match guardrails::refresh(path, &installed, &home, &command) {
+            Ok(updated) if updated != installed => {
+                if let Some(repository) = self.saved.iter_mut().find(|r| r.path == path) {
+                    repository.guardrails = Some(updated);
+                }
+                self.save_saved();
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.add_notice(format!("Could not bring Guardrails up to date: {e}").into())
+            }
+        }
+    }
+
+    fn add_guardrails(
+        &mut self,
+        repository: PathBuf,
+        hook: bool,
+        skill: guardrails::SkillChoice,
+        cx: &mut Context<Self>,
+    ) {
+        // Leftovers of Guardrails whose file was deleted by hand go first.
+        self.remove_guardrails(&repository);
+        let command = match std::env::current_exe() {
+            Ok(command) => command,
+            Err(e) => {
+                self.add_notice(format!("Could not add Guardrails: {e}").into());
+                cx.notify();
+                return;
+            }
+        };
+        let choice = guardrails::Choice {
+            hook,
+            skill,
+            command,
+        };
+        let others: Vec<guardrails::Installed> = self
+            .saved
+            .iter()
+            .filter(|r| r.path != repository)
+            .filter_map(|r| r.guardrails.clone())
+            .collect();
+        match guardrails::add(&repository, &choice, &others) {
+            Ok(installed) => {
+                if let Some(saved) = self.saved.iter_mut().find(|r| r.path == repository) {
+                    saved.guardrails = Some(installed);
+                }
+                self.save_saved();
+            }
+            Err(e) => self.add_notice(format!("Could not add Guardrails: {e}").into()),
+        }
+        cx.notify();
+    }
+
+    /// Takes out what Add Guardrails installed in the repository at `path`, if anything.
+    fn remove_guardrails(&mut self, path: &std::path::Path) {
+        // Another repository may share the same review skill; its block then stays.
+        let others: Vec<guardrails::Installed> = self
+            .saved
+            .iter()
+            .filter(|r| r.path != path)
+            .filter_map(|r| r.guardrails.clone())
+            .collect();
+        let Some(repository) = self.saved.iter_mut().find(|r| r.path == path) else {
+            return;
+        };
+        let Some(installed) = repository.guardrails.clone() else {
+            return;
+        };
+        match guardrails::remove(path, &installed, &others) {
+            Ok(()) => {
+                repository.guardrails = None;
+                self.save_saved();
+            }
+            Err(e) => self.add_notice(format!("Could not remove Guardrails: {e}").into()),
         }
     }
 
@@ -801,6 +1007,11 @@ impl Render for Root {
                 let on_select = |path: PathBuf| -> ClickHandler {
                     Box::new(cx.listener(move |this, _, _, cx| this.select(path.clone(), cx)))
                 };
+                let on_accept_checks = |adr_id: String| -> ClickHandler {
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.accept_rule_checks(adr_id.clone(), cx)
+                    }))
+                };
                 let profile = self
                     .profile
                     .clone()
@@ -819,8 +1030,11 @@ impl Render for Root {
                             std::thread::spawn(move || auth.sign_out());
                         }
                     }),
+                    cx.listener(|this, _, _, cx| this.guardrails_clicked(cx)),
+                    &on_accept_checks,
                     self.chat.clone().map(|chat| chat.into_any_element()),
                 );
+                let dialog = self.guardrails_dialog.as_ref().map(|(d, _)| d.clone());
                 div()
                     .size_full()
                     .relative()
@@ -830,6 +1044,9 @@ impl Render for Root {
                     })
                     .when_some(self.popup.as_ref(), |root, popup| {
                         root.child(repo_import::modal(popup.view.clone()))
+                    })
+                    .when_some(dialog, |root, dialog| {
+                        root.child(guardrails::view::modal(dialog))
                     })
                     .into_any_element()
             }
@@ -847,18 +1064,131 @@ pub fn run() {
                 cx.set_global(AgentStartFailure(e.to_string()));
             }
         }
-        let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(720.0), px(560.0))),
-                ..Default::default()
-            },
-            |_, cx| cx.new(Root::new),
-        )
-        .detach_and_log_err(cx);
+        start_at_login_by_default();
+        open_main_window(cx);
+        #[cfg(target_os = "macos")]
+        menu_bar_item(cx);
         cx.activate(true);
     });
+}
+
+fn open_main_window(cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(720.0), px(560.0))),
+            ..Default::default()
+        },
+        |_, cx| cx.new(Root::new),
+    )
+    .detach_and_log_err(cx);
+}
+
+/// Marks that the User turned Start at login off, so the app never turns it back on.
+fn login_opt_out_marker() -> PathBuf {
+    agent_services::data_dir().join("start-at-login-off")
+}
+
+/// Provenance starts at login unless the User turned that off.
+fn start_at_login_by_default() {
+    let (Some(home), Ok(program)) = (home_folder(), std::env::current_exe()) else {
+        return;
+    };
+    // Only an app bundle registers itself; a bare binary (a test run, say) never does.
+    let in_bundle = program.to_string_lossy().contains(".app/Contents/MacOS/");
+    if in_bundle
+        && !login_item::is_enabled(&home)
+        && !login_opt_out_marker().exists()
+        && let Err(e) = login_item::enable(&home, &program)
+    {
+        eprintln!("provenance: could not start at login: {e}");
+    }
+}
+
+/// How often the menu bar re-checks the server and the Local DB, and reads clicks.
+const MENU_BAR_TICK: std::time::Duration = std::time::Duration::from_millis(250);
+/// Status checks happen every this many ticks.
+const MENU_BAR_STATUS_EVERY: u32 = 20;
+
+/// The menu bar item: red or green status, Start/Stop, Open, Start at login, Quit.
+#[cfg(target_os = "macos")]
+fn menu_bar_item(cx: &mut App) {
+    use crate::features::menu_bar::status_item::{MenuAction, StatusItem};
+    let (sender, actions) = std::sync::mpsc::channel();
+    let Some(item) = StatusItem::new(sender) else {
+        return;
+    };
+    let show = |item: &StatusItem, cx: &App| {
+        let status = match cx.try_global::<AgentServices>() {
+            Some(services) => menu_bar::check_status(services.server_addr(), services.local_db()),
+            None => menu_bar::ServiceStatus {
+                server: false,
+                local_db: false,
+            },
+        };
+        let login = home_folder().is_some_and(|home| login_item::is_enabled(&home));
+        item.show(&menu_bar::menu_model(status, login));
+    };
+    show(&item, cx);
+    cx.spawn(async move |cx| {
+        let mut ticks = 0u32;
+        loop {
+            cx.background_executor().timer(MENU_BAR_TICK).await;
+            ticks = ticks.wrapping_add(1);
+            let mut changed = ticks.is_multiple_of(MENU_BAR_STATUS_EVERY);
+            while let Ok(action) = actions.try_recv() {
+                changed = true;
+                cx.update(|cx| match action {
+                    MenuAction::Open => {
+                        if cx.windows().is_empty() {
+                            open_main_window(cx);
+                        }
+                        cx.activate(true);
+                    }
+                    MenuAction::Toggle => toggle_server(cx),
+                    MenuAction::StartAtLogin => toggle_start_at_login(),
+                    MenuAction::Quit => cx.quit(),
+                });
+            }
+            if changed {
+                cx.update(|cx| show(&item, cx));
+            }
+        }
+    })
+    .detach();
+}
+
+/// Start or Stop in the menu bar.
+fn toggle_server(cx: &mut App) {
+    if !cx.has_global::<AgentServices>() {
+        return;
+    }
+    cx.update_global::<AgentServices, _>(|services, _| {
+        if menu_bar::check_status(services.server_addr(), services.local_db()).server {
+            services.stop_server();
+        } else if let Err(e) = services.start_server() {
+            eprintln!("provenance: could not start the ADR Hub server: {e}");
+        }
+    });
+}
+
+fn toggle_start_at_login() {
+    let (Some(home), Ok(program)) = (home_folder(), std::env::current_exe()) else {
+        return;
+    };
+    let marker = login_opt_out_marker();
+    let result = if login_item::is_enabled(&home) {
+        login_item::disable(&home).and_then(|()| std::fs::write(&marker, b""))
+    } else {
+        login_item::enable(&home, &program).and_then(|()| match std::fs::remove_file(&marker) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        })
+    };
+    if let Err(e) = result {
+        eprintln!("provenance: could not change Start at login: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -1051,6 +1381,7 @@ mod tests {
             project_id: "p1".into(),
             identifier: "A".into(),
             adrs: Vec::new(),
+            guardrails: None,
         }
     }
 
@@ -1835,6 +2166,7 @@ mod tests {
             title: "t".into(),
             status: "accepted".into(),
             affects: Vec::new(),
+            pending_rule_checks: 0,
         }
     }
 

@@ -20,11 +20,11 @@ pub struct RepoInfo {
     pub email: String,
 }
 
-/// Reads a repo's root, Project identifier and author email from git.
-pub async fn read_repo(
+/// Reads a repo's root and Project identifier from git: `(root, identifier)`.
+pub async fn read_project(
     path: &Path,
     git_global_config: Option<&Path>,
-) -> Result<RepoInfo, ToolError> {
+) -> Result<(PathBuf, String), ToolError> {
     if !path.exists() {
         return Err(ToolError::PathMissing(path.to_owned()));
     }
@@ -41,6 +41,18 @@ pub async fn read_repo(
         .await?
         .ok_or_else(|| ToolError::NoOrigin(root.clone()))?;
     let identifier = normalize_remote(&remote).ok_or(ToolError::BadRemote(remote))?;
+    Ok((root, identifier))
+}
+
+/// Reads a repo's root, Project identifier and author email from git.
+pub async fn read_repo(
+    path: &Path,
+    git_global_config: Option<&Path>,
+) -> Result<RepoInfo, ToolError> {
+    let (root, identifier) = read_project(path, git_global_config).await?;
+    let git = Git {
+        global_config: git_global_config,
+    };
     let email = git
         .output(&root, &["config", "--get", "user.email"])
         .await?
