@@ -10,7 +10,9 @@ use std::{
 use serde_json::json;
 
 use crate::{
-    conversation::{ConversationEvent, ConversationId, ConversationKind, ConversationState, Project},
+    conversation::{
+        ConversationEvent, ConversationId, ConversationKind, ConversationState, PermissionRequest, Project,
+    },
     records::{ConversationRecord, InMemoryRecordStore, RecordStore},
     driver::{ExitStatus, LaunchSpec, LineReader, LineWriter, ProcessControl, ProcessDriver},
     installation::{self, Installation},
@@ -79,6 +81,8 @@ struct Conversation {
     process: Option<Live>,
     next_generation: u64,
     subscribers: Vec<async_channel::Sender<ConversationEvent>>,
+    /// A Chat's undecided permission requests: request id → the tool's input.
+    permissions: HashMap<String, serde_json::Value>,
 }
 
 struct Live {
@@ -139,6 +143,7 @@ impl Agent {
                 process: None,
                 next_generation: 0,
                 subscribers: vec![],
+                permissions: HashMap::new(),
             };
             conversations.insert(conversation.record.id.clone(), conversation);
         }
@@ -196,6 +201,7 @@ impl Agent {
             process: None,
             next_generation: 0,
             subscribers: vec![],
+            permissions: HashMap::new(),
         };
         let events = conversation.subscribe();
         self.spawn(&mut conversation, Launch::Start)?;
@@ -224,6 +230,14 @@ impl Agent {
             return Ok(());
         }
         conversation.write(&protocol::interrupt_request(&format!("interrupt-{}", uuid::Uuid::new_v4())))
+    }
+
+    /// Approve or deny a Chat's [`ConversationEvent::PermissionRequested`].
+    pub fn decide_permission(&self, id: &ConversationId, request_id: &str, allow: bool) -> Result<(), AgentError> {
+        let mut conversations = self.shared.conversations.lock().unwrap();
+        let conversation = conversations.get_mut(id).ok_or(AgentError::UnknownConversation)?;
+        let input = conversation.permissions.remove(request_id).ok_or(AgentError::UnknownPermissionRequest)?;
+        conversation.write(&protocol::permission_reply(request_id, allow, &input))
     }
 
     /// Start an Agent process for a Chat that has none, picking up its history by id.
@@ -354,7 +368,21 @@ impl Shared {
                 let target = protocol::tool_target(&input);
                 c.emit(ConversationEvent::ToolActivity { tool: name, target });
             }
-            Incoming::PermissionRequest { .. } => {}
+            Incoming::PermissionRequest { request_id, tool_name, description, input } => match c.record.kind {
+                ConversationKind::Chat => {
+                    c.permissions.insert(request_id.clone(), input.clone());
+                    c.emit(ConversationEvent::PermissionRequested(PermissionRequest {
+                        id: request_id,
+                        tool: tool_name,
+                        description,
+                        input,
+                    }));
+                }
+                // Unattended work never escalates: deny, never turn it into a Question.
+                ConversationKind::Task => {
+                    let _ = c.write(&protocol::permission_reply(&request_id, false, &input));
+                }
+            },
             Incoming::Result(result) => on_chat_result(c, result),
             Incoming::Ignored => {}
         });
@@ -363,6 +391,7 @@ impl Shared {
     fn on_exit(&self, id: &ConversationId, generation: u64, status: ExitStatus) {
         self.with_live(id, generation, |c| {
             c.process = None;
+            c.permissions.clear();
             if c.record.state == ConversationState::Running {
                 c.emit(ConversationEvent::TurnEnded { interrupted: true });
                 c.emit(ConversationEvent::Error(exit_reason(status)));

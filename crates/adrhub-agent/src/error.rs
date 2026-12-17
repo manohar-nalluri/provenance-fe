@@ -12,6 +12,8 @@ pub enum AgentError {
     UnknownConversation,
     #[error("this Conversation already has an Agent running; only one may run at a time")]
     AlreadyRunning,
+    #[error("no such permission request is waiting for a decision")]
+    UnknownPermissionRequest,
     #[error("could not start the Agent: {0}")]
     Spawn(String),
     #[error("could not read or save Conversations: {0}")]
