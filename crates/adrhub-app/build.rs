@@ -5,7 +5,7 @@
 
 use std::{env, fs, path::Path};
 
-const KEYS: [&str; 2] = ["PROVENANCE_GOOGLE_CLIENT_SECRET", "PROVENANCE_API_URL"];
+const KEYS: [&str; 1] = ["PROVENANCE_GOOGLE_CLIENT_SECRET"];
 
 fn main() {
     let env_file =
