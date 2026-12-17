@@ -18,7 +18,7 @@ use crate::{
     ids,
     project::{self, RepoInfo},
     render,
-    store::{self, NewAdr},
+    store::{self, NewAdr, Status},
 };
 
 /// Shared by every connection.
@@ -148,6 +148,38 @@ pub struct ForFilesArgs {
     #[serde(default)]
     pub include_rejected: bool,
     /// Also return Superseded records, e.g. to see older decisions.
+    #[serde(default)]
+    pub include_superseded: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct ListAdrsArgs {
+    /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
+    /// your client advertises MCP roots.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// A keyword or phrase, matched ignoring case in each record's title, problem statement
+    /// and decisions taken.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Only records tagged with this Concept, by its name or an Alias (see get_concepts).
+    #[serde(default)]
+    pub concept: Option<String>,
+    /// Only records with this status: pending, accepted, rejected or superseded. Overrides
+    /// the include flags.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Only records you created (their author is your git `user.email`).
+    #[serde(default)]
+    pub mine: bool,
+    /// How many records to show, newest first: 20 if omitted, at most 50. The reply says how
+    /// many matched in total; narrow the search rather than raising the limit.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Also list Rejected records, e.g. to learn why an approach was turned down.
+    #[serde(default)]
+    pub include_rejected: bool,
+    /// Also list Superseded records, e.g. to see older decisions.
     #[serde(default)]
     pub include_superseded: bool,
 }
@@ -378,6 +410,20 @@ impl AdrHub {
     }
 
     #[tool(
+        description = "List the Project's Decision Records as one line each (ADR ID · status · \
+        title), newest first, optionally narrowed by keyword, Concept or Alias, status, or only \
+        your own. Use at the start of an interview to see what has been decided, then get_adr \
+        for the ones that matter. Shows 20 by default and says how many matched in total."
+    )]
+    async fn list_adrs(
+        &self,
+        Parameters(args): Parameters<ListAdrsArgs>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(self.list(args, &peer).await))
+    }
+
+    #[tool(
         description = "Add Aliases to an existing Concept, so teammates' other names for it find \
         the same Decision Records. An Alias can belong to only one Concept; adding one the \
         Concept already has is a no-op, so retries are safe."
@@ -592,6 +638,74 @@ impl AdrHub {
         ))
     }
 }
+
+impl AdrHub {
+    async fn list(&self, args: ListAdrsArgs, peer: &Peer<RoleServer>) -> Result<String, ToolError> {
+        let limit = match args.limit {
+            None => DEFAULT_LIST_LIMIT,
+            Some(0) => {
+                return Err(ToolError::Invalid(format!(
+                    "`limit` must be at least 1 (at most {MAX_LIST_LIMIT}); omit it for \
+                     {DEFAULT_LIST_LIMIT}."
+                )));
+            }
+            Some(n) => usize::try_from(n).map_or(MAX_LIST_LIMIT, |n| n.min(MAX_LIST_LIMIT)),
+        };
+        let status = match args.status.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => Some(Status::parse(name).ok_or_else(|| {
+                ToolError::Invalid(format!(
+                    "`status` `{name}` is not a status. Use one of: pending, accepted, \
+                     rejected, superseded."
+                ))
+            })?),
+            _ => None,
+        };
+        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let concept = match args.concept.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => Some(self.known_concept(&ctx, name).await?.concept),
+            _ => None,
+        };
+        let filter = store::ListFilter {
+            concept,
+            author: args.mine.then(|| ctx.repo.email.clone()),
+            query: args
+                .query
+                .map(|q| q.trim().to_owned())
+                .filter(|q| !q.is_empty()),
+            statuses: match status {
+                Some(status) => vec![status],
+                None => store::result_statuses(args.include_rejected, args.include_superseded),
+            },
+            limit,
+        };
+        let (adrs, total) = store::list_adrs(self.db(), ctx.project_id, &filter).await?;
+        let project = &ctx.repo.identifier;
+        let widen = if status.is_none() && !(args.include_rejected && args.include_superseded) {
+            " Pass include_rejected or include_superseded to see Rejected or Superseded ones."
+        } else {
+            ""
+        };
+        if adrs.is_empty() {
+            return Ok(format!("No matching Decision Records in {project}.{widen}"));
+        }
+        let shown = adrs.len();
+        let narrow = if shown < total {
+            " More matched than shown: narrow with query, concept, status or mine."
+        } else {
+            ""
+        };
+        Ok(format!(
+            "Decision Records in {project}, newest first (showing {shown} of {total}; get_adr \
+             shows each in full).{narrow}{widen}\n\n{}",
+            render::adr_lines(&adrs)
+        ))
+    }
+}
+
+/// How many records `list_adrs` shows when no `limit` is given.
+const DEFAULT_LIST_LIMIT: usize = 20;
+/// The most records `list_adrs` shows, whatever `limit` asks for.
+const MAX_LIST_LIMIT: usize = 50;
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for AdrHub {

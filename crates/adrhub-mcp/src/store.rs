@@ -76,6 +76,21 @@ pub enum Status {
 }
 
 impl Status {
+    pub const ALL: [Status; 4] = [
+        Status::Pending,
+        Status::Accepted,
+        Status::Rejected,
+        Status::Superseded,
+    ];
+
+    /// The status named `name`, ignoring case and surrounding spaces.
+    pub fn parse(name: &str) -> Option<Status> {
+        let name = name.trim();
+        Status::ALL
+            .into_iter()
+            .find(|s| s.as_str().eq_ignore_ascii_case(name))
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Status::Pending => "pending",
@@ -224,6 +239,60 @@ pub async fn adrs_for_files(
                 .any(|entry| paths.iter().any(|path| covers(entry, path)))
         })
         .collect())
+}
+
+/// What `list_adrs` narrows the Project's Decision Records by.
+#[derive(Debug, Clone)]
+pub struct ListFilter {
+    /// Matched literally and ignoring case in the title, problem statement and decisions taken.
+    pub query: Option<String>,
+    /// A glossary Concept name, compared as `concept_key`.
+    pub concept: Option<String>,
+    /// Only records created by this git email (ignoring case, as the author hash does).
+    pub author: Option<String>,
+    pub statuses: Vec<Status>,
+    pub limit: usize,
+}
+
+/// The Project's Decision Records matching `filter`, newest first, at most `filter.limit` of
+/// them, and how many matched in total.
+pub async fn list_adrs(
+    db: &Database,
+    project_id: ObjectId,
+    filter: &ListFilter,
+) -> Result<(Vec<AdrDoc>, usize), mongodb::error::Error> {
+    let statuses: Vec<&str> = filter.statuses.iter().map(|s| s.as_str()).collect();
+    let mut query = doc! { "project_id": project_id, "status": { "$in": statuses } };
+    if let Some(email) = &filter.author {
+        let exact = format!("^{}$", regex_escape(email.trim()));
+        query.insert("created_by", doc! { "$regex": exact, "$options": "i" });
+    }
+    if let Some(text) = &filter.query {
+        let pattern = doc! { "$regex": regex_escape(text), "$options": "i" };
+        query.insert(
+            "$or",
+            ["title", "problem_statement", "decisions_taken"]
+                .iter()
+                .map(|field| doc! { *field: pattern.clone() })
+                .collect::<Vec<_>>(),
+        );
+    }
+    if let Some(concept) = &filter.concept {
+        // Matches as `concept_key` does: ignoring case, outer spaces and inner spacing.
+        let words: Vec<String> = concept.split_whitespace().map(regex_escape).collect();
+        let exact = format!(r"^\s*{}\s*$", words.join(r"\s+"));
+        query.insert("concepts", doc! { "$regex": exact, "$options": "i" });
+    }
+    let adrs = db.collection::<AdrDoc>(ADRS);
+    let total = adrs.count_documents(query.clone()).await?;
+    let page: Vec<AdrDoc> = adrs
+        .find(query)
+        .sort(doc! { "created_at": -1, "adr_id": -1 })
+        .limit(i64::try_from(filter.limit).unwrap_or(i64::MAX))
+        .await?
+        .try_collect()
+        .await?;
+    Ok((page, usize::try_from(total).unwrap_or(usize::MAX)))
 }
 
 /// Whether an Affects entry covers a repo-relative path: they are equal, or the path lies
