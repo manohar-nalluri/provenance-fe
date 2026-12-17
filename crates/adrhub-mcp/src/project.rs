@@ -21,11 +21,16 @@ pub struct RepoInfo {
 }
 
 /// Reads a repo's root, Project identifier and author email from git.
-pub async fn read_repo(path: &Path, git_global_config: Option<&Path>) -> Result<RepoInfo, ToolError> {
+pub async fn read_repo(
+    path: &Path,
+    git_global_config: Option<&Path>,
+) -> Result<RepoInfo, ToolError> {
     if !path.exists() {
         return Err(ToolError::PathMissing(path.to_owned()));
     }
-    let git = Git { global_config: git_global_config };
+    let git = Git {
+        global_config: git_global_config,
+    };
     let root = git
         .output(path, &["rev-parse", "--show-toplevel"])
         .await?
@@ -58,9 +63,13 @@ impl Git<'_> {
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(dir).args(args).stdin(Stdio::null());
         if let Some(global) = self.global_config {
-            cmd.env("GIT_CONFIG_GLOBAL", global).env("GIT_CONFIG_NOSYSTEM", "1");
+            cmd.env("GIT_CONFIG_GLOBAL", global)
+                .env("GIT_CONFIG_NOSYSTEM", "1");
         }
-        let out = cmd.output().await.map_err(|e| ToolError::Git(e.to_string()))?;
+        let out = cmd
+            .output()
+            .await
+            .map_err(|e| ToolError::Git(e.to_string()))?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         Ok((out.status.success() && !text.is_empty()).then_some(text))
     }
@@ -82,7 +91,10 @@ pub fn normalize_remote(remote_url: &str) -> Option<String> {
         }
     };
     let path = path.trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches('/');
+    let path = path
+        .strip_suffix(".git")
+        .unwrap_or(path)
+        .trim_end_matches('/');
     let segments: Vec<&str> = path.split('/').collect();
     if host.is_empty() || segments.len() < 2 || segments.iter().any(|s| s.is_empty()) {
         return None;
@@ -91,7 +103,9 @@ pub fn normalize_remote(remote_url: &str) -> Option<String> {
 }
 
 fn strip_userinfo(authority: &str) -> &str {
-    authority.rsplit_once('@').map_or(authority, |(_, host)| host)
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
 }
 
 fn strip_port(host: &str) -> &str {

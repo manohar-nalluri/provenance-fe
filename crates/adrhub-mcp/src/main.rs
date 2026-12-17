@@ -17,7 +17,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, config.port))).await?;
     let db = config.mongo_db.clone();
     let server = adrhub_mcp::start(config, listener).await?;
-    tracing::info!("ADR Hub MCP server on http://{}/mcp (db {db})", server.addr());
+    tracing::info!(
+        "ADR Hub MCP server on http://{}/mcp (db {db})",
+        server.addr()
+    );
 
     tokio::signal::ctrl_c().await?;
     server.shutdown();

@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 /// Mongo URI used when `MONGO_URI` is unset: the backend's local replica set.
-pub const DEFAULT_MONGO_URI: &str = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true";
+pub const DEFAULT_MONGO_URI: &str =
+    "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true";
 /// Database name used when `MONGO_DB` is unset (same as the backend's example environment).
 pub const DEFAULT_MONGO_DB: &str = "provenance";
 /// Port used when `ADRHUB_MCP_PORT` is unset.
@@ -34,10 +35,13 @@ impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         let var = |name| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
         let port = match var("ADRHUB_MCP_PORT") {
-            Some(raw) => raw.trim().parse().map_err(|e: std::num::ParseIntError| ConfigError {
-                name: "ADRHUB_MCP_PORT",
-                reason: e.to_string(),
-            })?,
+            Some(raw) => raw
+                .trim()
+                .parse()
+                .map_err(|e: std::num::ParseIntError| ConfigError {
+                    name: "ADRHUB_MCP_PORT",
+                    reason: e.to_string(),
+                })?,
             None => DEFAULT_PORT,
         };
         Ok(Self {
