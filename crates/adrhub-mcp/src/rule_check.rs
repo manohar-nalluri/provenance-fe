@@ -3,7 +3,7 @@
 
 use std::str::FromStr;
 
-use ast_grep_core::Pattern;
+use ast_grep_core::{Language, Pattern, tree_sitter::LanguageExt};
 use ast_grep_language::SupportLang;
 use serde::{Deserialize, Serialize};
 
@@ -100,4 +100,35 @@ pub fn carry_status<'a>(
 /// Whether two lists hold the same checks in the same order (status aside).
 pub fn same_checks(a: &[RuleCheck], b: &[RuleCheck]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_check(y))
+}
+
+/// Code a Rule Check found: 1-based first and last line, and the first line of its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    pub first_line: usize,
+    pub last_line: usize,
+    pub text: String,
+}
+
+/// Where `check` matches `source`, the contents of `file`. Nothing when the file is not in the
+/// check's language or the stored pattern no longer builds.
+pub fn find(check: &RuleCheck, file: &str, source: &str) -> Vec<Hit> {
+    let Some(lang) = language(&check.language) else {
+        return Vec::new();
+    };
+    if SupportLang::from_path(file) != Some(lang) {
+        return Vec::new();
+    }
+    let Ok(pattern) = Pattern::try_new(&check.pattern, lang) else {
+        return Vec::new();
+    };
+    let root = lang.ast_grep(source);
+    root.root()
+        .find_all(&pattern)
+        .map(|m| Hit {
+            first_line: m.start_pos().line() + 1,
+            last_line: m.end_pos().line() + 1,
+            text: m.text().lines().next().unwrap_or_default().trim().to_owned(),
+        })
+        .collect()
 }

@@ -1,8 +1,9 @@
 //! `adrhub check`: the Citation Check (Guardrails). Reads a change from git and the Project's
-//! Decision Records from the Local DB, and refuses a change that loses a Citation.
+//! Decision Records from the Local DB, refuses a change that loses a Citation, and runs the
+//! Rule Checks of the records that govern the changed files (ADR 0010).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::LazyLock,
@@ -15,7 +16,8 @@ use crate::{
     config::Backend,
     db::{Db, DbError},
     project,
-    store::{self, AdrDoc},
+    rule_check::{self, CheckStatus},
+    store::{self, AdrDoc, Status},
 };
 
 /// What to check.
@@ -39,10 +41,11 @@ pub struct Finding {
     pub message: String,
 }
 
-/// What the check found.
+/// What the check found. Failures fail the check; warnings (Pending Rule Checks) do not.
 #[derive(Debug, Default)]
 pub struct Report {
     pub failures: Vec<Finding>,
+    pub warnings: Vec<Finding>,
 }
 
 impl Report {
@@ -90,7 +93,71 @@ pub async fn run(dir: &Path, options: &Options) -> Result<Report, CheckError> {
 
     let diff = git_diff(&root, options.base.as_deref(), git_config).await?;
     let changes = parse_diff(&diff);
-    Ok(citation_check(&changes, &records))
+    let mut report = citation_check(&changes, &records);
+    for (file, lines) in &changes.added_lines {
+        let source = match &options.base {
+            // Since a base: the working tree, as `git diff <base>` compares it.
+            Some(_) => tokio::fs::read_to_string(root.join(file)).await.ok(),
+            None => staged(&root, file, git_config).await?,
+        };
+        if let Some(source) = source {
+            run_rule_checks(file, &source, lines, &records, &mut report);
+        }
+    }
+    Ok(report)
+}
+
+/// The staged content of `file`, or `None` if it is not text.
+async fn staged(
+    root: &Path,
+    file: &str,
+    git_global_config: Option<&Path>,
+) -> Result<Option<String>, CheckError> {
+    let out = git(root, &["show", &format!(":{file}")], git_global_config).await?;
+    Ok(String::from_utf8(out).ok())
+}
+
+/// Runs the Rule Checks of the latest Pending or Accepted records that Affect `file`, reporting
+/// only matches on `lines` (the ones the change adds): code the change does not touch is not
+/// its problem. Accepted checks fail; Pending checks warn.
+fn run_rule_checks(
+    file: &str,
+    source: &str,
+    lines: &BTreeSet<usize>,
+    records: &BTreeMap<String, AdrDoc>,
+    report: &mut Report,
+) {
+    let governing = records.values().filter(|r| {
+        matches!(r.status, Status::Pending | Status::Accepted)
+            && r.superseded_by.is_none()
+            && affects(r, file)
+    });
+    for record in governing {
+        for check in &record.rule_checks {
+            let rule = usize::try_from(check.rule)
+                .ok()
+                .and_then(|n| record.rules.get(n.checked_sub(1)?))
+                .map_or("", String::as_str);
+            for hit in rule_check::find(check, file, source) {
+                if !(hit.first_line..=hit.last_line).any(|l| lines.contains(&l)) {
+                    continue;
+                }
+                let finding = Finding {
+                    file: file.to_owned(),
+                    line: hit.first_line,
+                    adr_id: record.adr_id.clone(),
+                    message: format!(
+                        "breaks Rule {} of {} (\"{rule}\"): {} Found `{}`.",
+                        check.rule, record.adr_id, check.message, hit.text
+                    ),
+                };
+                match check.status {
+                    CheckStatus::Accepted => report.failures.push(finding),
+                    CheckStatus::Pending => report.warnings.push(finding),
+                }
+            }
+        }
+    }
 }
 
 /// Opens the Local DB without creating it: a missing file means the app has never run here.
@@ -111,15 +178,20 @@ async fn git_diff(
     base: Option<&str>,
     git_global_config: Option<&Path>,
 ) -> Result<String, CheckError> {
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0"];
+    args.push(base.unwrap_or("--cached"));
+    let out = git(root, &args, git_global_config).await?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Runs git in `root` and returns its output; fails if git does.
+async fn git(
+    root: &Path,
+    args: &[&str],
+    git_global_config: Option<&Path>,
+) -> Result<Vec<u8>, CheckError> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(root)
-        .args(["diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0"]);
-    match base {
-        Some(base) => cmd.arg(base),
-        None => cmd.arg("--cached"),
-    };
-    cmd.stdin(Stdio::null());
+    cmd.arg("-C").arg(root).args(args).stdin(Stdio::null());
     if let Some(global) = git_global_config {
         cmd.env("GIT_CONFIG_GLOBAL", global)
             .env("GIT_CONFIG_NOSYSTEM", "1");
@@ -133,7 +205,7 @@ async fn git_diff(
             String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
 }
 
 /// A Citation on a removed or added line of the change.
@@ -149,19 +221,35 @@ struct CitedLine {
 struct Changes {
     removed: Vec<CitedLine>,
     added: Vec<CitedLine>,
+    /// Every line the change adds, by file (new line numbers), for Rule Checks.
+    added_lines: BTreeMap<String, BTreeSet<usize>>,
 }
 
-/// Reads the Citations a `git diff -U0 --no-renames` removes and adds.
+/// Reads the Citations a `git diff -U0 --no-renames` removes and adds, and the lines it adds.
 fn parse_diff(diff: &str) -> Changes {
     let mut changes = Changes::default();
     let (mut old_file, mut new_file) = (String::new(), String::new());
     let (mut old_line, mut new_line) = (0usize, 0usize);
+    // `--- ` and `+++ ` name files only in a file's header, before its first hunk; inside a
+    // hunk they are a removed `-- ` or added `++ ` line (an SQL comment, say).
+    let mut in_header = false;
     for line in diff.lines() {
-        if let Some(path) = line.strip_prefix("--- ") {
-            old_file = diff_path(path);
-        } else if let Some(path) = line.strip_prefix("+++ ") {
-            new_file = diff_path(path);
-        } else if let Some(hunk) = line.strip_prefix("@@ ") {
+        if line.starts_with("diff --git ") {
+            in_header = true;
+            continue;
+        }
+        if in_header {
+            if let Some(path) = line.strip_prefix("--- ") {
+                old_file = diff_path(path);
+            } else if let Some(path) = line.strip_prefix("+++ ") {
+                new_file = diff_path(path);
+            } else if let Some(hunk) = line.strip_prefix("@@ ") {
+                in_header = false;
+                (old_line, new_line) = hunk_starts(hunk);
+            }
+            continue;
+        }
+        if let Some(hunk) = line.strip_prefix("@@ ") {
             (old_line, new_line) = hunk_starts(hunk);
         } else if let Some(text) = line.strip_prefix('-') {
             for adr_id in citations(text) {
@@ -180,6 +268,11 @@ fn parse_diff(diff: &str) -> Changes {
                     adr_id,
                 });
             }
+            changes
+                .added_lines
+                .entry(new_file.clone())
+                .or_default()
+                .insert(new_line);
             new_line += 1;
         }
     }
@@ -300,11 +393,13 @@ fn affects(record: &AdrDoc, file: &str) -> bool {
     record.affects.iter().any(|entry| store::covers(entry, file))
 }
 
-/// The report as JSON: `{ "passed": bool, "failures": [{ file, line, adr_id, message }] }`.
+/// The report as JSON: `{ "passed": bool, "failures": [Finding], "warnings": [Finding] }`,
+/// each Finding `{ file, line, adr_id, message }`.
 pub fn render_json(report: &Report) -> String {
     let value = serde_json::json!({
         "passed": report.passed(),
         "failures": report.failures,
+        "warnings": report.warnings,
     });
     format!("{value}\n")
 }
@@ -314,6 +409,12 @@ pub fn render(report: &Report) -> String {
     let mut out = String::new();
     for f in &report.failures {
         out.push_str(&format!("FAIL {}:{} {}: {}\n", f.file, f.line, f.adr_id, f.message));
+    }
+    for w in &report.warnings {
+        out.push_str(&format!(
+            "WARN {}:{} {}: {} (Pending Rule Check: warns until Accepted)\n",
+            w.file, w.line, w.adr_id, w.message
+        ));
     }
     if report.passed() {
         out.push_str("Citation Check passed.\n");

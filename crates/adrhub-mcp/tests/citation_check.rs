@@ -310,3 +310,19 @@ async fn a_rejected_record_still_keeps_its_citations() {
 
     assert_eq!(env.adrhub(&repo, &["check"]).code, 1);
 }
+
+#[tokio::test]
+async fn a_removed_sql_comment_line_is_not_mistaken_for_a_file_header() {
+    let (env, repo, agent) = setup().await;
+    let id = create(&agent, &repo, "line-rounding", &["db"]).await;
+    write_file(&repo, "db/q.sql", &format!("select 1;\n-- tidy me\n-- Decision: {id}\n"));
+    commit_all(&repo, "query");
+
+    // Both lines removed: in the diff `-- tidy me` reads `--- tidy me`, like a file header.
+    write_file(&repo, "db/q.sql", "select 1;\n");
+    stage_all(&repo);
+    let out = env.adrhub(&repo, &["check"]);
+
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(out.stdout.contains("db/q.sql:3"), "{out:?}");
+}
