@@ -75,10 +75,10 @@ impl GuardrailsDialog {
     }
 
     fn choice(&self) -> SkillChoice {
-        match &self.chosen {
-            Some(path) => SkillChoice::Skill(path.clone()),
-            None => SkillChoice::None,
-        }
+        self.chosen
+            .as_ref()
+            .and_then(|path| self.skills.iter().find(|s| &s.path == path))
+            .map_or(SkillChoice::None, |skill| SkillChoice::Skill(skill.clone()))
     }
 }
 

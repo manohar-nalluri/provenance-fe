@@ -48,10 +48,14 @@ struct EmbeddedServer {
 }
 
 impl EmbeddedServer {
+    /// Asks the server to stop and lets it finish on its own thread: open Agent connections
+    /// may take a while to close, and the caller is the UI thread.
     fn stop(self) {
         self.server.shutdown();
         let EmbeddedServer { runtime, server } = self;
-        let _ = runtime.block_on(server.wait());
+        let _ = thread::Builder::new().name("adrhub-mcp-stop".into()).spawn(move || {
+            let _ = runtime.block_on(server.wait());
+        });
     }
 }
 

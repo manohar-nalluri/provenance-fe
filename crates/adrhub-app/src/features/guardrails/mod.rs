@@ -57,8 +57,16 @@ pub struct Choice {
 pub enum SkillChoice {
     /// The User has none: install the app's own Decision Review skill in the repository.
     None,
-    /// The `SKILL.md` of the User's own review skill: append the Guardrails block to it.
-    Skill(PathBuf),
+    /// The User's own review skill: append the Guardrails block to its `SKILL.md`.
+    Skill(FoundSkill),
+}
+
+/// Which review skill Guardrails extend, by where it comes from and its name, so it is found
+/// again after a plugin update moves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRef {
+    pub name: String,
+    pub source: SkillSource,
 }
 
 /// Text appended to a file that may have existed before: Remove strips exactly `text`, and
@@ -90,6 +98,9 @@ pub struct Installed {
     /// the block (another repository added it).
     #[serde(default)]
     pub skill_block: Option<Appended>,
+    /// The review skill that block is in.
+    #[serde(default)]
+    pub skill: Option<SkillRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +128,18 @@ pub enum GuardrailsError {
     AlreadyThere(PathBuf),
     #[error("the review skill {} is not there", .0.display())]
     SkillMissing(PathBuf),
+    #[error(
+        "git hooks for this repository live in {}, inside the repository, so a hook there could \
+         be committed. Untick the pre-commit hook, or point core.hooksPath outside the repository.",
+        .0.display()
+    )]
+    HooksInRepository(PathBuf),
+    #[error(
+        "the review skill {} is committed to this repository, so changing it would change the \
+         repository. Pick another skill, or None.",
+        .0.display()
+    )]
+    SkillTracked(PathBuf),
     #[error("could not write Guardrails: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -136,10 +159,17 @@ pub fn add(repo: &Path, choice: &Choice, others: &[Installed]) -> Result<Install
         SkillChoice::None if skill_dir.exists() => {
             return Err(GuardrailsError::AlreadyThere(skill_dir));
         }
-        SkillChoice::Skill(skill) if !skill.is_file() => {
-            return Err(GuardrailsError::SkillMissing(skill.clone()));
+        SkillChoice::Skill(skill) if !skill.path.is_file() => {
+            return Err(GuardrailsError::SkillMissing(skill.path.clone()));
+        }
+        SkillChoice::Skill(skill) if tracked(repo, &skill.path) => {
+            return Err(GuardrailsError::SkillTracked(skill.path.clone()));
         }
         _ => {}
+    }
+    // Guardrails never write where git could commit them (Manohar-ADR-003).
+    if choice.hook && inside_work_tree(repo, &hooks_dir) {
+        return Err(GuardrailsError::HooksInRepository(hooks_dir));
     }
 
     let mut installed = Installed {
@@ -154,6 +184,7 @@ pub fn add(repo: &Path, choice: &Choice, others: &[Installed]) -> Result<Install
         files: Vec::new(),
         folders: Vec::new(),
         skill_block: None,
+        skill: None,
     };
     let result = (|| {
         write_new(&guide, &guardrails_file(&choice.command), &mut installed)?;
@@ -164,13 +195,17 @@ pub fn add(repo: &Path, choice: &Choice, others: &[Installed]) -> Result<Install
                 excluded.push(format!("/{LOCAL_SKILL_DIR}/"));
             }
             SkillChoice::Skill(skill) => {
-                let mut block = insert_skill_block(skill)?;
+                installed.skill = Some(SkillRef {
+                    name: skill.name.clone(),
+                    source: skill.source.clone(),
+                });
+                let mut block = insert_skill_block(&skill.path)?;
                 if block.text.is_empty() {
                     // Already there: remember what the repository that added it appended.
                     if let Some(theirs) = others
                         .iter()
                         .filter_map(|o| o.skill_block.as_ref())
-                        .find(|b| b.path == *skill && !b.text.is_empty())
+                        .find(|b| b.path == skill.path && !b.text.is_empty())
                     {
                         block.text = theirs.text.clone();
                     }
@@ -189,22 +224,24 @@ pub fn add(repo: &Path, choice: &Choice, others: &[Installed]) -> Result<Install
         )?;
         if choice.hook {
             let hook = hooks_dir.join("pre-commit");
-            let block = format!(
-                "{HOOK_START}\n{} check || exit $?\n{HOOK_END}\n",
-                shell_quote(&choice.command)
-            );
-            let fresh = !hook.exists();
-            let text = if fresh { format!("#!/bin/sh\n{block}") } else { block };
-            let mut appended = append(&hook, &text, &mut installed.folders)?;
-            appended.previous_mode = make_executable(&hook)?;
-            installed.hook = Some(appended);
+            // Recorded before anything else can fail, so a failed Add takes it back out.
+            installed.hook = Some(insert_hook_block(
+                &hook,
+                &hook_block(&choice.command),
+                &mut installed.folders,
+            )?);
+            let previous_mode = make_executable(&hook)?;
+            if let Some(appended) = &mut installed.hook {
+                appended.previous_mode = previous_mode;
+            }
         }
         Ok::<_, GuardrailsError>(())
     })();
     match result {
         Ok(()) => Ok(installed),
         Err(e) => {
-            let _ = remove(repo, &installed, &[]);
+            // `others` keep a review-skill block they share with this repository.
+            let _ = remove(repo, &installed, others);
             Err(e)
         }
     }
@@ -246,17 +283,131 @@ pub fn remove(
     Ok(())
 }
 
-/// The launch check: rewrites the Guardrails file with this app's version and puts back a
-/// review-skill block that went missing. A removed hook is left removed: the User may have
-/// meant it.
-pub fn refresh(repo: &Path, installed: &Installed) -> Result<(), GuardrailsError> {
-    fs::write(repo.join(GUARDRAILS_FILE), guardrails_file(&installed.command))?;
-    if let Some(block) = &installed.skill_block
-        && block.path.is_file()
-    {
-        insert_skill_block(&block.path)?;
+/// The launch check. Rewrites the Guardrails file with this app's version, points the hook
+/// and the file at `command` (where the app is now: it may have moved), and puts back a
+/// review-skill block that went missing, finding the skill again under `home` if a plugin
+/// update moved it. A removed hook is left removed: the User may have meant it. Returns what
+/// is installed now.
+pub fn refresh(
+    repo: &Path,
+    installed: &Installed,
+    home: &Path,
+    command: &Path,
+) -> Result<Installed, GuardrailsError> {
+    let mut installed = installed.clone();
+    fs::write(repo.join(GUARDRAILS_FILE), guardrails_file(command))?;
+    if installed.command != command {
+        if let Some(hook) = &mut installed.hook {
+            let new_block = hook_block(command);
+            if let Ok(text) = fs::read_to_string(&hook.path)
+                && let Some(old) = text.rfind(&hook.text)
+            {
+                let new_text = hook.text.replace(&hook_block(&installed.command), &new_block);
+                let updated = format!(
+                    "{}{new_text}{}",
+                    &text[..old],
+                    &text[old + hook.text.len()..]
+                );
+                fs::write(&hook.path, updated)?;
+                hook.text = new_text;
+            }
+        }
+        installed.command = command.to_owned();
     }
-    Ok(())
+    if let Some(block) = installed.skill_block.clone() {
+        let present = fs::read_to_string(&block.path).is_ok_and(|t| t.contains(SKILL_BLOCK_START));
+        if !present {
+            // A plugin update moves its skills to a new install path: look the skill up again.
+            let current = installed
+                .skill
+                .as_ref()
+                .and_then(|wanted| {
+                    discover_skills(home, repo)
+                        .into_iter()
+                        .find(|s| s.name == wanted.name && s.source == wanted.source)
+                })
+                .map(|s| s.path)
+                .unwrap_or(block.path.clone());
+            if current.is_file() {
+                installed.skill_block = Some(insert_skill_block(&current)?);
+            }
+        }
+    }
+    Ok(installed)
+}
+
+/// The lines the pre-commit hook gets.
+fn hook_block(command: &Path) -> String {
+    format!(
+        "{HOOK_START}\n{} check || exit $?\n{HOOK_END}\n",
+        shell_quote(command)
+    )
+}
+
+/// Puts `block` into the hook at `hook` right after its `#!` line, so it runs before anything
+/// that ends the hook early (`exec`, `exit`); creates the hook if there is none.
+fn insert_hook_block(
+    hook: &Path,
+    block: &str,
+    folders: &mut Vec<PathBuf>,
+) -> Result<Appended, GuardrailsError> {
+    let existing = match fs::read_to_string(hook) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return append(hook, &format!("#!/bin/sh\n{block}"), folders);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let at = match existing.strip_prefix("#!") {
+        Some(rest) => rest.find('\n').map_or(existing.len(), |end| end + 3),
+        None => 0,
+    };
+    let (head, tail) = existing.split_at(at);
+    let text = if head.is_empty() || head.ends_with('\n') {
+        block.to_owned()
+    } else {
+        format!("\n{block}")
+    };
+    fs::write(hook, format!("{head}{text}{tail}"))?;
+    Ok(Appended {
+        path: hook.to_owned(),
+        text,
+        created: false,
+        previous_mode: None,
+    })
+}
+
+/// Whether `path` lies inside the work tree of the repository at `repo`.
+fn inside_work_tree(repo: &Path, path: &Path) -> bool {
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    let root = git_output(repo, &["rev-parse", "--show-toplevel"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.to_owned());
+    let git_dir = git_output(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .map(PathBuf::from);
+    let path = canonical(path);
+    path.starts_with(canonical(&root))
+        && !git_dir.is_some_and(|dir| path.starts_with(canonical(&dir)))
+}
+
+/// Whether git tracks `path` in the repository at `repo`.
+fn tracked(repo: &Path, path: &Path) -> bool {
+    inside_work_tree(repo, path)
+        && Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["ls-files", "--error-unmatch", "--"])
+            .arg(path)
+            .output()
+            .is_ok_and(|out| out.status.success())
+}
+
+fn git_output(repo: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git").arg("-C").arg(repo).args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 /// Where Guardrails stand for the repository at `repo`, given what was installed.
@@ -347,7 +498,7 @@ fn remove_skill_block(block: &Appended) -> Result<(), GuardrailsError> {
 }
 
 /// Where a review skill was found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SkillSource {
     /// `~/.claude/skills`.
     Global,

@@ -592,8 +592,9 @@ impl Root {
         cx.notify();
     }
 
-    /// The launch check for one repository: rewrites an older Guardrails file and puts back a
-    /// review-skill block a plugin update removed. A removed hook is only reported.
+    /// The launch check for one repository: rewrites an older Guardrails file, follows the
+    /// app to where it is now, and puts back a review-skill block a plugin update removed. A
+    /// removed hook is only reported.
     fn check_guardrails(&mut self, path: &std::path::Path) {
         let Some(repository) = self.saved.iter().find(|r| r.path == path) else {
             return;
@@ -601,18 +602,33 @@ impl Root {
         let Some(installed) = repository.guardrails.clone() else {
             return;
         };
-        let guardrails::Status::OutOfDate(stale) = guardrails::status(path, Some(&installed))
-        else {
+        let (Some(home), Ok(command)) = (home_folder(), std::env::current_exe()) else {
             return;
         };
-        let repairable = stale.iter().any(|s| {
-            matches!(
-                s,
-                guardrails::Staleness::OldFile | guardrails::Staleness::SkillBlockMissing
-            )
-        });
-        if repairable && let Err(e) = guardrails::refresh(path, &installed) {
-            self.add_notice(format!("Could not bring Guardrails up to date: {e}").into());
+        let repairable = match guardrails::status(path, Some(&installed)) {
+            guardrails::Status::NotAdded => return,
+            guardrails::Status::Added => false,
+            guardrails::Status::OutOfDate(stale) => stale.iter().any(|s| {
+                matches!(
+                    s,
+                    guardrails::Staleness::OldFile | guardrails::Staleness::SkillBlockMissing
+                )
+            }),
+        };
+        if !repairable && installed.command == command {
+            return;
+        }
+        match guardrails::refresh(path, &installed, &home, &command) {
+            Ok(updated) if updated != installed => {
+                if let Some(repository) = self.saved.iter_mut().find(|r| r.path == path) {
+                    repository.guardrails = Some(updated);
+                }
+                self.save_saved();
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.add_notice(format!("Could not bring Guardrails up to date: {e}").into())
+            }
         }
     }
 

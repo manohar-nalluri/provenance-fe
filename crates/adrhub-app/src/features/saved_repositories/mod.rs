@@ -220,6 +220,7 @@ mod tests {
             files: vec![PathBuf::from("/r/a/.provenance/guardrails.md")],
             folders: vec![PathBuf::from("/r/a/.provenance")],
             skill_block: None,
+            skill: None,
         });
         save(dir.path(), "a@b.com", std::slice::from_ref(&repo)).unwrap();
         assert_eq!(load(dir.path(), "a@b.com").repositories, vec![repo]);

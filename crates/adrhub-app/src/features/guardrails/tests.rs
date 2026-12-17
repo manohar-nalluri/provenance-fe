@@ -112,7 +112,8 @@ fn an_existing_pre_commit_hook_keeps_working_and_comes_back_unchanged_after_remo
 
     let installed = add(repo.path(), &with_hook(), &[]).unwrap();
     let text = std::fs::read_to_string(&hook).unwrap();
-    assert!(text.starts_with("#!/bin/sh\ncargo fmt --check\n"), "{text}");
+    assert!(text.starts_with("#!/bin/sh\n"), "{text}");
+    assert!(text.ends_with("cargo fmt --check"), "the User's own lines stay: {text}");
     assert!(text.contains(&format!("'{COMMAND}' check")), "{text}");
 
     remove(repo.path(), &installed, &[]).unwrap();
@@ -133,15 +134,47 @@ fn remove_leaves_the_repository_byte_for_byte_as_before() {
 }
 
 #[test]
-fn a_custom_hooks_path_is_respected() {
+fn a_custom_hooks_path_outside_the_repository_is_respected() {
     let repo = repo();
-    git(repo.path(), &["config", "core.hooksPath", ".githooks"]);
-    std::fs::create_dir(repo.path().join(".githooks")).unwrap();
+    let hooks = tempfile::tempdir().unwrap();
+    git(repo.path(), &["config", "core.hooksPath", hooks.path().to_str().unwrap()]);
 
     add(repo.path(), &with_hook(), &[]).unwrap();
 
-    assert!(repo.path().join(".githooks/pre-commit").exists());
+    assert!(hooks.path().join("pre-commit").exists());
     assert!(!repo.path().join(".git/hooks/pre-commit").exists());
+}
+
+#[test]
+fn a_hooks_folder_inside_the_work_tree_is_refused_so_nothing_reaches_a_commit() {
+    let repo = repo();
+    git(repo.path(), &["config", "core.hooksPath", ".husky"]);
+    std::fs::create_dir(repo.path().join(".husky")).unwrap();
+    std::fs::write(repo.path().join(".husky/pre-commit"), "#!/bin/sh\nnpm test\n").unwrap();
+    let before = snapshot(repo.path());
+
+    let err = add(repo.path(), &with_hook(), &[]).unwrap_err();
+
+    assert!(matches!(err, GuardrailsError::HooksInRepository(_)), "{err}");
+    assert_eq!(snapshot(repo.path()), before);
+    // Without the hook, Guardrails can still be added.
+    let choice = Choice { hook: false, ..with_hook() };
+    assert!(add(repo.path(), &choice, &[]).is_ok());
+}
+
+#[test]
+fn a_hook_that_ends_with_exec_still_runs_the_check_first() {
+    let repo = repo();
+    let hook = repo.path().join(".git/hooks/pre-commit");
+    std::fs::write(&hook, "#!/usr/bin/env bash\nexec pre-commit run\n").unwrap();
+
+    add(repo.path(), &with_hook(), &[]).unwrap();
+
+    let text = std::fs::read_to_string(&hook).unwrap();
+    let check = text.find(&format!("'{COMMAND}' check")).expect("check line");
+    let exec = text.find("exec pre-commit").expect("the User's exec");
+    assert!(check < exec, "{text}");
+    assert!(text.starts_with("#!/usr/bin/env bash\n"), "{text}");
 }
 
 #[test]
@@ -190,7 +223,7 @@ fn an_older_guardrails_file_is_out_of_date_and_refresh_rewrites_it() {
         status(repo.path(), Some(&installed)),
         Status::OutOfDate(vec![Staleness::OldFile])
     );
-    refresh(repo.path(), &installed).unwrap();
+    let installed = refresh(repo.path(), &installed, home_for_refresh().path(), Path::new(COMMAND)).unwrap();
     assert_eq!(status(repo.path(), Some(&installed)), Status::Added);
 }
 
@@ -229,7 +262,7 @@ fn the_guardrails_file_names_the_apps_check_command_and_the_review_steps() {
 
     // A refresh keeps naming the same command.
     std::fs::write(repo.path().join(GUARDRAILS_FILE), "<!-- provenance-guardrails v0 -->\n").unwrap();
-    refresh(repo.path(), &installed).unwrap();
+    refresh(repo.path(), &installed, home_for_refresh().path(), Path::new(COMMAND)).unwrap();
     let guide = std::fs::read_to_string(repo.path().join(GUARDRAILS_FILE)).unwrap();
     assert!(guide.contains(&format!("'{COMMAND}' check --base")), "{guide}");
 }
@@ -271,9 +304,18 @@ fn home_with_skills() -> tempfile::TempDir {
 
 fn with_skill(skill: &Path) -> Choice {
     Choice {
-        skill: SkillChoice::Skill(skill.to_owned()),
+        skill: SkillChoice::Skill(FoundSkill {
+            name: "code-review".into(),
+            source: SkillSource::Global,
+            path: skill.to_owned(),
+        }),
         ..with_hook()
     }
+}
+
+/// A home folder with no skills, for refreshes that need none.
+fn home_for_refresh() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
 }
 
 #[test]
@@ -372,7 +414,7 @@ fn a_block_removed_by_a_plugin_update_is_out_of_date_and_refresh_puts_it_back_bu
         status(repo.path(), Some(&installed)),
         Status::OutOfDate(vec![Staleness::HookMissing, Staleness::SkillBlockMissing])
     );
-    refresh(repo.path(), &installed).unwrap();
+    let installed = refresh(repo.path(), &installed, home.path(), Path::new(COMMAND)).unwrap();
 
     assert!(std::fs::read_to_string(&skill).unwrap().contains(SKILL_BLOCK_START));
     assert!(!repo.path().join(".git/hooks/pre-commit").exists(), "a removed hook stays removed");
@@ -380,4 +422,98 @@ fn a_block_removed_by_a_plugin_update_is_out_of_date_and_refresh_puts_it_back_bu
         status(repo.path(), Some(&installed)),
         Status::OutOfDate(vec![Staleness::HookMissing])
     );
+}
+
+// --- Review findings ---
+
+#[test]
+fn a_failed_add_never_takes_out_a_skill_block_another_repository_uses() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = home_with_skills();
+    let (one, two) = (repo(), repo());
+    let skill = home.path().join(".claude/skills/code-review/SKILL.md");
+    let first = add(one.path(), &with_skill(&skill), &[]).unwrap();
+    // The second repository's hooks folder cannot be written: its Add fails on the hook.
+    let hooks = two.path().join(".git/hooks");
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let result = add(two.path(), &with_skill(&skill), std::slice::from_ref(&first));
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(result.is_err());
+    assert!(std::fs::read_to_string(&skill).unwrap().contains(SKILL_BLOCK_START));
+    assert_eq!(status(one.path(), Some(&first)), Status::Added);
+}
+
+#[test]
+fn a_review_skill_git_tracks_is_refused() {
+    let repo = repo();
+    let skill = repo.path().join(".claude/skills/team-review/SKILL.md");
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(&skill, REVIEW_SKILL).unwrap();
+    git(repo.path(), &["add", ".claude"]);
+    let before = snapshot(repo.path());
+
+    let err = add(repo.path(), &with_skill(&skill), &[]).unwrap_err();
+
+    assert!(matches!(err, GuardrailsError::SkillTracked(_)), "{err}");
+    assert_eq!(snapshot(repo.path()), before);
+}
+
+#[test]
+fn after_the_app_moves_refresh_points_the_hook_and_file_at_its_new_place() {
+    let repo = repo();
+    let before = snapshot(repo.path());
+    let installed = add(repo.path(), &with_hook(), &[]).unwrap();
+    let moved = Path::new("/opt/apps/Provenance.app/Contents/MacOS/provenance-fe");
+
+    let installed = refresh(repo.path(), &installed, home_for_refresh().path(), moved).unwrap();
+
+    let hook = std::fs::read_to_string(repo.path().join(".git/hooks/pre-commit")).unwrap();
+    assert!(hook.contains(&format!("'{}' check", moved.display())), "{hook}");
+    assert!(!hook.contains(COMMAND), "{hook}");
+    let guide = std::fs::read_to_string(repo.path().join(GUARDRAILS_FILE)).unwrap();
+    assert!(guide.contains(&format!("'{}' check", moved.display())), "{guide}");
+    assert_eq!(installed.command, moved);
+    remove(repo.path(), &installed, &[]).unwrap();
+    assert_eq!(snapshot(repo.path()), before);
+}
+
+#[test]
+fn after_a_plugin_update_refresh_finds_the_skill_at_its_new_install_path() {
+    let home = home_with_skills();
+    let repo = repo();
+    let claude = home.path().join(".claude");
+    let old = claude.join("plugins/cache/market/reviewer/2.0.0/skills/engineering/pr-review/SKILL.md");
+    let choice = Choice {
+        skill: SkillChoice::Skill(FoundSkill {
+            name: "pr-review".into(),
+            source: SkillSource::Plugin("reviewer".into()),
+            path: old.clone(),
+        }),
+        ..with_hook()
+    };
+    let installed = add(repo.path(), &choice, &[]).unwrap();
+
+    // The plugin updates: a new version folder without the block, and the registry moves.
+    let new_root = claude.join("plugins/cache/market/reviewer/3.0.0");
+    let new = new_root.join("skills/engineering/pr-review/SKILL.md");
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::write(&new, "---\nname: pr-review\ndescription: Review a PR.\n---\n").unwrap();
+    std::fs::write(
+        claude.join("plugins/installed_plugins.json"),
+        serde_json::json!({ "version": 2, "plugins": { "reviewer@market": [{ "installPath": new_root }] } })
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(&old, "---\nname: pr-review\n---\n").unwrap();
+    assert_eq!(
+        status(repo.path(), Some(&installed)),
+        Status::OutOfDate(vec![Staleness::SkillBlockMissing])
+    );
+
+    let installed = refresh(repo.path(), &installed, home.path(), Path::new(COMMAND)).unwrap();
+
+    assert!(std::fs::read_to_string(&new).unwrap().contains(SKILL_BLOCK_START));
+    assert_eq!(status(repo.path(), Some(&installed)), Status::Added);
 }
