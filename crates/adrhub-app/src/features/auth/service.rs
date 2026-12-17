@@ -49,7 +49,11 @@ impl From<RejectReason> for EndReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
-    SignedIn { email: String },
+    SignedIn {
+        email: String,
+        name: Option<String>,
+        picture: Option<String>,
+    },
     /// `reason` is `None` for a deliberate sign-out or a first launch.
     SignedOut { reason: Option<EndReason> },
 }
@@ -139,7 +143,11 @@ impl AuthService {
             return self.end_session(Some(EndReason::SignInFailed("unreadable ID token".into())));
         };
         *self.current.lock().unwrap() = Some(Current { id_token: tokens.id_token, exp: claims.exp });
-        (self.listener)(SessionEvent::SignedIn { email: claims.email });
+        (self.listener)(SessionEvent::SignedIn {
+            email: claims.email,
+            name: claims.name,
+            picture: claims.picture,
+        });
     }
 
     /// Deliberate sign-out: forget the credential, no error shown.
@@ -258,7 +266,7 @@ mod tests {
         let g = FakeGoogle::returning(Ok(tokens("sam@foxsense.io", now() + 3600)));
         let (svc, events, _) = service(g, Some("r"));
         svc.restore();
-        assert_eq!(*events.lock().unwrap(), [SessionEvent::SignedIn { email: "sam@foxsense.io".into() }]);
+        assert_eq!(*events.lock().unwrap(), [SessionEvent::SignedIn { email: "sam@foxsense.io".into(), name: None, picture: None }]);
         assert!(svc.id_token().is_ok());
     }
 

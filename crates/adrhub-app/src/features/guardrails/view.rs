@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    ClickEvent, Context, EventEmitter, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, Styled, Window, div, prelude::*, px,
+    ClickEvent, Context, Entity, EventEmitter, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    ParentElement, Render, Rgba, SharedString, Styled, Window, div, prelude::*, px,
 };
 
 use super::{FoundSkill, SkillChoice, filter_skills};
@@ -21,6 +21,8 @@ pub const CANCEL_LABEL: &str = "Cancel";
 pub const ADD_LABEL: &str = "Add";
 
 const DIALOG_WIDTH: f32 = 520.0;
+/// How dark the backdrop behind the dialog is (the same as the Import popup's).
+const SCRIM_OPACITY: f32 = 0.35;
 const LIST_HEIGHT: f32 = 220.0;
 
 /// What the User decided.
@@ -233,4 +235,22 @@ fn button(id: &'static str, label: &'static str, primary: bool) -> gpui::Statefu
     } else {
         base.border_1().border_color(theme::border())
     }
+}
+
+/// The dialog over a dimmed backdrop, centred.
+pub fn modal(view: Entity<GuardrailsDialog>) -> impl IntoElement {
+    let scrim = Rgba {
+        a: SCRIM_OPACITY,
+        ..theme::text()
+    };
+    div()
+        .debug_selector(|| "guardrails-backdrop".to_owned())
+        .absolute()
+        .inset_0()
+        .flex()
+        .justify_center()
+        .items_center()
+        .bg(scrim)
+        .occlude()
+        .child(view)
 }

@@ -1,0 +1,72 @@
+// ADR: Sam-ADR-013
+//! Icons embedded in the binary and served to gpui's `svg()` element.
+
+use std::borrow::Cow;
+
+use gpui::{AssetSource, Result, SharedString};
+
+pub const SEND_ICON: &str = "icons/send.svg";
+pub const STOP_ICON: &str = "icons/stop.svg";
+pub const CHEVRON_UP_ICON: &str = "icons/chevron-up.svg";
+
+const ICONS: [(&str, &[u8]); 3] = [
+    (SEND_ICON, include_bytes!("../assets/icons/send.svg")),
+    (STOP_ICON, include_bytes!("../assets/icons/stop.svg")),
+    (
+        CHEVRON_UP_ICON,
+        include_bytes!("../assets/icons/chevron-up.svg"),
+    ),
+];
+
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        Ok(ICONS
+            .iter()
+            .find(|(name, _)| *name == path)
+            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        Ok(ICONS
+            .iter()
+            .filter(|(name, _)| {
+                name.strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .map(|(name, _)| SharedString::from(*name))
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::AssetSource;
+
+    use super::*;
+
+    #[test]
+    fn load_should_return_bytes_for_both_icons() {
+        for path in [SEND_ICON, STOP_ICON, CHEVRON_UP_ICON] {
+            let bytes = Assets.load(path).unwrap().expect(path);
+            assert!(bytes.starts_with(b"<svg"), "{path} is not an svg");
+        }
+    }
+
+    #[test]
+    fn load_should_return_none_for_an_unknown_path() {
+        assert!(Assets.load("icons/missing.svg").unwrap().is_none());
+    }
+
+    #[test]
+    fn list_should_name_both_icons() {
+        let listed = Assets.list("icons").unwrap();
+        assert_eq!(listed, [SEND_ICON, STOP_ICON, CHEVRON_UP_ICON]);
+    }
+
+    #[test]
+    fn list_should_be_empty_for_an_unknown_folder() {
+        assert!(Assets.list("nothing").unwrap().is_empty());
+    }
+}

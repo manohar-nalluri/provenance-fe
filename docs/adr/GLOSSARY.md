@@ -62,6 +62,12 @@ Description: Placeholder content with no backend source (the Conflicts card and 
 Term: Theme tokens
 Description: The named colour, spacing and radius values in `theme/mod.rs`. UI code reads them from there and never uses literal values.
 
+Term: Profile card
+Description: The block at the bottom of the Main window's left panel showing the Google photo (letter avatar when there is none) and the Google name. Clicking it opens a menu with the email and Sign out.
+
+Term: Chat input
+Description: The text box in the chat pane. It takes text from the macOS text system, keeps a caret, sends on Enter and grows up to 6 lines. Its send button becomes a stop button while a reply runs.
+
 Term: Sync
 Description: Replacing the ADRs of each Imported repository with the current ADRs from the global DB, by re-running the Project link. The global DB wins.
 

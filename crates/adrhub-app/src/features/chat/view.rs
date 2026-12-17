@@ -2,52 +2,68 @@
 //! Drawing the chat pane and its plain-text input.
 //!
 //! Replies are plain text with line breaks kept; each tool call is a muted line. The input
-//! takes typed characters, Backspace, Enter (send) and Shift-Enter (new line), and pastes
-//! text with Cmd-V. No IME composition or selection yet.
+//! is a real text field: macOS delivers typed and composed text (see `input.rs`), the arrow
+//! keys, Home, End, Backspace and Delete edit around a caret, Enter sends, Shift-Enter starts
+//! a new line, Cmd-V pastes. The send button turns into a stop button while a reply runs.
+//! No mouse selection, word jumps or undo.
+// ADR: Sam-ADR-013
+
+use std::time::Duration;
 
 use gpui::{
-    ClickEvent, Context, FontWeight, IntoElement, KeyDownEvent, Render, SharedString, Window, div, prelude::*, px,
+    Animation, AnimationExt, ClickEvent, Context, FontWeight, HighlightStyle, IntoElement, KeyDownEvent,
+    Render, SharedString, StyledText, Window, div, prelude::*, px, svg,
 };
 
 use super::{
     Availability, ChatPane, CHECKING_LABEL, Decision, Entry, INPUT_PLACEHOLDER, NEW_CHAT_LABEL,
-    NO_SELECTION_PLACEHOLDER, Permission, SEND_LABEL, STOP_LABEL, SUGGESTIONS, THINKING_LABEL,
+    NO_SELECTION_PLACEHOLDER, Permission, SUGGESTIONS, THINKING_LABEL,
+    input::{CaretText, InputCapture},
 };
-use crate::theme;
+use crate::{
+    assets::{SEND_ICON, STOP_ICON},
+    theme,
+};
 
-pub const CHAT_PANE_WIDTH: f32 = 340.0;
+pub const CHAT_PANE_WIDTH: f32 = 440.0;
+const MAX_INPUT_LINES: usize = 6;
+const INPUT_LINE_HEIGHT: f32 = 20.0;
+const ACTION_BUTTON_SIZE: f32 = 30.0;
+const ICON_SIZE: f32 = 16.0;
+const ACTION_FADE: Duration = Duration::from_millis(150);
+
+/// How many input lines are shown for a draft of `line_count` lines; more scroll.
+pub fn visible_lines(line_count: usize) -> usize {
+    line_count.clamp(1, MAX_INPUT_LINES)
+}
 
 impl ChatPane {
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selection.is_none() {
+        if !self.accepts_text() {
             return;
         }
         let stroke = &event.keystroke;
         let mods = stroke.modifiers;
-        let mut draft = self.draft().to_owned();
         match stroke.key.as_str() {
-            "enter" if mods.shift => draft.push('\n'),
-            "enter" => {
-                cx.stop_propagation();
-                self.send_draft(cx);
-                return;
-            }
-            "backspace" => {
-                draft.pop();
-            }
+            "enter" if mods.shift => self.edit_draft(|draft| draft.insert("\n"), cx),
+            "enter" => self.send_draft(cx),
+            "backspace" => self.edit_draft(|draft| draft.backspace(), cx),
+            "delete" => self.edit_draft(|draft| draft.delete_forward(), cx),
+            "left" => self.edit_draft(|draft| draft.move_left(), cx),
+            "right" => self.edit_draft(|draft| draft.move_right(), cx),
+            "up" => self.edit_draft(|draft| draft.up(), cx),
+            "down" => self.edit_draft(|draft| draft.down(), cx),
+            "home" => self.edit_draft(|draft| draft.home(), cx),
+            "end" => self.edit_draft(|draft| draft.end(), cx),
             "v" if mods.platform => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    draft.push_str(&text);
+                    self.edit_draft(|draft| draft.insert(&text), cx);
                 }
             }
-            _ if mods.platform || mods.control => return,
-            _ => match &stroke.key_char {
-                Some(typed) => draft.push_str(typed),
-                None => return,
-            },
+            // Everything else, typed letters included, goes to macOS text input.
+            _ => return,
         }
         cx.stop_propagation();
-        self.set_draft(draft, cx);
     }
 
     fn title(&self) -> String {
@@ -114,7 +130,6 @@ impl Render for ChatPane {
         let transcript = self.transcript().cloned().unwrap_or_default();
         let running = transcript.running;
         let selected = self.selection.is_some();
-        let focused = self.focus.is_focused(window);
 
         let header = div()
             .flex()
@@ -191,36 +206,10 @@ impl Render for ChatPane {
                 .child(why.clone())
                 .into_any_element(),
             (Availability::Checking, true) => muted_line(CHECKING_LABEL.to_owned()).into_any_element(),
-            (_, false) => input_box(NO_SELECTION_PLACEHOLDER.to_owned(), true, false)
+            (_, false) => disabled_input(NO_SELECTION_PLACEHOLDER)
                 .debug_selector(|| "chat-input".to_owned())
                 .into_any_element(),
-            (Availability::Ready, true) => {
-                let draft = self.draft().to_owned();
-                let (text, placeholder) =
-                    if draft.is_empty() { (INPUT_PLACEHOLDER.to_owned(), true) } else { (draft, false) };
-                let action = if running {
-                    button("chat-stop", STOP_LABEL, false)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.interrupt(cx)))
-                } else {
-                    button("chat-send", SEND_LABEL, true)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_draft(cx)))
-                };
-                div()
-                    .flex()
-                    .items_end()
-                    .gap_2()
-                    .child(
-                        input_box(text, placeholder, focused && !running)
-                            .id("chat-input")
-                            .debug_selector(|| "chat-input".to_owned())
-                            .flex_1()
-                            .track_focus(&self.focus)
-                            .on_key_down(cx.listener(Self::on_key))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.focus.focus(window, cx))),
-                    )
-                    .child(action)
-                    .into_any_element()
-            }
+            (Availability::Ready, true) => self.input_field(window, cx).into_any_element(),
         };
 
         div()
@@ -242,18 +231,123 @@ impl Render for ChatPane {
     }
 }
 
-fn input_box(text: String, placeholder: bool, caret: bool) -> gpui::Div {
+fn disabled_input(placeholder: &'static str) -> gpui::Div {
     div()
         .min_w_0()
         .px_3()
         .py_2()
         .rounded_xl()
         .border_1()
-        .border_color(if caret { theme::accent() } else { theme::border() })
+        .border_color(theme::border())
         .bg(theme::bg())
         .text_sm()
-        .text_color(if placeholder { theme::muted() } else { theme::text() })
-        .child(if caret && !placeholder { format!("{text}▏") } else { text })
+        .text_color(theme::muted())
+        .child(placeholder)
+}
+
+impl ChatPane {
+    /// The text box with its send / stop button inside it.
+    fn input_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.is_running();
+        let shown = self.caret_shown(window);
+        let draft = self.draft().to_owned();
+        let blank = draft.trim().is_empty();
+        let lines = visible_lines(draft.split('\n').count());
+        let text = self.input_text(&draft, shown);
+
+        let action = if running {
+            action_button("chat-stop", STOP_ICON, true, cx.listener(|this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.interrupt(cx)
+            })).into_any_element()
+        } else {
+            action_button("chat-send", SEND_ICON, !blank, cx.listener(|this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.send_draft(cx)
+            })).into_any_element()
+        };
+
+        div()
+            .id("chat-input")
+            .debug_selector(|| "chat-input".to_owned())
+            .relative()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .pt_2()
+            .pb_2()
+            .rounded_xl()
+            .border_1()
+            .border_color(if shown { theme::accent() } else { theme::border() })
+            .bg(theme::bg())
+            .cursor_text()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.focus.focus(window, cx);
+                this.edit_draft(|draft| draft.set_caret(usize::MAX), cx);
+            }))
+            .child(InputCapture::new(cx.entity()))
+            .child(
+                div()
+                    .id("chat-input-text")
+                    .h(px(INPUT_LINE_HEIGHT * lines as f32))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_input)
+                    .text_sm()
+                    .line_height(px(INPUT_LINE_HEIGHT))
+                    .child(text),
+            )
+            .child(div().flex().justify_end().child(action))
+    }
+
+    /// The draft (or the placeholder) with the caret at the caret position while the box has
+    /// focus.
+    fn input_text(&self, draft: &str, shown: bool) -> CaretText {
+        let caret_color = theme::accent();
+        if draft.is_empty() {
+            let muted = HighlightStyle { color: Some(theme::muted().into()), ..HighlightStyle::default() };
+            let text = StyledText::new(INPUT_PLACEHOLDER).with_highlights([(0..INPUT_PLACEHOLDER.len(), muted)]);
+            return CaretText::new(text, shown.then_some(0), caret_color);
+        }
+        let caret = shown.then(|| self.caret().min(draft.len()));
+        CaretText::new(StyledText::new(draft.to_owned()), caret, caret_color)
+    }
+}
+
+/// A round button with an icon; it fades in whenever its role (send / stop) changes.
+fn action_button(
+    id: &'static str,
+    icon: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let (fill, icon_color) = if enabled {
+        (theme::accent(), theme::pill_text())
+    } else {
+        (theme::border(), theme::muted())
+    };
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .size(px(ACTION_BUTTON_SIZE))
+        .flex_none()
+        .flex()
+        .justify_center()
+        .items_center()
+        .rounded_full()
+        .bg(fill)
+        .when(enabled, |button| {
+            button.cursor_pointer().hover(|hover| hover.bg(theme::accent_hover()))
+        })
+        .child(svg().path(icon).size(px(ICON_SIZE)).flex_none().text_color(icon_color))
+        .on_click(on_click)
+        .with_animation(
+            SharedString::from(format!("{id}-fade")),
+            Animation::new(ACTION_FADE),
+            |element, progress| element.opacity(progress),
+        )
 }
 
 fn permission_card(index: usize, p: &Permission, cx: &mut Context<ChatPane>) -> impl IntoElement {

@@ -1,3 +1,4 @@
+// ADR: Sam-ADR-013
 //! The Main window's chat pane: the Selected repository's Current Chat with the Agent.
 //!
 //! One Current Chat per Imported repository, saved on this Mac and picked up again after a
@@ -5,6 +6,8 @@
 //! boundary (enforced by `adrhub-agent` and adrhub-mcp ADR 0008). Replies keep arriving
 //! while another repository is selected.
 
+mod draft;
+mod input;
 mod store;
 mod transcript;
 mod view;
@@ -15,13 +18,15 @@ use std::{
 };
 
 use adrhub_agent::{Agent, AgentError, ConversationEvent, ConversationId, Events, Project, ProjectId};
-use gpui::{AppContext, Context, FocusHandle, ScrollHandle, Task};
+use gpui::{AppContext, Context, FocusHandle, ScrollHandle, Task, Window};
+
+use self::draft::Draft;
 
 pub use store::{ChatStore, StoredChat};
 pub use transcript::{Decision, Entry, Permission, Transcript};
 
 pub const NO_SELECTION_PLACEHOLDER: &str = "Select a repository to chat about it";
-pub const INPUT_PLACEHOLDER: &str = "Ask about this repository's code and decisions…";
+pub const INPUT_PLACEHOLDER: &str = "Ask about this repository…";
 pub const NEW_CHAT_LABEL: &str = "New chat";
 pub const SEND_LABEL: &str = "Send";
 pub const STOP_LABEL: &str = "Stop";
@@ -53,7 +58,7 @@ pub struct Selection {
 struct Chat {
     conversation: Option<ConversationId>,
     transcript: Transcript,
-    draft: String,
+    draft: Draft,
     /// Forwards the Conversation's events while it is followed.
     pump: Option<Task<()>>,
     sending: Option<Task<()>>,
@@ -67,6 +72,9 @@ pub struct ChatPane {
     selection: Option<Selection>,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    scroll_input: ScrollHandle,
+    /// The text range (bytes) the macOS input method is composing, if any.
+    marked: Option<std::ops::Range<usize>>,
     _checking: Option<Task<()>>,
 }
 
@@ -115,6 +123,8 @@ impl ChatPane {
             selection: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            scroll_input: ScrollHandle::new(),
+            marked: None,
             _checking: checking,
         }
     }
@@ -142,14 +152,40 @@ impl ChatPane {
     }
 
     pub fn draft(&self) -> &str {
-        self.current().map_or("", |chat| chat.draft.as_str())
+        self.current().map_or("", |chat| chat.draft.text())
     }
 
+    /// Byte index of the caret in the draft.
+    pub fn caret(&self) -> usize {
+        self.current().map_or(0, |chat| chat.draft.caret())
+    }
+
+    /// Replaces the draft, putting the caret after it.
     pub fn set_draft(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         if let Some(path) = self.selected_path() {
-            self.chats.entry(path).or_default().draft = text.into();
+            self.chats.entry(path).or_default().draft = Draft::new(text);
+            self.marked = None;
             cx.notify();
         }
+    }
+
+    /// Runs `edit` on the Selected repository's draft, then redraws.
+    fn edit_draft(&mut self, edit: impl FnOnce(&mut Draft), cx: &mut Context<Self>) {
+        if let Some(path) = self.selected_path() {
+            let draft = &mut self.chats.entry(path).or_default().draft;
+            edit(draft);
+            if draft.text().is_empty() {
+                self.scroll_input.set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+            } else {
+                self.scroll_input.scroll_to_bottom();
+            }
+            cx.notify();
+        }
+    }
+
+    /// Whether the caret is drawn: the box can take text and has the keyboard focus.
+    pub fn caret_shown(&self, window: &Window) -> bool {
+        self.selection.is_some() && self.availability == Availability::Ready && self.focus.is_focused(window)
     }
 
     fn selected_path(&self) -> Option<PathBuf> {
@@ -187,7 +223,8 @@ impl ChatPane {
         let path = selection.path.clone();
         let chat = self.chats.entry(path.clone()).or_default();
         chat.transcript.push_user(&text);
-        chat.draft.clear();
+        chat.draft = Draft::default();
+        self.marked = None;
         let conversation = chat.conversation.clone();
         let followed = chat.pump.is_some();
         let project = Project { id: selection.project, working_folder: path.clone() };

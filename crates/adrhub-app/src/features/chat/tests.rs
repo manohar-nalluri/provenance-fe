@@ -319,3 +319,169 @@ fn with_no_selection_the_input_is_disabled_and_says_so(cx: &mut TestAppContext) 
     assert!(pane.read_with(vcx, |p, _| p.selection().is_none()));
     assert_eq!(NO_SELECTION_PLACEHOLDER, "Select a repository to chat about it");
 }
+
+fn ready_window<'a>(
+    cx: &'a mut TestAppContext,
+    driver: &Arc<FakeDriver>,
+) -> (Entity<ChatPane>, &'a mut gpui::VisualTestContext) {
+    let agent = agent(driver);
+    cx.executor().allow_parking();
+    let (pane, vcx) = cx.add_window_view(|_, cx| ChatPane::new(Ok(agent), None, cx));
+    for _ in 0..200 {
+        vcx.run_until_parked();
+        if pane.read_with(vcx, |p, _| *p.availability() == Availability::Ready) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    pane.update(vcx, |p, cx| p.select(Some(selection("/r/shop")), cx));
+    vcx.run_until_parked();
+    (pane, vcx)
+}
+
+fn focus_input(vcx: &mut gpui::VisualTestContext) {
+    let input = vcx.debug_bounds("chat-input").expect("the input is drawn");
+    vcx.simulate_click(input.center(), gpui::Modifiers::none());
+}
+
+fn draft_of(pane: &Entity<ChatPane>, vcx: &mut gpui::VisualTestContext) -> String {
+    pane.read_with(vcx, |p, _| p.draft().to_owned())
+}
+
+#[gpui::test]
+fn typed_capital_letters_should_keep_their_case(cx: &mut TestAppContext) {
+    let (pane, vcx) = ready_window(cx, &Arc::new(FakeDriver::new()));
+    focus_input(vcx);
+    vcx.simulate_input("Hello World");
+    assert_eq!(draft_of(&pane, vcx), "Hello World");
+}
+
+#[gpui::test]
+fn clicking_the_empty_input_should_show_the_caret(cx: &mut TestAppContext) {
+    let (pane, vcx) = ready_window(cx, &Arc::new(FakeDriver::new()));
+    let shown = |pane: &Entity<ChatPane>, vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|window, cx| pane.read(cx).caret_shown(window))
+    };
+    assert!(!shown(&pane, vcx), "no caret before the box has focus");
+    focus_input(vcx);
+    assert!(shown(&pane, vcx));
+    assert_eq!(draft_of(&pane, vcx), "", "the box is still empty");
+}
+
+#[gpui::test]
+fn the_arrow_keys_should_move_the_caret_and_typing_should_insert_there(cx: &mut TestAppContext) {
+    let (pane, vcx) = ready_window(cx, &Arc::new(FakeDriver::new()));
+    focus_input(vcx);
+    vcx.simulate_input("ab");
+    vcx.simulate_keystrokes("left");
+    vcx.simulate_input("X");
+    assert_eq!(draft_of(&pane, vcx), "aXb");
+    vcx.simulate_keystrokes("right right");
+    vcx.simulate_input("Y");
+    assert_eq!(draft_of(&pane, vcx), "aXbY");
+}
+
+#[gpui::test]
+fn backspace_and_delete_should_edit_around_the_caret(cx: &mut TestAppContext) {
+    let (pane, vcx) = ready_window(cx, &Arc::new(FakeDriver::new()));
+    focus_input(vcx);
+    vcx.simulate_input("abc");
+    vcx.simulate_keystrokes("left backspace");
+    assert_eq!(draft_of(&pane, vcx), "ac");
+    vcx.simulate_keystrokes("delete");
+    assert_eq!(draft_of(&pane, vcx), "a");
+}
+
+#[gpui::test]
+fn enter_should_send_and_clear_the_draft(cx: &mut TestAppContext) {
+    let driver = Arc::new(FakeDriver::new());
+    let (pane, vcx) = ready_window(cx, &driver);
+    focus_input(vcx);
+    vcx.simulate_input("hi there");
+    vcx.simulate_keystrokes("enter");
+    assert_eq!(draft_of(&pane, vcx), "");
+    let first = pane.read_with(vcx, |p, _| p.transcript().map(|t| t.entries[0].clone()));
+    assert_eq!(first, Some(Entry::User("hi there".into())));
+}
+
+#[gpui::test]
+fn shift_enter_should_insert_a_newline_without_sending(cx: &mut TestAppContext) {
+    let (pane, vcx) = ready_window(cx, &Arc::new(FakeDriver::new()));
+    focus_input(vcx);
+    vcx.simulate_input("a");
+    vcx.simulate_keystrokes("shift-enter");
+    vcx.simulate_input("b");
+    assert_eq!(draft_of(&pane, vcx), "a\nb");
+    assert!(pane.read_with(vcx, |p, _| p.transcript().is_none_or(|t| t.is_empty())));
+}
+
+#[gpui::test]
+fn enter_on_a_blank_draft_should_not_send(cx: &mut TestAppContext) {
+    let (pane, vcx) = ready_window(cx, &Arc::new(FakeDriver::new()));
+    focus_input(vcx);
+    vcx.simulate_keystrokes("enter");
+    vcx.simulate_input("   ");
+    vcx.simulate_keystrokes("enter");
+    assert!(pane.read_with(vcx, |p, _| p.transcript().is_none_or(|t| t.is_empty())));
+}
+
+#[gpui::test]
+fn enter_while_a_reply_is_running_should_not_send_again(cx: &mut TestAppContext) {
+    let (pane, vcx) = ready_window(cx, &Arc::new(FakeDriver::new()));
+    focus_input(vcx);
+    vcx.simulate_input("one");
+    vcx.simulate_keystrokes("enter");
+    assert!(pane.read_with(vcx, |p, _| p.is_running()));
+    vcx.simulate_input("two");
+    vcx.simulate_keystrokes("enter");
+    let users = pane.read_with(vcx, |p, _| {
+        p.transcript().unwrap().entries.iter().filter(|e| matches!(e, Entry::User(_))).count()
+    });
+    assert_eq!(users, 1);
+    assert_eq!(draft_of(&pane, vcx), "two", "the unsent text stays in the box");
+}
+
+#[gpui::test]
+fn the_send_button_should_send_when_clicked_and_be_inert_when_blank(cx: &mut TestAppContext) {
+    let (pane, vcx) = ready_window(cx, &Arc::new(FakeDriver::new()));
+    focus_input(vcx);
+    let button = vcx.debug_bounds("chat-send").expect("the send button is drawn");
+    vcx.simulate_click(button.center(), gpui::Modifiers::none());
+    assert!(pane.read_with(vcx, |p, _| p.transcript().is_none_or(|t| t.is_empty())), "blank draft: nothing sent");
+    vcx.simulate_input("ping");
+    let button = vcx.debug_bounds("chat-send").unwrap();
+    vcx.simulate_click(button.center(), gpui::Modifiers::none());
+    assert_eq!(
+        pane.read_with(vcx, |p, _| p.transcript().map(|t| t.entries[0].clone())),
+        Some(Entry::User("ping".into()))
+    );
+}
+
+#[gpui::test]
+fn a_running_reply_should_swap_the_send_button_for_stop(cx: &mut TestAppContext) {
+    let (_, vcx) = ready_window(cx, &Arc::new(FakeDriver::new()));
+    focus_input(vcx);
+    assert!(vcx.debug_bounds("chat-stop").is_none());
+    vcx.simulate_input("go");
+    vcx.simulate_keystrokes("enter");
+    assert!(vcx.debug_bounds("chat-stop").is_some());
+    assert!(vcx.debug_bounds("chat-send").is_none());
+}
+
+#[test]
+fn the_input_should_grow_to_six_lines_then_scroll() {
+    assert_eq!(view::visible_lines(1), 1);
+    assert_eq!(view::visible_lines(3), 3);
+    assert_eq!(view::visible_lines(6), 6);
+    assert_eq!(view::visible_lines(40), 6);
+}
+
+#[gpui::test]
+fn clicking_the_empty_input_should_keep_the_placeholder_and_caret_in_view(cx: &mut TestAppContext) {
+    let (pane, vcx) = ready_window(cx, &Arc::new(FakeDriver::new()));
+    focus_input(vcx);
+    vcx.run_until_parked();
+    let (offset, max) = pane.read_with(vcx, |p, _| (p.scroll_input.offset(), p.scroll_input.max_offset()));
+    assert_eq!(max.y, gpui::px(0.0), "the placeholder wraps and overflows the one-line box");
+    assert_eq!(offset.y, gpui::px(0.0), "the box scrolled away from the caret");
+}

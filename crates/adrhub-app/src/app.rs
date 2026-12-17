@@ -1,3 +1,4 @@
+// ADR: Sam-ADR-013
 // ADR: Sam-ADR-008
 // ADR: Sam-ADR-009
 // ADR: Sam-ADR-010
@@ -12,7 +13,7 @@ use adrhub_agent::ProjectId;
 use adrhub_git::{GitRunner, SystemGit, normalize_remote_url, redact_credentials};
 use adrhub_sync_client::RejectReason;
 use gpui::{
-    App, Bounds, ClickEvent, Context, Entity, IntoElement, Render, Rgba, SharedString,
+    App, Bounds, ClickEvent, Context, Entity, IntoElement, Render, SharedString,
     Subscription, Task, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use gpui_platform::application;
@@ -30,7 +31,7 @@ use crate::{
         home,
         menu_bar::{self, login_item},
         repo_import::{
-            ApiLinker, ImportEvent, ImportModel, ImportView, ImportViewEvent, LinkState, Linker,
+            self, ApiLinker, ImportEvent, ImportModel, ImportView, ImportViewEvent, LinkState, Linker,
         },
         saved_repositories::{self, Loaded, SavedRepository},
         startup::{StartupEvent, StartupView},
@@ -45,8 +46,9 @@ const SAVE_BLOCKED_REASON: &str =
 /// Part of the `saved_repositories::load` warning when a damaged file stayed in place.
 const BACKUP_FAILED_MARKER: &str = "could not be backed up";
 const DISMISS_LABEL: &str = "Dismiss";
+/// Folder inside the app data folder that caches Google photos.
+const AVATAR_FOLDER: &str = "avatars";
 const NOTICE_WIDTH: f32 = 360.0;
-const SCRIM_OPACITY: f32 = 0.35;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -128,6 +130,8 @@ struct Root {
     sync_timer: Option<Task<()>>,
     /// The signed-in User's chat pane; `None` while signed out.
     chat: Option<Entity<ChatPane>>,
+    /// Who is signed in, for the profile card; `None` while signed out.
+    profile: Option<home::Profile>,
 }
 
 fn home_folder() -> Option<PathBuf> {
@@ -306,26 +310,35 @@ impl Root {
             sync_generation: 0,
             sync_timer: None,
             chat: None,
+            profile: None,
         }
     }
 
     fn apply(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
         match event {
-            SessionEvent::SignedIn { email } => {
+            SessionEvent::SignedIn {
+                email,
+                name,
+                picture,
+            } => {
                 // Signed in through the browser: come back in front of it. The browser
                 // also opens provenance://signed-in, which does this reliably in the
                 // bundled app; this covers runs outside the bundle.
                 if matches!(self.screen, Screen::SignedOut(_)) {
                     cx.activate(true);
                 }
-                self.start_up(email.into(), cx)
+                let profile = home::Profile {
+                    name,
+                    ..home::Profile::new(email)
+                };
+                self.start_up(profile, picture, cx)
             }
             SessionEvent::SignedOut { reason } => self.show_login(reason, cx),
         }
         cx.notify();
     }
 
-    fn start_up(&mut self, email: SharedString, cx: &mut Context<Self>) {
+    fn start_up(&mut self, profile: home::Profile, picture: Option<String>, cx: &mut Context<Self>) {
         // A repeated SignedIn must not reload the list or swap the user.
         if matches!(
             self.screen,
@@ -334,7 +347,10 @@ impl Root {
             return;
         }
         let directory = self.data_directory.clone();
-        let user = email.to_string();
+        let user = profile.email.clone();
+        let email = SharedString::from(user.clone());
+        self.profile = Some(profile);
+        self.load_avatar(&user, picture, cx);
         let view = cx.new(|cx| StartupView::new(directory, user, cx));
         cx.subscribe(&view, |this, view, event: &StartupEvent, cx| {
             let StartupEvent::Loaded(loaded) = event;
@@ -342,6 +358,35 @@ impl Root {
         })
         .detach();
         self.screen = Screen::Starting { view, email };
+    }
+
+    /// Downloads the Google photo in the background and hands it to the profile card.
+    fn load_avatar(&mut self, email: &str, picture: Option<String>, cx: &mut Context<Self>) {
+        let (Some(url), Some(data)) = (picture, self.data_directory.as_ref()) else {
+            return;
+        };
+        let directory = data.join(AVATAR_FOLDER);
+        let email = email.to_owned();
+        cx.spawn(async move |this, cx| {
+            let downloaded = cx
+                .background_executor()
+                .spawn(async move {
+                    home::download_avatar(&directory, &url, home::fetch_over_network)
+                })
+                .await;
+            if let Ok(path) = downloaded {
+                this.update(cx, |this, cx| this.apply_avatar(&email, path, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn apply_avatar(&mut self, email: &str, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profile.as_mut().filter(|profile| profile.email == email) {
+            profile.avatar = Some(path);
+            cx.notify();
+        }
     }
 
     fn hand_over(&mut self, view: &Entity<StartupView>, loaded: Loaded, cx: &mut Context<Self>) {
@@ -873,6 +918,7 @@ impl Root {
     fn show_login(&mut self, reason: Option<EndReason>, cx: &mut Context<Self>) {
         self.end_signed_in_state(cx);
         self.chat = None;
+        self.profile = None;
         if let Screen::SignedOut(login) = &self.screen {
             login.update(cx, |login, cx| login.show_reason(reason, cx));
         } else if let Some(auth) = self.auth.clone() {
@@ -948,22 +994,6 @@ fn notice_stack(notices: &[SharedString], cx: &mut Context<Root>) -> impl IntoEl
         }))
 }
 
-fn modal(content: impl IntoElement) -> impl IntoElement {
-    let scrim = Rgba {
-        a: SCRIM_OPACITY,
-        ..theme::text()
-    };
-    div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .justify_center()
-        .items_center()
-        .bg(scrim)
-        .occlude()
-        .child(content)
-}
-
 impl Render for Root {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match &self.screen {
@@ -982,8 +1012,12 @@ impl Render for Root {
                         this.accept_rule_checks(adr_id.clone(), cx)
                     }))
                 };
+                let profile = self
+                    .profile
+                    .clone()
+                    .unwrap_or_else(|| home::Profile::new(email.to_string()));
                 let main_window = home::view(
-                    email,
+                    &profile,
                     &self.saved,
                     selected.as_deref(),
                     self.scan_root.as_deref(),
@@ -1009,9 +1043,11 @@ impl Render for Root {
                         root.child(notice_stack(&self.notices, cx))
                     })
                     .when_some(self.popup.as_ref(), |root, popup| {
-                        root.child(modal(popup.view.clone()))
+                        root.child(repo_import::modal(popup.view.clone()))
                     })
-                    .when_some(dialog, |root, dialog| root.child(modal(dialog)))
+                    .when_some(dialog, |root, dialog| {
+                        root.child(guardrails::view::modal(dialog))
+                    })
                     .into_any_element()
             }
         }
@@ -1019,7 +1055,7 @@ impl Render for Root {
 }
 
 pub fn run() {
-    application().run(|cx: &mut App| {
+    application().with_assets(crate::assets::Assets).run(|cx: &mut App| {
         // Conversations, waiting Tasks and held Initial Uploads pick up where they left off.
         match AgentServices::start(&agent_services::data_dir()) {
             Ok(services) => cx.set_global(services),
@@ -1333,6 +1369,8 @@ mod tests {
     fn signed_in(email: &str) -> SessionEvent {
         SessionEvent::SignedIn {
             email: email.into(),
+            name: None,
+            picture: None,
         }
     }
 
@@ -1898,6 +1936,57 @@ mod tests {
         setup.root.read_with(cx, |root, _| {
             assert!(matches!(root.screen, Screen::SignedIn { .. }))
         });
+    }
+
+    #[gpui::test]
+    fn signing_in_should_keep_the_google_name_for_the_profile(cx: &mut TestAppContext) {
+        let setup = setup(cx);
+        setup.root.update(cx, |root, cx| {
+            root.apply(
+                SessionEvent::SignedIn {
+                    email: EMAIL.into(),
+                    name: Some("Sam Bantham".into()),
+                    picture: None,
+                },
+                cx,
+            )
+        });
+        setup.root.read_with(cx, |root, _| {
+            let profile = root.profile.as_ref().expect("profile");
+            assert_eq!(profile.display_name(), "Sam Bantham");
+            assert_eq!(profile.email, EMAIL);
+        });
+    }
+
+    #[gpui::test]
+    fn a_downloaded_photo_should_reach_the_profile_of_the_same_user_only(cx: &mut TestAppContext) {
+        let setup = setup(cx);
+        sign_in(&setup, cx);
+        let photo = PathBuf::from("/tmp/photo");
+        setup.root.update(cx, |root, cx| {
+            root.apply_avatar("other@foxsense.io", photo.clone(), cx)
+        });
+        setup
+            .root
+            .read_with(cx, |root, _| assert_eq!(root.profile.as_ref().unwrap().avatar, None));
+        setup
+            .root
+            .update(cx, |root, cx| root.apply_avatar(EMAIL, photo.clone(), cx));
+        setup.root.read_with(cx, |root, _| {
+            assert_eq!(root.profile.as_ref().unwrap().avatar, Some(photo))
+        });
+    }
+
+    #[gpui::test]
+    fn signing_out_should_forget_the_profile(cx: &mut TestAppContext) {
+        let setup = setup(cx);
+        sign_in(&setup, cx);
+        setup.root.update(cx, |root, cx| {
+            root.apply(SessionEvent::SignedOut { reason: None }, cx)
+        });
+        setup
+            .root
+            .read_with(cx, |root, _| assert!(root.profile.is_none()));
     }
 
     #[gpui::test]
