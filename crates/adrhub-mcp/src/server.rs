@@ -119,6 +119,35 @@ pub struct GetAdrArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ByConceptArgs {
+    /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
+    /// your client advertises MCP roots.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// A Concept name or one of its Aliases (see get_concepts); case and surrounding spaces
+    /// are ignored.
+    pub concept: String,
+    /// Also return Rejected records, e.g. to learn why an approach was turned down.
+    #[serde(default)]
+    pub include_rejected: bool,
+    /// Also return Superseded records, e.g. to see older decisions.
+    #[serde(default)]
+    pub include_superseded: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddAliasesArgs {
+    /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
+    /// your client advertises MCP roots.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// The existing Concept to add Aliases to (its name or one of its Aliases).
+    pub concept: String,
+    /// Other names teammates use for this Concept.
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateAdrArgs {
     /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
     /// your client advertises MCP roots.
@@ -210,6 +239,31 @@ impl CreateAdrArgs {
     }
 }
 
+/// The glossary entry `name` refers to among `known`, or an error naming the known Concepts.
+fn resolve_concept<'a>(
+    ctx: &Ctx,
+    known: &'a [store::ConceptDoc],
+    name: &str,
+) -> Result<&'a store::ConceptDoc, ToolError> {
+    store::find_concept(known, name).ok_or_else(|| ToolError::UnknownConcept {
+        concept: name.trim().to_owned(),
+        project: ctx.repo.identifier.clone(),
+        known: known_list(known),
+    })
+}
+
+/// The known Concepts for an error message, e.g. "`A`, `B`", or "none yet".
+fn known_list(known: &[store::ConceptDoc]) -> String {
+    if known.is_empty() {
+        return "none yet".to_owned();
+    }
+    known
+        .iter()
+        .map(|c| format!("`{}`", c.concept))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Trimmed, without blanks or repeats, in the given order.
 fn tidy_list(values: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(values.len());
@@ -279,6 +333,31 @@ impl AdrHub {
         peer: Peer<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(respond(self.concepts(args, &peer).await))
+    }
+
+    #[tool(
+        description = "Fetch the Decision Records tagged with a Concept, by its name or an Alias. \
+        Use during an interview to align a new decision with earlier ones on the same topic."
+    )]
+    async fn get_adrs_by_concept(
+        &self,
+        Parameters(args): Parameters<ByConceptArgs>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(self.by_concept(args, &peer).await))
+    }
+
+    #[tool(
+        description = "Add Aliases to an existing Concept, so teammates' other names for it find \
+        the same Decision Records. An Alias can belong to only one Concept; adding one the \
+        Concept already has is a no-op, so retries are safe."
+    )]
+    async fn add_aliases(
+        &self,
+        Parameters(args): Parameters<AddAliasesArgs>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(self.aliases(args, &peer).await))
     }
 }
 
@@ -358,6 +437,89 @@ impl AdrHub {
             out.push('\n');
         }
         Ok(out)
+    }
+
+    /// The glossary entry `name` refers to, or an error naming the known Concepts.
+    async fn known_concept(&self, ctx: &Ctx, name: &str) -> Result<store::ConceptDoc, ToolError> {
+        let known = store::concepts(self.db(), ctx.project_id).await?;
+        resolve_concept(ctx, &known, name).cloned()
+    }
+
+    async fn aliases(
+        &self,
+        args: AddAliasesArgs,
+        peer: &Peer<RoleServer>,
+    ) -> Result<String, ToolError> {
+        let aliases = tidy_list(args.aliases);
+        if aliases.is_empty() {
+            return Err(ToolError::Invalid(
+                "`aliases` needs at least one other name for the Concept.".to_owned(),
+            ));
+        }
+        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let known = store::concepts(self.db(), ctx.project_id).await?;
+        let entry = resolve_concept(&ctx, &known, &args.concept)?;
+        let concept = entry.concept.clone();
+        // One name never means two Concepts: check the whole batch before writing any of it.
+        for alias in &aliases {
+            if let Some(owner) =
+                store::find_concept(&known, alias).filter(|owner| owner.concept != concept)
+            {
+                return Err(ToolError::AliasTaken {
+                    alias: alias.clone(),
+                    owner: owner.concept.clone(),
+                });
+            }
+        }
+        // Names the Concept already has (or that repeat in the batch) are skipped quietly.
+        let mut have: Vec<String> = std::iter::once(&entry.concept)
+            .chain(&entry.aliases)
+            .map(|n| store::concept_key(n))
+            .collect();
+        let mut new = Vec::new();
+        for alias in aliases {
+            let key = store::concept_key(&alias);
+            if !have.contains(&key) {
+                have.push(key);
+                new.push(alias);
+            }
+        }
+        if !new.is_empty() {
+            store::add_aliases(self.db(), ctx.project_id, &concept, &new).await?;
+        }
+        let updated = self.known_concept(&ctx, &concept).await?;
+        Ok(format!(
+            "{} now has aliases: {}",
+            updated.concept,
+            updated.aliases.join(", ")
+        ))
+    }
+
+    async fn by_concept(
+        &self,
+        args: ByConceptArgs,
+        peer: &Peer<RoleServer>,
+    ) -> Result<String, ToolError> {
+        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let project = &ctx.repo.identifier;
+        let concept = self.known_concept(&ctx, &args.concept).await?.concept;
+        let adrs = store::adrs_by_concept(
+            self.db(),
+            ctx.project_id,
+            &concept,
+            &store::result_statuses(args.include_rejected, args.include_superseded),
+        )
+        .await?;
+        if adrs.is_empty() {
+            return Ok(format!(
+                "No matching Decision Records tagged {concept} in {project}. Pass \
+                 include_rejected or include_superseded to see Rejected or Superseded ones."
+            ));
+        }
+        Ok(format!(
+            "Decision Records tagged {concept} in {project}:\n\n{}",
+            render::adr_lines(&adrs)
+        ))
     }
 }
 

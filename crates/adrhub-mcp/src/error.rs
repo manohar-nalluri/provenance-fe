@@ -49,6 +49,21 @@ pub enum ToolError {
     )]
     AdrNotFound { id: String, project: String },
     #[error(
+        "No Concept or Alias named `{concept}` in {project}. Known Concepts: {known}. Retry \
+         with one of these (get_concepts also lists their Aliases)."
+    )]
+    UnknownConcept {
+        concept: String,
+        project: String,
+        known: String,
+    },
+    #[error(
+        "`{alias}` already names the Concept `{owner}`, so no Aliases were added. One name can \
+         mean only one Concept: tag records with `{owner}` if that is what you mean, or choose \
+         a different Alias."
+    )]
+    AliasTaken { alias: String, owner: String },
+    #[error(
         "Decision Record `{0}` in `supersedes` was not found in this Project, so nothing was \
          created. Check the ADR ID (get_adr or list_adrs) and try again."
     )]

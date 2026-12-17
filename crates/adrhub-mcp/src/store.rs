@@ -165,6 +165,41 @@ pub async fn find_adr(
         .await
 }
 
+/// The statuses a lookup returns: Default Results (Pending, Accepted), widened by the flags.
+pub fn result_statuses(include_rejected: bool, include_superseded: bool) -> Vec<Status> {
+    let mut statuses = vec![Status::Pending, Status::Accepted];
+    if include_rejected {
+        statuses.push(Status::Rejected);
+    }
+    if include_superseded {
+        statuses.push(Status::Superseded);
+    }
+    statuses
+}
+
+/// The Project's Decision Records with one of `statuses`, tagged with `concept` (compared as
+/// `concept_key`), oldest first.
+pub async fn adrs_by_concept(
+    db: &Database,
+    project_id: ObjectId,
+    concept: &str,
+    statuses: &[Status],
+) -> Result<Vec<AdrDoc>, mongodb::error::Error> {
+    let key = concept_key(concept);
+    let statuses: Vec<&str> = statuses.iter().map(|s| s.as_str()).collect();
+    let all: Vec<AdrDoc> = db
+        .collection::<AdrDoc>(ADRS)
+        .find(doc! { "project_id": project_id, "status": { "$in": statuses } })
+        .sort(doc! { "created_at": 1, "adr_id": 1 })
+        .await?
+        .try_collect()
+        .await?;
+    Ok(all
+        .into_iter()
+        .filter(|a| a.concepts.iter().any(|c| concept_key(c) == key))
+        .collect())
+}
+
 /// A Decision Record to create, already validated. The server fills in the rest.
 #[derive(Debug, Clone)]
 pub struct NewAdr {
@@ -456,16 +491,7 @@ async fn ensure_concepts(
 
     let mut resolved: Vec<String> = Vec::new();
     for name in requested {
-        let key = concept_key(name);
-        let existing = known
-            .iter()
-            .find(|c| concept_key(&c.concept) == key)
-            .or_else(|| {
-                known
-                    .iter()
-                    .find(|c| c.aliases.iter().any(|a| concept_key(a) == key))
-            });
-        let canonical = match existing {
+        let canonical = match find_concept(&known, name) {
             Some(c) => c.concept.clone(),
             None => {
                 let now = DateTime::now();
@@ -488,6 +514,39 @@ async fn ensure_concepts(
         }
     }
     Ok(resolved)
+}
+
+/// Appends `aliases` (tidied) to the Concept named exactly `concept`.
+pub async fn add_aliases(
+    db: &Database,
+    project_id: ObjectId,
+    concept: &str,
+    aliases: &[String],
+) -> Result<(), mongodb::error::Error> {
+    let aliases: Vec<String> = aliases.iter().map(|a| tidy_concept(a)).collect();
+    db.collection::<ConceptDoc>(GLOSSARY)
+        .update_one(
+            doc! { "project_id": project_id, "concept": concept },
+            doc! {
+                "$push": { "aliases": { "$each": aliases } },
+                "$set": { "updated_at": DateTime::now() },
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// The Concept `name` refers to: a Concept name first, then an Alias, compared as `concept_key`.
+pub fn find_concept<'a>(known: &'a [ConceptDoc], name: &str) -> Option<&'a ConceptDoc> {
+    let key = concept_key(name);
+    known
+        .iter()
+        .find(|c| concept_key(&c.concept) == key)
+        .or_else(|| {
+            known
+                .iter()
+                .find(|c| c.aliases.iter().any(|a| concept_key(a) == key))
+        })
 }
 
 /// How Concept and Alias names are compared: trimmed, inner spacing collapsed, lowercased.

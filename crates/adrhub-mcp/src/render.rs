@@ -50,6 +50,13 @@ fn list_or_none(items: &[String]) -> String {
     }
 }
 
+/// Decision Records as one `- \`ID\` · status · title` line each.
+pub fn adr_lines(adrs: &[AdrDoc]) -> String {
+    adrs.iter()
+        .map(|a| format!("- `{}` · {} · {}\n", a.adr_id, a.status.as_str(), a.title))
+        .collect()
+}
+
 /// A Supersede Chain as an indented tree, oldest first: each record is listed after the
 /// records it Supersedes, which are indented one level deeper. The asked record is marked.
 pub fn history(tip: &ChainNode, asked: &str, project: &str) -> String {
