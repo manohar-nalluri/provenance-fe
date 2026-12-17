@@ -66,7 +66,7 @@ A **Decision Record** whose work was not merged. Kept so its reasoning stays vis
 A **Decision Record** that a newer one has replaced.
 
 **Supersede**:
-To replace one or more **Decision Records** with a new one at the moment the new one is created. The only way a **Decision Record** ever changes. **Specs** are never Superseded.
+To replace one or more **Decision Records** with a new one at the moment the new one is created. The only way a **Decision Record**'s content ever changes; a change to only its **Affects** or **Concepts** updates it in place instead (ADR 0009). **Specs** are never Superseded.
 _Avoid_: version, update, edit, override
 
 **Supersede Chain**:

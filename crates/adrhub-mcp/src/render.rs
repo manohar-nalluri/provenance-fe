@@ -57,15 +57,45 @@ pub fn adr_lines(adrs: &[AdrDoc]) -> String {
         .collect()
 }
 
-/// A Supersede Chain as an indented tree, oldest first: each record is listed after the
-/// records it Supersedes, which are indented one level deeper. The asked record is marked.
-pub fn history(tip: &ChainNode, asked: &str, project: &str) -> String {
+/// The history of the asked record (`asked`, the root): an indented outline of it and every
+/// record it Supersedes, directly or not, oldest first (each record is listed after the
+/// records it Supersedes, which are indented one level deeper); then each of those records in
+/// full, in the same order. `latest` is the end of the asked record's Supersede Chain when
+/// something newer replaced it, so the Agent knows not to follow the asked record.
+pub fn history(asked: &ChainNode, latest: Option<&str>, project: &str) -> String {
     let mut out = format!(
-        "Supersede Chain of `{asked}` in {project}, oldest → newest (indented records were \
-         Superseded by the record below them):\n\n"
+        "History of `{}` in {project}: it and every record it replaced, oldest first \
+         (indented records were Superseded by the record below them):\n\n",
+        asked.adr_id
     );
-    write_node(&mut out, tip, 0, asked);
+    write_node(&mut out, asked, 0, &asked.adr_id);
+    if let Some(latest) = latest {
+        let _ = write!(
+            out,
+            "\n> `{}` was Superseded; the current decision is `{latest}` (get_adr). Records \
+             newer than `{}` are not shown.\n",
+            asked.adr_id, asked.adr_id
+        );
+    }
+    let mut records = Vec::new();
+    oldest_first(asked, &mut records);
+    let total = records.len();
+    for (i, node) in records.into_iter().enumerate() {
+        let _ = write!(out, "\n---\n\n### {} of {total}: `{}`\n\n", i + 1, node.adr_id);
+        match &node.adr {
+            Some(adr) => out.push_str(&self::adr(adr, project)),
+            None => out.push_str("_Missing from the Local DB._\n"),
+        }
+    }
     out
+}
+
+/// `node`'s older records first, then `node`: the order of the outline.
+fn oldest_first<'a>(node: &'a ChainNode, out: &mut Vec<&'a ChainNode>) {
+    for child in &node.children {
+        oldest_first(child, out);
+    }
+    out.push(node);
 }
 
 /// Writes `node`'s older records first, then `node` itself at `level` (0 = latest).

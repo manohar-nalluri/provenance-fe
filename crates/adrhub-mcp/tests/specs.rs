@@ -210,6 +210,7 @@ async fn a_revision_may_omit_the_spec() {
     let fields = revision.as_object_mut().unwrap();
     fields.remove("spec");
     fields.insert("supersedes".to_owned(), json!([old]));
+    fields.insert("decisions_taken".to_owned(), json!("Round each line half-even."));
 
     let text = call(&agent, "create_adr", revision).await.ok();
     assert!(text.contains(&format!("**Supersedes:** {old}")), "{text}");
