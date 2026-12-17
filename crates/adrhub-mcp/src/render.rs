@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use crate::store::AdrDoc;
+use crate::store::{AdrDoc, ChainNode};
 
 /// A Decision Record as markdown in the team's field order: status, ID, title, Affects,
 /// Concepts, problem statement, decisions taken, alternate decisions, consequences,
@@ -48,4 +48,38 @@ fn list_or_none(items: &[String]) -> String {
     } else {
         items.join(", ")
     }
+}
+
+/// A Supersede Chain as an indented tree, oldest first: each record is listed after the
+/// records it Supersedes, which are indented one level deeper. The asked record is marked.
+pub fn history(tip: &ChainNode, asked: &str, project: &str) -> String {
+    let mut out = format!(
+        "Supersede Chain of `{asked}` in {project}, oldest → newest (indented records were \
+         Superseded by the record below them):\n\n"
+    );
+    write_node(&mut out, tip, 0, asked);
+    out
+}
+
+/// Writes `node`'s older records first, then `node` itself at `level` (0 = latest).
+fn write_node(out: &mut String, node: &ChainNode, level: usize, asked: &str) {
+    for child in &node.children {
+        write_node(out, child, level + 1, asked);
+    }
+    let indent = "  ".repeat(level);
+    let _ = write!(out, "{indent}- `{}` · ", node.adr_id);
+    match &node.adr {
+        Some(adr) => {
+            let _ = write!(out, "{} · {}", adr.status.as_str(), adr.title);
+            if !adr.supersedes.is_empty() {
+                let older: Vec<String> = adr.supersedes.iter().map(|s| format!("`{s}`")).collect();
+                let _ = write!(out, " · supersedes {}", older.join(", "));
+            }
+        }
+        None => out.push_str("missing from the Local DB"),
+    }
+    if node.adr_id == asked {
+        out.push_str(" ← asked");
+    }
+    out.push('\n');
 }

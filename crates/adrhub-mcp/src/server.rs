@@ -150,6 +150,11 @@ pub struct CreateAdrArgs {
     /// Spec ID of the Spec this decision came out of, if any.
     #[serde(default)]
     pub spec: Option<String>,
+    /// ADR IDs of the records this one replaces. Records are never edited: to revise a
+    /// decision, create a new record that Supersedes the old one. Each named record must exist
+    /// and not already be Superseded; it becomes Superseded at once. Any status, any author.
+    #[serde(default)]
+    pub supersedes: Vec<String>,
 }
 
 impl CreateAdrArgs {
@@ -200,6 +205,7 @@ impl CreateAdrArgs {
                 .spec
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
+            supersedes: tidy_list(self.supersedes),
         })
     }
 }
@@ -221,7 +227,8 @@ impl AdrHub {
     #[tool(
         description = "Fetch a Decision Record by its ADR ID, as markdown. Use whenever code you \
         read or change cites an ADR ID in a comment, and follow the decision it records. \
-        Shows the record's status."
+        Shows the record's status. If the ID was Superseded, returns the latest record in its \
+        Supersede Chain instead, with a note."
     )]
     async fn get_adr(
         &self,
@@ -232,9 +239,24 @@ impl AdrHub {
     }
 
     #[tool(
+        description = "Show the whole Supersede Chain of an ADR ID as an indented tree, oldest \
+        to newest: every record it replaced and every record that replaced it, each with its \
+        status, title and what it Supersedes. Use to see how and why a decision changed, \
+        including Rejected attempts."
+    )]
+    async fn get_adr_history(
+        &self,
+        Parameters(args): Parameters<GetAdrArgs>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(self.history(args, &peer).await))
+    }
+
+    #[tool(
         description = "Record a new architecture decision in ADR Hub (never as a file in the repo). \
         Use when an interview or task settles a decision. Give a Functional Name and the \
         content; the server mints the ADR ID, stores the record as pending and returns it. \
+        To revise a decision, pass the old ADR IDs in `supersedes`. \
         Cite the returned ADR ID in code comments next to the code that implements it. Records \
         are never edited."
     )]
@@ -261,7 +283,12 @@ impl AdrHub {
 }
 
 impl AdrHub {
-    async fn adr(&self, args: GetAdrArgs, peer: &Peer<RoleServer>) -> Result<String, ToolError> {
+    /// The record asked for by `args.id`, and the Project's context.
+    async fn asked_adr(
+        &self,
+        args: &GetAdrArgs,
+        peer: &Peer<RoleServer>,
+    ) -> Result<(Ctx, store::AdrDoc), ToolError> {
         let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
         let id = args.id.trim();
         let adr = store::find_adr(self.db(), ctx.project_id, id)
@@ -270,7 +297,33 @@ impl AdrHub {
                 id: id.to_owned(),
                 project: ctx.repo.identifier.clone(),
             })?;
-        Ok(render::adr(&adr, &ctx.repo.identifier))
+        Ok((ctx, adr))
+    }
+
+    async fn adr(&self, args: GetAdrArgs, peer: &Peer<RoleServer>) -> Result<String, ToolError> {
+        let (ctx, asked) = self.asked_adr(&args, peer).await?;
+        let asked_id = asked.adr_id.clone();
+        let latest = store::latest_in_chain(self.db(), ctx.project_id, asked).await?;
+        let record = render::adr(&latest, &ctx.repo.identifier);
+        if latest.adr_id == asked_id {
+            return Ok(record);
+        }
+        Ok(format!(
+            "> `{asked_id}` was Superseded; this is the latest record in its Supersede Chain. \
+             See get_adr_history for every step.\n\n{record}"
+        ))
+    }
+
+    async fn history(
+        &self,
+        args: GetAdrArgs,
+        peer: &Peer<RoleServer>,
+    ) -> Result<String, ToolError> {
+        let (ctx, asked) = self.asked_adr(&args, peer).await?;
+        let asked_id = asked.adr_id.clone();
+        let latest = store::latest_in_chain(self.db(), ctx.project_id, asked).await?;
+        let tree = store::supersede_tree(self.db(), ctx.project_id, latest).await?;
+        Ok(render::history(&tree, &asked_id, &ctx.repo.identifier))
     }
 
     async fn create(

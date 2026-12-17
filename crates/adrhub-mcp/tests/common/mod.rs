@@ -97,6 +97,24 @@ impl TestEnv {
             .expect("link project");
     }
 
+    /// Sets a Decision Record's status (`accepted` or `rejected`), as the Mac app does after a
+    /// merge. Setup only: never use it to verify a result.
+    pub async fn set_status(&self, adr_id: &str, status: &str) {
+        let result = self
+            .db
+            .collection::<mongodb::bson::Document>("adrs")
+            .update_one(
+                doc! { "adr_id": adr_id },
+                doc! { "$set": { "status": status, "updated_at": DateTime::now() } },
+            )
+            .await
+            .expect("set status");
+        assert_eq!(
+            result.matched_count, 1,
+            "no record {adr_id} to set status on"
+        );
+    }
+
     /// An Agent connection that advertises no MCP roots.
     pub async fn connect(&self) -> RunningService<RoleClient, Agent> {
         self.connect_with_roots(None).await
@@ -159,7 +177,10 @@ impl ClientHandler for Agent {
         } else {
             ClientCapabilities::default()
         };
-        ClientConfig::new(capabilities, Implementation::new("adrhub-test-agent", "0.0.0"))
+        ClientConfig::new(
+            capabilities,
+            Implementation::new("adrhub-test-agent", "0.0.0"),
+        )
     }
 
     async fn list_roots(
@@ -186,7 +207,11 @@ pub struct ToolOutput {
 impl ToolOutput {
     #[track_caller]
     pub fn ok(self) -> String {
-        assert!(!self.is_error, "expected success, got tool error: {}", self.text);
+        assert!(
+            !self.is_error,
+            "expected success, got tool error: {}",
+            self.text
+        );
         self.text
     }
 
@@ -198,7 +223,11 @@ impl ToolOutput {
 }
 
 /// Calls a tool the way an Agent would.
-pub async fn call(agent: &RunningService<RoleClient, Agent>, tool: &str, args: Value) -> ToolOutput {
+pub async fn call(
+    agent: &RunningService<RoleClient, Agent>,
+    tool: &str,
+    args: Value,
+) -> ToolOutput {
     let arguments = match args {
         Value::Object(map) => map,
         Value::Null => Default::default(),

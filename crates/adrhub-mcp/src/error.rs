@@ -49,6 +49,16 @@ pub enum ToolError {
     )]
     AdrNotFound { id: String, project: String },
     #[error(
+        "Decision Record `{0}` in `supersedes` was not found in this Project, so nothing was \
+         created. Check the ADR ID (get_adr or list_adrs) and try again."
+    )]
+    SupersedeTargetMissing(String),
+    #[error(
+        "Decision Record `{id}` in `supersedes` is already Superseded by `{by}`, so nothing was \
+         created. Supersede the current record instead (get_adr `{id}` returns the latest one)."
+    )]
+    SupersedeTargetSuperseded { id: String, by: String },
+    #[error(
         "Could not mint a unique ID because other records were being created at the same moment. \
          Try again."
     )]
@@ -73,6 +83,10 @@ impl From<crate::store::CreateError> for ToolError {
         match err {
             crate::store::CreateError::Db(e) => ToolError::Db(e),
             crate::store::CreateError::Contention(_) => ToolError::Contention,
+            crate::store::CreateError::TargetMissing(id) => ToolError::SupersedeTargetMissing(id),
+            crate::store::CreateError::TargetSuperseded { id, by } => {
+                ToolError::SupersedeTargetSuperseded { id, by }
+            }
         }
     }
 }

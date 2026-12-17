@@ -1,7 +1,10 @@
 //! Local DB access. Collections and fields follow the hub's schema (provenance-be); `glossary`
 //! uses the shape proposed to the backend developer.
 
-use std::time::Duration;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::Duration,
+};
 
 use futures_util::TryStreamExt;
 use mongodb::{
@@ -175,6 +178,8 @@ pub struct NewAdr {
     pub concepts: Vec<String>,
     pub rules: Vec<String>,
     pub spec: Option<String>,
+    /// ADR IDs this record Supersedes (deduplicated).
+    pub supersedes: Vec<String>,
 }
 
 /// Why a create failed.
@@ -184,14 +189,45 @@ pub enum CreateError {
     Db(#[from] mongodb::error::Error),
     #[error("gave up after {0} attempts")]
     Contention(u32),
+    /// A record named in `supersedes` does not exist in the Project.
+    #[error("{0} not found")]
+    TargetMissing(String),
+    /// A record named in `supersedes` is already Superseded by `by`.
+    #[error("{id} already superseded by {by}")]
+    TargetSuperseded { id: String, by: String },
+}
+
+impl From<TxError> for CreateError {
+    fn from(e: TxError) -> Self {
+        match e {
+            TxError::Db(e) => CreateError::Db(e),
+            TxError::TargetMissing(id) => CreateError::TargetMissing(id),
+            TxError::TargetSuperseded { id, by } => CreateError::TargetSuperseded { id, by },
+        }
+    }
+}
+
+/// What can go wrong inside the create transaction; anything aborts it.
+#[derive(Debug)]
+enum TxError {
+    Db(mongodb::error::Error),
+    TargetMissing(String),
+    TargetSuperseded { id: String, by: String },
+}
+
+impl From<mongodb::error::Error> for TxError {
+    fn from(e: mongodb::error::Error) -> Self {
+        TxError::Db(e)
+    }
 }
 
 /// Attempts before a create that keeps colliding with concurrent creates gives up.
 const CREATE_ATTEMPTS: u32 = 10;
 
-/// Mints the next ADR ID for `email` and inserts the record as Pending, adding any new
-/// Concepts to the glossary, in one transaction. A transaction that collides with a
-/// concurrent create (same ADR ID or Concept) is retried with a recomputed ID.
+/// Mints the next ADR ID for `email` and inserts the record as Pending, Superseding its
+/// targets and adding any new Concepts to the glossary, all in one transaction (ADR 0003): any
+/// failure leaves the Local DB unchanged. A transaction that collides with a concurrent create
+/// (same ADR ID, Concept or target) is retried with a recomputed ID.
 pub async fn create_adr(
     db: &Database,
     project_id: ObjectId,
@@ -202,7 +238,11 @@ pub async fn create_adr(
         let mut session = db.client().start_session().await?;
         session.start_transaction().await?;
         let outcome = match insert_adr(db, &mut session, project_id, email, new).await {
-            Ok(adr) => session.commit_transaction().await.map(|()| adr),
+            Ok(adr) => session
+                .commit_transaction()
+                .await
+                .map(|()| adr)
+                .map_err(TxError::from),
             Err(e) => {
                 let _ = session.abort_transaction().await;
                 Err(e)
@@ -210,7 +250,7 @@ pub async fn create_adr(
         };
         match outcome {
             Ok(adr) => return Ok(adr),
-            Err(e) if is_collision(&e) => {
+            Err(TxError::Db(e)) if is_collision(&e) => {
                 tracing::debug!(attempt, "create_adr collided, retrying: {e}");
                 tokio::time::sleep(Duration::from_millis(5 * u64::from(attempt + 1))).await;
             }
@@ -226,9 +266,26 @@ async fn insert_adr(
     project_id: ObjectId,
     email: &str,
     new: &NewAdr,
-) -> Result<AdrDoc, mongodb::error::Error> {
-    let prefix = ids::prefix(&ids::author_hash(email), ids::Kind::Adr);
+) -> Result<AdrDoc, TxError> {
     let adrs = db.collection::<AdrDoc>(ADRS);
+    // Check every target before writing anything.
+    for target in &new.supersedes {
+        let found = adrs
+            .find_one(doc! { "project_id": project_id, "adr_id": target })
+            .session(&mut *session)
+            .await?
+            .ok_or_else(|| TxError::TargetMissing(target.clone()))?;
+        if found.status == Status::Superseded || found.superseded_by.is_some() {
+            return Err(TxError::TargetSuperseded {
+                id: target.clone(),
+                by: found
+                    .superseded_by
+                    .unwrap_or_else(|| "an unknown record".to_owned()),
+            });
+        }
+    }
+
+    let prefix = ids::prefix(&ids::author_hash(email), ids::Kind::Adr);
     let filter = doc! {
         "project_id": project_id,
         "adr_id": { "$regex": format!("^{}", regex_escape(&prefix)) },
@@ -262,7 +319,7 @@ async fn insert_adr(
         concepts,
         rules: new.rules.clone(),
         spec: new.spec.clone(),
-        supersedes: Vec::new(),
+        supersedes: new.supersedes.clone(),
         superseded_by: None,
         created_by: email.to_owned(),
         updated_by: email.to_owned(),
@@ -270,7 +327,113 @@ async fn insert_adr(
         updated_at: now,
     };
     adrs.insert_one(&adr).session(&mut *session).await?;
+
+    for target in &new.supersedes {
+        // The status guard makes a concurrent Supersede of the same target lose cleanly.
+        let updated = adrs
+            .update_one(
+                doc! {
+                    "project_id": project_id,
+                    "adr_id": target,
+                    "status": { "$ne": Status::Superseded.as_str() },
+                },
+                doc! { "$set": {
+                    "status": Status::Superseded.as_str(),
+                    "superseded_by": &adr.adr_id,
+                    "updated_by": email,
+                    "updated_at": now,
+                } },
+            )
+            .session(&mut *session)
+            .await?;
+        if updated.matched_count != 1 {
+            return Err(TxError::TargetMissing(target.clone()));
+        }
+    }
     Ok(adr)
+}
+
+/// Longest Supersede Chain walked before giving up; guards against bad data.
+const MAX_CHAIN: usize = 1000;
+
+/// Follows `superseded_by` from `start` to the last record that exists, stopping at a cycle.
+pub async fn latest_in_chain(
+    db: &Database,
+    project_id: ObjectId,
+    start: AdrDoc,
+) -> Result<AdrDoc, mongodb::error::Error> {
+    let mut seen = HashSet::from([start.adr_id.clone()]);
+    let mut current = start;
+    while let Some(next_id) = current.superseded_by.clone() {
+        if seen.len() >= MAX_CHAIN || !seen.insert(next_id.clone()) {
+            tracing::warn!("Supersede Chain cycle at {next_id}");
+            break;
+        }
+        match find_adr(db, project_id, &next_id).await? {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    Ok(current)
+}
+
+/// One record in a history tree, with the records it Supersedes (older) as children.
+#[derive(Debug)]
+pub struct ChainNode {
+    pub adr_id: String,
+    /// `None` when `supersedes` names a record that is not in the Local DB.
+    pub adr: Option<AdrDoc>,
+    pub children: Vec<ChainNode>,
+}
+
+/// The tree of everything `tip` Supersedes, directly or not. Each record appears once.
+pub async fn supersede_tree(
+    db: &Database,
+    project_id: ObjectId,
+    tip: AdrDoc,
+) -> Result<ChainNode, mongodb::error::Error> {
+    // Fetch every record reachable through `supersedes`, breadth first.
+    let tip_id = tip.adr_id.clone();
+    let mut fetched: HashMap<String, Option<AdrDoc>> = HashMap::new();
+    let mut queue: VecDeque<String> = tip.supersedes.iter().cloned().collect();
+    fetched.insert(tip_id.clone(), Some(tip));
+    while let Some(id) = queue.pop_front() {
+        if fetched.contains_key(&id) || fetched.len() >= MAX_CHAIN {
+            continue;
+        }
+        let adr = find_adr(db, project_id, &id).await?;
+        if let Some(a) = &adr {
+            queue.extend(a.supersedes.iter().cloned());
+        }
+        fetched.insert(id, adr);
+    }
+    let mut seen = HashSet::new();
+    Ok(build_tree(&tip_id, &mut fetched, &mut seen))
+}
+
+fn build_tree(
+    id: &str,
+    fetched: &mut HashMap<String, Option<AdrDoc>>,
+    seen: &mut HashSet<String>,
+) -> ChainNode {
+    seen.insert(id.to_owned());
+    let adr = fetched.get_mut(id).and_then(Option::take);
+    let older = adr
+        .as_ref()
+        .map(|a| a.supersedes.clone())
+        .unwrap_or_default();
+    let children = older
+        .iter()
+        .filter(|o| fetched.contains_key(o.as_str()) && !seen.contains(o.as_str()))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|o| build_tree(o, fetched, seen))
+        .collect();
+    ChainNode {
+        adr_id: id.to_owned(),
+        adr,
+        children,
+    }
 }
 
 /// Resolves each requested name to the glossary's Concept (by name, then by Alias, ignoring
@@ -281,7 +444,7 @@ async fn ensure_concepts(
     project_id: ObjectId,
     email: &str,
     requested: &[String],
-) -> Result<Vec<String>, mongodb::error::Error> {
+) -> Result<Vec<String>, TxError> {
     let glossary = db.collection::<ConceptDoc>(GLOSSARY);
     let mut known: Vec<ConceptDoc> = glossary
         .find(doc! { "project_id": project_id })
