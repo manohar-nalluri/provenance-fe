@@ -130,7 +130,7 @@ fn home_folder() -> Option<PathBuf> {
 }
 
 fn backend_url() -> Option<String> {
-    option_env!("PROVENANCE_API_URL").map(str::to_owned)
+    Some(crate::constants::BACKEND_URL.to_owned())
 }
 
 /// Keeps `selected` while it is still listed, else picks the first repository.
