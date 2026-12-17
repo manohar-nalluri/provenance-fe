@@ -36,7 +36,7 @@ pub fn authorization_url(client_id: &str, redirect_uri: &str, pkce: &Pkce) -> Ur
         .append_pair("client_id", client_id)
         .append_pair("redirect_uri", redirect_uri)
         .append_pair("response_type", "code")
-        .append_pair("scope", "openid email")
+        .append_pair("scope", "openid email profile")
         .append_pair("code_challenge", &pkce.challenge)
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", &pkce.state)
@@ -65,7 +65,7 @@ mod tests {
         let url = authorization_url("cid", "http://127.0.0.1:1234", &p);
         let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(q["hd"], "foxsense.io");
-        assert_eq!(q["scope"], "openid email");
+        assert_eq!(q["scope"], "openid email profile");
         assert_eq!(q["code_challenge"], p.challenge);
         assert_eq!(q["code_challenge_method"], "S256");
         assert_eq!(q["state"], p.state);

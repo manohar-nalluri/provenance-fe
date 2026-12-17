@@ -1,5 +1,6 @@
 // ADR: Sam-ADR-008
 // ADR: Sam-ADR-011
+// ADR: Sam-ADR-013
 //! The Import popup: lists writable Bitbucket repositories, lets the User pick
 //! some and shows each link's progress.
 
@@ -9,14 +10,17 @@ use std::{
 };
 
 use gpui::{
-    App, ClickEvent, Context, Entity, EventEmitter, FontWeight, IntoElement, Render, Rgba,
-    SharedString, Subscription, Window, div, prelude::*, px,
+    App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, FontWeight, IntoElement,
+    KeyDownEvent, MouseDownEvent, Render, Rgba, SharedString, Subscription, Window, div,
+    prelude::*, px,
 };
 
 use super::model::{Access, Candidate, ImportModel, LinkState};
 use crate::{features::repo_scan::ScanState, theme};
 
 const POPUP_WIDTH: f32 = 480.0;
+const POPUP_HEIGHT: f32 = 520.0;
+const SCRIM_OPACITY: f32 = 0.35;
 const BRAND_MARK_SIZE: f32 = 36.0;
 const BADGE_SIZE: f32 = 32.0;
 const CHECKBOX_SIZE: f32 = 18.0;
@@ -233,6 +237,8 @@ pub struct ImportView {
     had_imports: bool,
     confirmed_paths: HashSet<PathBuf>,
     closed: bool,
+    focus: FocusHandle,
+    focus_taken: bool,
     _observation: Subscription,
 }
 
@@ -251,6 +257,8 @@ impl ImportView {
             had_imports: false,
             confirmed_paths: HashSet::new(),
             closed: false,
+            focus: cx.focus_handle(),
+            focus_taken: false,
             _observation: observation,
         }
     }
@@ -266,6 +274,15 @@ impl ImportView {
         let chosen = paths_to_confirm(self.model.read(cx).candidates());
         self.confirmed_paths.extend(chosen);
         self.model.update(cx, |model, cx| model.confirm(cx));
+    }
+
+    /// Closes from outside the Close button (backdrop click, Esc), under the same rule:
+    /// never while a row is still linking.
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        let linking = any_linking(self.model.read(cx).candidates());
+        if close_available(linking) {
+            self.close(cx);
+        }
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -551,8 +568,34 @@ fn brand_header() -> impl IntoElement {
         )
 }
 
+/// The Import popup as a modal: a dimmed backdrop with the card centred on it.
+///
+/// Args:
+///     view: The popup; it closes itself on an outside click or Esc.
+// ADR: Sam-ADR-013
+pub fn modal(view: Entity<ImportView>) -> impl IntoElement {
+    let scrim = Rgba {
+        a: SCRIM_OPACITY,
+        ..theme::text()
+    };
+    div()
+        .debug_selector(|| "modal-backdrop".to_owned())
+        .absolute()
+        .inset_0()
+        .flex()
+        .justify_center()
+        .items_center()
+        .bg(scrim)
+        .occlude()
+        .child(view)
+}
+
 impl Render for ImportView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focus_taken {
+            self.focus_taken = true;
+            self.focus.focus(window, cx);
+        }
         let model = self.model.read(cx);
         let candidates = model.candidates();
         let scan_failed = match model.scan_state() {
@@ -580,18 +623,32 @@ impl Render for ImportView {
         let select_all_model = self.model.clone();
 
         div()
+            .id("import-popup")
             .debug_selector(|| "import-popup".to_owned())
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.dismiss(cx);
+                }
+            }))
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| this.dismiss(cx)))
             .w(px(POPUP_WIDTH))
-            .h_full()
+            .h(px(POPUP_HEIGHT))
+            .flex_none()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .p_6()
+            .rounded_xl()
+            .border_1()
+            .border_color(theme::border())
+            .shadow_lg()
             .bg(theme::bg())
             .text_color(theme::text())
             .child(brand_header())
             .child(
                 div()
+                    .debug_selector(|| "import-list-header".to_owned())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -599,24 +656,28 @@ impl Render for ImportView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::muted())
-                    .child(REPOSITORIES_LABEL)
-                    .child(listed.to_string()),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(REPOSITORIES_LABEL)
+                            .child(listed.to_string()),
+                    )
+                    .when(listed > 0, |header| {
+                        header.child(
+                            ghost_button("select-all", SELECT_ALL_LABEL, true)
+                                .debug_selector(|| "select-all".to_owned())
+                                .text_color(theme::accent())
+                                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                    select_all_model.update(cx, |model, cx| {
+                                        model.select_all();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    }),
             )
-            .when(listed > 0, |popup| {
-                popup.child(
-                    div().flex().justify_end().child(
-                        ghost_button("select-all", SELECT_ALL_LABEL, true)
-                            .debug_selector(|| "select-all".to_owned())
-                            .text_color(theme::accent())
-                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                select_all_model.update(cx, |model, cx| {
-                                    model.select_all();
-                                    cx.notify();
-                                });
-                            }),
-                    ),
-                )
-            })
             .children(scan_error)
             .child(match &empty {
                 Some(state) => div().flex_1().child(message_card(state)).into_any_element(),
@@ -1269,6 +1330,93 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().size_full().child(self.0.clone())
         }
+    }
+
+    struct ModalHost(Entity<ImportView>);
+
+    impl Render for ModalHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(modal(self.0.clone()))
+        }
+    }
+
+    fn open_modal<'a>(
+        setup: &Setup,
+        cx: &'a mut TestAppContext,
+    ) -> (Rc<RefCell<usize>>, &'a mut VisualTestContext) {
+        let view = cx.new(|cx| ImportView::new(setup.model.clone(), cx));
+        let closes = count_closes(&view, cx);
+        let (_, cx) = cx.add_window_view(|_, _| ModalHost(view));
+        (closes, cx)
+    }
+
+    fn click_backdrop(cx: &mut VisualTestContext) {
+        cx.simulate_click(gpui::point(px(4.0), px(4.0)), Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn the_popup_card_should_have_a_fixed_medium_size(cx: &mut TestAppContext) {
+        let setup = setup(cx, &["a", "b"], FakeLinker::default());
+        let (_, cx) = open_modal(&setup, cx);
+        let card = cx.debug_bounds("import-popup").expect("the card is drawn");
+        assert_eq!(card.size.width, px(POPUP_WIDTH));
+        assert_eq!(card.size.height, px(POPUP_HEIGHT));
+        assert!(cx.debug_bounds("modal-backdrop").is_some());
+    }
+
+    #[gpui::test]
+    fn clicking_the_backdrop_should_close_the_popup(cx: &mut TestAppContext) {
+        let setup = setup(cx, &["a"], FakeLinker::default());
+        let (closes, cx) = open_modal(&setup, cx);
+        click_backdrop(cx);
+        assert_eq!(*closes.borrow(), 1);
+    }
+
+    #[gpui::test]
+    fn clicking_inside_the_card_should_keep_the_popup_open(cx: &mut TestAppContext) {
+        let setup = setup(cx, &["a"], FakeLinker::default());
+        let (closes, cx) = open_modal(&setup, cx);
+        click(cx, "import-row-a");
+        assert_eq!(*closes.borrow(), 0);
+    }
+
+    #[gpui::test]
+    fn escape_should_close_the_popup(cx: &mut TestAppContext) {
+        let setup = setup(cx, &["a"], FakeLinker::default());
+        let (closes, cx) = open_modal(&setup, cx);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(*closes.borrow(), 1);
+    }
+
+    #[gpui::test]
+    fn dismissing_should_do_nothing_while_a_row_is_linking(cx: &mut TestAppContext) {
+        let setup = setup(cx, &["a"], FakeLinker::default());
+        let view = cx.new(|cx| ImportView::new(setup.model.clone(), cx));
+        let closes = count_closes(&view, cx);
+        setup.model.update(cx, |model, cx| {
+            model.select_all();
+            model.confirm(cx);
+        });
+        assert!(setup.model.read_with(cx, |model, _| any_linking(model.candidates())));
+        view.update(cx, |view, cx| view.dismiss(cx));
+        assert_eq!(*closes.borrow(), 0);
+    }
+
+    #[gpui::test]
+    fn select_all_should_share_the_label_row_and_sit_close_above_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        let setup = setup(cx, &["a", "b"], FakeLinker::default());
+        let cx = open(&setup.model, cx);
+        let header = cx.debug_bounds("import-list-header").unwrap();
+        let select_all = cx.debug_bounds("select-all").unwrap();
+        let list = cx.debug_bounds("import-list").unwrap();
+        assert!(
+            select_all.top() >= header.top() && select_all.bottom() <= header.bottom(),
+            "{select_all:?} is not on the label row {header:?}"
+        );
+        let gap = list.top() - header.bottom();
+        assert!(gap <= px(12.0), "{gap:?} between the label row and the list");
     }
 
     #[gpui::test]
