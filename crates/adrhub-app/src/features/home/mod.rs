@@ -778,8 +778,23 @@ fn conflict_card(model: ConflictCardModel) -> impl IntoElement {
         )
 }
 
-/// The Guardrails line under the repository name: a warning while they are missing or out of
-/// date, and the pill that adds or removes them.
+/// The yellow banner across the full width of the middle pane, above the repository name,
+/// while Guardrails are missing or out of date.
+fn guardrails_banner(warning: &'static str) -> impl IntoElement {
+    div()
+        .debug_selector(|| "guardrails-warning".to_owned())
+        .w_full()
+        .flex_none()
+        .px_6()
+        .py_2()
+        .bg(theme::alert_bg())
+        .text_color(theme::alert_text())
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(warning)
+}
+
+/// The Guardrails line under the repository name: the pill that adds or removes them.
 fn guardrails_line(
     model: GuardrailsModel,
     on_guardrails: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -790,20 +805,6 @@ fn guardrails_line(
         .flex()
         .items_center()
         .gap_2()
-        .when_some(model.warning, |line, warning| {
-            line.child(
-                div()
-                    .debug_selector(|| "guardrails-warning".to_owned())
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme::warning_bg())
-                    .text_color(theme::warning_text())
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(warning),
-            )
-        })
         .child(
             div()
                 .id("guardrails-action")
@@ -830,22 +831,28 @@ fn middle_pane(
     on_guardrails: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_accept_checks: &dyn Fn(String) -> ClickHandler,
 ) -> impl IntoElement {
-    let pane = div()
+    // The outer column has no padding so the Guardrails banner spans the pane edge to edge.
+    let outer = div()
         .flex_1()
         .min_w_0()
         .h_full()
         .flex()
         .flex_col()
-        .gap_4()
-        .p_6()
         .bg(theme::surface())
         .border_l_1()
         .border_color(theme::border());
+    let pane = div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .p_6();
 
     let detail = match model.content {
         MiddleContent::Hint(hint) => {
-            return pane
-                .child(div().flex().justify_end().child(actions(
+            return outer.child(
+                pane.child(div().flex().justify_end().child(actions(
                     model.import_label,
                     on_import,
                     refresh,
@@ -856,12 +863,14 @@ fn middle_pane(
                         .text_sm()
                         .text_color(theme::muted())
                         .child(hint),
-                );
+                ),
+            );
         }
         MiddleContent::Repository(detail) => detail,
     };
 
-    pane.child(
+    let warning = detail.guardrails.warning;
+    let pane = pane.child(
         div()
             .flex()
             .items_start()
@@ -927,7 +936,13 @@ fn middle_pane(
                 adr_list_row(row, on_accept)
             }))
             .child(conflict_card(detail.conflict_card)),
-    )
+    );
+
+    outer
+        .when_some(warning, |outer, warning| {
+            outer.child(guardrails_banner(warning))
+        })
+        .child(pane)
 }
 
 /// The signed-in screen.

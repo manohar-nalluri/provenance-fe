@@ -48,6 +48,13 @@ pub fn success_text() -> Rgba {
 pub fn warning_text() -> Rgba {
     rgb(0x7A5A06)
 }
+/// The full-width Guardrails banner at the top of the middle pane: a strong yellow.
+pub fn alert_bg() -> Rgba {
+    rgb(0xFACC15)
+}
+pub fn alert_text() -> Rgba {
+    rgb(0x422006)
+}
 pub fn danger_text() -> Rgba {
     rgb(0x9A3420)
 }
