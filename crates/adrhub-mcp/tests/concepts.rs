@@ -249,6 +249,15 @@ async fn concept_names_and_aliases_are_at_most_100_characters() {
 
     let err = call(&agent, "create_adr", adr(&long)).await.err();
     assert!(err.contains("100"), "{err}");
+    let err = call(
+        &agent,
+        "create_concept",
+        json!({ "repo_path": sam, "concept": long }),
+    )
+    .await
+    .err();
+    assert!(err.contains("100"), "{err}");
+    env.create_concepts(&sam, &[&hundred]).await;
     call(&agent, "create_adr", adr(&hundred)).await.ok();
 
     let name = format!("{} {}", "a".repeat(49), "b".repeat(50));
@@ -271,21 +280,7 @@ async fn a_concept_has_at_most_50_aliases() {
     env.link_project(PROJECT).await;
     let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
     let agent = env.connect().await;
-    call(
-        &agent,
-        "create_adr",
-        json!({
-            "repo_path": sam,
-            "functional_name": "a",
-            "title": "T",
-            "problem_statement": "P",
-            "decisions_taken": "D",
-            "affects": ["src"],
-            "concepts": ["Tax Rounding"],
-        }),
-    )
-    .await
-    .ok();
+    env.create_concepts(&sam, &["Tax Rounding"]).await;
     let names: Vec<String> = (0..51).map(|i| format!("Name {i}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
 
@@ -315,21 +310,7 @@ async fn adding_aliases_records_who_and_when() {
     let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
     let kim = env.repo(Some(ORIGIN), Some("kim@example.com"));
     let agent = env.connect().await;
-    call(
-        &agent,
-        "create_adr",
-        json!({
-            "repo_path": sam,
-            "functional_name": "a",
-            "title": "T",
-            "problem_statement": "P",
-            "decisions_taken": "D",
-            "affects": ["src"],
-            "concepts": ["Tax Rounding"],
-        }),
-    )
-    .await
-    .ok();
+    env.create_concepts(&sam, &["Tax Rounding"]).await;
     let created = env.concept_doc("Tax Rounding").await;
     assert_eq!(created.get_str("created_by").ok(), Some("sam@example.com"));
     assert_eq!(created.get_str("updated_by").ok(), Some("sam@example.com"));

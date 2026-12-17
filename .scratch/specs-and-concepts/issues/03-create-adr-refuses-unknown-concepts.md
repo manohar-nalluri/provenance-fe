@@ -6,8 +6,8 @@
 
 **Status:** ready-for-agent
 
-- [ ] UnknownConcept with unknown tags and close matches; nothing written on refusal
-- [ ] Alias tags stored as the Concept's name, de-duplicated
-- [ ] `import_adr_file` still adds unknown tags
-- [ ] Guidance ground rules, `authoring` topic, and `create_adr`/`get_concepts` descriptions updated
-- [ ] Existing tests updated to create Concepts first; new cases for user stories 4–6, 9, 10
+- [x] UnknownConcept with unknown tags and close matches; nothing written on refusal
+- [x] Alias tags stored as the Concept's name, de-duplicated
+- [x] `import_adr_file` still adds unknown tags
+- [x] Guidance ground rules, `authoring` topic, and `create_adr`/`get_concepts` descriptions updated
+- [x] Existing tests updated to create Concepts first; new cases for user stories 4–6, 9, 10

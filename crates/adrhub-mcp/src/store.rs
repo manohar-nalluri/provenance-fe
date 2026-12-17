@@ -548,6 +548,13 @@ pub enum CreateError {
     /// The record named in an import's `superseded_by` does not exist in the Project.
     #[error("{0} not found")]
     ReplacerMissing(String),
+    /// Tags that are neither a Concept nor an Alias (create_adr only), with up to
+    /// [`MAX_CLOSE_MATCHES`] existing Concepts close to them.
+    #[error("unknown concepts {unknown:?}")]
+    UnknownConcepts {
+        unknown: Vec<String>,
+        close: Vec<String>,
+    },
 }
 
 impl From<TxError> for CreateError {
@@ -558,6 +565,9 @@ impl From<TxError> for CreateError {
             TxError::TargetSuperseded { id, by } => CreateError::TargetSuperseded { id, by },
             TxError::SpecMissing(id) => CreateError::SpecMissing(id),
             TxError::ReplacerMissing(id) => CreateError::ReplacerMissing(id),
+            TxError::UnknownConcepts { unknown, close } => {
+                CreateError::UnknownConcepts { unknown, close }
+            }
         }
     }
 }
@@ -567,9 +577,16 @@ impl From<TxError> for CreateError {
 enum TxError {
     Db(mongodb::error::Error),
     TargetMissing(String),
-    TargetSuperseded { id: String, by: String },
+    TargetSuperseded {
+        id: String,
+        by: String,
+    },
     SpecMissing(String),
     ReplacerMissing(String),
+    UnknownConcepts {
+        unknown: Vec<String>,
+        close: Vec<String>,
+    },
 }
 
 impl From<mongodb::error::Error> for TxError {
@@ -582,8 +599,9 @@ impl From<mongodb::error::Error> for TxError {
 const CREATE_ATTEMPTS: u32 = 10;
 
 /// Mints the next ADR ID for `email` and inserts the record as Pending, Superseding its
-/// targets and adding any new Concepts to the glossary, all in one transaction (ADR 0003): any
-/// failure leaves the Local DB unchanged. A transaction that collides with a concurrent create
+/// targets, all in one transaction (ADR 0003): any failure leaves the Local DB unchanged. Every
+/// tag must already be a Concept or an Alias (MCP ADR 0007); otherwise the create is refused as
+/// [`CreateError::UnknownConcepts`]. A transaction that collides with a concurrent create
 /// (same ADR ID, Concept or target) is retried with a recomputed ID.
 pub async fn create_adr(
     db: &Database,
@@ -605,7 +623,8 @@ pub struct Import {
 }
 
 /// Creates a record from one of the repo's ADR files during reconciliation, like
-/// [`create_adr`] but in its recorded status. When `superseded_by` names a record, the new one
+/// [`create_adr`] but in its recorded status, and adding unknown tags as new Concepts (the
+/// Initial Upload exemption of MCP ADR 0007). When `superseded_by` names a record, the new one
 /// is created Superseded by it and that record lists it in `supersedes`, so the Supersede
 /// Chain links both ways (the reconciliation exception to ADR 0004: only that link is added).
 pub async fn import_adr(
@@ -711,7 +730,15 @@ async fn insert_adr(
         .unwrap_or(0)
         + 1;
 
-    let concepts = ensure_concepts(db, session, project_id, email, &new.concepts).await?;
+    let concepts = resolve_concepts(
+        db,
+        session,
+        project_id,
+        email,
+        &new.concepts,
+        import.is_some(),
+    )
+    .await?;
     let now = DateTime::now();
     let adr = AdrDoc {
         project_id,
@@ -973,13 +1000,15 @@ fn build_tree(
 }
 
 /// Resolves each requested name to the glossary's Concept (by name, then by Alias, ignoring
-/// case and spacing) and adds the ones that don't exist. Returns the glossary's names, deduplicated.
-async fn ensure_concepts(
+/// case and spacing). Unknown names are added as new Concepts when `add_unknown` (imports), and
+/// refused as [`TxError::UnknownConcepts`] otherwise. Returns the glossary's names, deduplicated.
+async fn resolve_concepts(
     db: &Database,
     session: &mut ClientSession,
     project_id: ObjectId,
     email: &str,
     requested: &[String],
+    add_unknown: bool,
 ) -> Result<Vec<String>, TxError> {
     let collection = db.collection::<ConceptDoc>(CONCEPTS);
     let mut known: Vec<ConceptDoc> = collection
@@ -989,6 +1018,22 @@ async fn ensure_concepts(
         .stream(&mut *session)
         .try_collect()
         .await?;
+
+    if !add_unknown {
+        let mut unknown: Vec<String> = Vec::new();
+        for name in requested {
+            let name = tidy_concept(name);
+            if find_concept(&known, &name).is_none()
+                && !unknown.iter().any(|u| concept_key(u) == concept_key(&name))
+            {
+                unknown.push(name);
+            }
+        }
+        if !unknown.is_empty() {
+            let close = close_matches(&known, &unknown);
+            return Err(TxError::UnknownConcepts { unknown, close });
+        }
+    }
 
     let mut resolved: Vec<String> = Vec::new();
     for name in requested {
@@ -1177,6 +1222,63 @@ pub fn find_concept<'a>(known: &'a [ConceptDoc], name: &str) -> Option<&'a Conce
                 .iter()
                 .find(|c| c.aliases.iter().any(|a| concept_key(a) == key))
         })
+}
+
+/// How many close matches an unknown-Concept refusal names.
+pub const MAX_CLOSE_MATCHES: usize = 5;
+
+/// Up to [`MAX_CLOSE_MATCHES`] Concepts in `known` whose name or an Alias is close to one of
+/// `unknown`, closest first: one contains the other, or they are a few edits apart, compared
+/// as [`concept_key`] with `-` and `_` read as spaces.
+fn close_matches(known: &[ConceptDoc], unknown: &[String]) -> Vec<String> {
+    let loose = |s: &str| concept_key(&s.replace(['-', '_'], " "));
+    let wanted: Vec<String> = unknown.iter().map(|u| loose(u)).collect();
+    let mut scored: Vec<(usize, &str)> = known
+        .iter()
+        .filter_map(|c| {
+            std::iter::once(&c.concept)
+                .chain(&c.aliases)
+                .flat_map(|name| {
+                    let name = loose(name);
+                    wanted.iter().filter_map(move |w| similarity(w, &name))
+                })
+                .min()
+                .map(|score| (score, c.concept.as_str()))
+        })
+        .collect();
+    scored.sort();
+    scored
+        .into_iter()
+        .take(MAX_CLOSE_MATCHES)
+        .map(|(_, name)| name.to_owned())
+        .collect()
+}
+
+/// How far apart two loose keys are (lower is closer), or `None` if they are not alike: one
+/// contains the other, or they are at most a third of the shorter one's length in edits apart.
+fn similarity(a: &str, b: &str) -> Option<usize> {
+    let distance = edit_distance(a, b);
+    let shorter = a.chars().count().min(b.chars().count());
+    let contains = shorter > 0 && (a.contains(b) || b.contains(a));
+    (contains || distance <= (shorter / 3).max(1)).then_some(distance)
+}
+
+/// Levenshtein distance in characters.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (diagonal + usize::from(ca != *cb))
+                .min(row[j] + 1)
+                .min(above + 1);
+            diagonal = above;
+        }
+    }
+    row[b.len()]
 }
 
 /// How Concept and Alias names are compared: trimmed, inner spacing collapsed, lowercased.

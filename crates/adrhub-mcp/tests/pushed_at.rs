@@ -71,8 +71,9 @@ async fn a_created_concept_is_unsent() {
 }
 
 #[tokio::test]
-async fn a_created_record_and_the_concept_it_adds_are_unsent() {
+async fn a_created_record_is_unsent() {
     let (env, sam) = setup().await;
+    env.create_concepts(&sam, &["Tax Rounding"]).await;
     let agent = env.connect().await;
 
     call(
@@ -93,10 +94,6 @@ async fn a_created_record_and_the_concept_it_adds_are_unsent() {
 
     assert_unsent(
         &env.stored("adrs", doc! { "title": "Round tax per line" })
-            .await,
-    );
-    assert_unsent(
-        &env.stored("concepts", doc! { "concept": "Tax Rounding" })
             .await,
     );
 }
@@ -132,9 +129,9 @@ async fn an_imported_record_and_the_concept_it_adds_are_unsent() {
     assert_unsent(&env.stored("concepts", doc! { "concept": "Storage" }).await);
 }
 
-/// Creates a record tagged `concept`, which adds the Concept, then lets the sync loop push
-/// everything.
+/// Creates the Concept and a record tagged with it, then lets the sync loop push everything.
 async fn pushed_concept(env: &TestEnv, agent: &Conn, sam: &PathBuf, concept: &str) {
+    env.create_concepts(sam, &[concept]).await;
     call(
         agent,
         "create_adr",

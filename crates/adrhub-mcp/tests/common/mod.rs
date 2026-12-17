@@ -108,6 +108,21 @@ impl TestEnv {
             .expect("link project");
     }
 
+    /// Creates each of `concepts` in the Project of `repo` through create_concept, as an Agent
+    /// does before tagging records with them (create_adr refuses unknown tags). Setup only.
+    pub async fn create_concepts(&self, repo: &Path, concepts: &[&str]) {
+        let agent = self.connect().await;
+        for concept in concepts {
+            call(
+                &agent,
+                "create_concept",
+                serde_json::json!({ "repo_path": repo, "concept": concept }),
+            )
+            .await
+            .ok();
+        }
+    }
+
     /// Sets a Decision Record's status (`accepted` or `rejected`), as the Mac app does after a
     /// merge. Setup only: never use it to verify a result.
     pub async fn set_status(&self, adr_id: &str, status: &str) {

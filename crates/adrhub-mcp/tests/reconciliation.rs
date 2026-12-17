@@ -110,6 +110,7 @@ async fn importing_a_file_creates_a_record_and_logs_it_for_the_task() {
 async fn an_imported_file_can_supersede_a_record_already_in_adr_hub() {
     let mut env = TestEnv::new().await;
     let repo = setup(&mut env).await;
+    env.create_concepts(&repo, &["Storage"]).await;
     let agent = env.connect().await;
     let mut hub = import_args(
         &repo,
@@ -335,6 +336,7 @@ async fn an_imported_record_keeps_the_status_its_file_records() {
 async fn records_created_outside_reconciliation_still_start_pending() {
     let mut env = TestEnv::new().await;
     let repo = setup(&mut env).await;
+    env.create_concepts(&repo, &["Storage"]).await;
     let agent = env.connect().await;
     let mut args = import_args(&repo, "", json!({}));
     for key in ["file", "reason", "status"] {
@@ -382,6 +384,7 @@ async fn an_import_status_must_be_pending_accepted_or_rejected() {
 async fn a_file_replaced_by_a_record_already_in_adr_hub_joins_that_records_chain() {
     let mut env = TestEnv::new().await;
     let repo = setup(&mut env).await;
+    env.create_concepts(&repo, &["Storage"]).await;
     let agent = env.connect().await;
     let mut hub = import_args(
         &repo,

@@ -249,8 +249,9 @@ pub struct CreateAdrArgs {
     pub consequences: Option<String>,
     /// Repo-relative files and folders this decision governs (at least one).
     pub affects: Vec<String>,
-    /// Domain Concepts this decision is about (at least one). Use names from get_concepts;
-    /// new ones are added to the Concept Glossary.
+    /// Domain Concepts this decision is about (at least one), each an existing Concept's name
+    /// or Alias from get_concepts (stored as the Concept's name). Add a new Concept with
+    /// create_concept first. For import_adr_file, unknown names are added as new Concepts.
     pub concepts: Vec<String>,
     /// Short, checkable statements the decision imposes on code.
     #[serde(default)]
@@ -546,7 +547,9 @@ impl AdrHub {
         description = "Record a new architecture decision in ADR Hub (never as a file in the repo). \
         Use when an interview or task settles a decision. Give a Functional Name and the \
         content; the server mints the ADR ID, stores the record as pending and returns it. \
-        To revise a decision, pass the old ADR IDs in `supersedes`. \
+        To revise a decision, pass the old ADR IDs in `supersedes`. Tag it only with \
+        existing Concepts or their Aliases (get_concepts); for a new idea call create_concept \
+        first. An unknown tag refuses the whole call, naming the closest existing Concepts. \
         Cite the returned ADR ID in code comments next to the code that implements it. Records \
         are never edited."
     )]
@@ -561,7 +564,8 @@ impl AdrHub {
     #[tool(
         description = "List every Concept in the Project's Concept Glossary with its Aliases. \
         Use at the start of an interview or before naming Concepts on a new Decision Record, so \
-        you use the team's names for things."
+        you use the team's names for things. create_adr accepts only these names and Aliases; \
+        add a genuinely new idea with create_concept first."
     )]
     async fn get_concepts(
         &self,
@@ -683,7 +687,8 @@ impl AdrHub {
     #[tool(
         description = "Import one of the repo's ADR files into ADR Hub as a new record, in the \
         status the file records. Use during the ADR Hub app's reconciliation before a Project's \
-        Initial Upload. Give the file and the record's content as for create_adr. If it replaces \
+        Initial Upload. Give the file and the record's content as for create_adr; unlike create_adr, Concepts \
+        not yet in the Concept Glossary are added. If it replaces \
         records already in ADR Hub, list their ADR IDs in `supersedes`; if a record already in \
         ADR Hub replaces it, name that record in `superseded_by` (it is then created Superseded \
         and linked into that record's Supersede Chain). The server mints the ADR ID. The file is \
