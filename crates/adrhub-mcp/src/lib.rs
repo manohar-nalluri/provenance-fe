@@ -6,6 +6,7 @@ mod error;
 mod guidance;
 mod ids;
 mod project;
+pub mod reconciliation;
 mod render;
 mod server;
 mod store;
@@ -19,6 +20,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 pub use config::{Config, ConfigError, DEFAULT_MONGO_DB, DEFAULT_MONGO_URI, DEFAULT_PORT};
+pub use reconciliation::{LocalDb, PERMISSION_PROMPT_TOOL, TASK_HEADER};
 
 /// Browser origins allowed to reach the server; requests without an `Origin` (Agents) pass.
 const ALLOWED_ORIGINS: [&str; 6] = [

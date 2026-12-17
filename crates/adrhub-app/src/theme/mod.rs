@@ -14,3 +14,5 @@ pub fn danger() -> Rgba { rgb(0xf87171) }
 pub fn danger_bg() -> Rgba { rgb(0x2a1618) }
 pub fn success() -> Rgba { rgb(0x34d399) }
 pub fn warning() -> Rgba { rgb(0xfbbf24) }
+pub fn brand_start() -> Rgba { rgb(0x8b5cf6) }
+pub fn brand_end() -> Rgba { rgb(0x3b82f6) }

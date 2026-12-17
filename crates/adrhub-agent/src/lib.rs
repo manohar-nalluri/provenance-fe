@@ -1,0 +1,24 @@
+//! Runs the User's installed Claude Code (the Agent) headless, for Chats and Tasks.
+//!
+//! GPUI-free. Features use [`Agent`]'s operations and one [`Events`] stream per
+//! Conversation; how the Agent is launched stays behind the [`driver`] seam
+//! (Manohar-ADR-001).
+
+mod agent;
+mod conversation;
+pub mod driver;
+mod error;
+#[cfg(feature = "fake")]
+pub mod fake;
+pub mod hook;
+pub mod installation;
+pub mod launch;
+mod protocol;
+pub mod records;
+
+pub use agent::{Agent, AgentConfig, Clock, Events, HookCommand, McpServer, ResumeNotice, Started, SystemClock};
+pub use conversation::{
+    Choice, ConversationEvent, ConversationId, ConversationKind, ConversationState, PermissionRequest, Project,
+    ProjectId, Question, QuestionBatch,
+};
+pub use error::AgentError;

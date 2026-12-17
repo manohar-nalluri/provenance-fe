@@ -350,6 +350,9 @@ pub enum CreateError {
     /// The cited Spec ID does not exist in the Project.
     #[error("spec {0} not found")]
     SpecMissing(String),
+    /// The record named in an import's `superseded_by` does not exist in the Project.
+    #[error("{0} not found")]
+    ReplacerMissing(String),
 }
 
 impl From<TxError> for CreateError {
@@ -359,6 +362,7 @@ impl From<TxError> for CreateError {
             TxError::TargetMissing(id) => CreateError::TargetMissing(id),
             TxError::TargetSuperseded { id, by } => CreateError::TargetSuperseded { id, by },
             TxError::SpecMissing(id) => CreateError::SpecMissing(id),
+            TxError::ReplacerMissing(id) => CreateError::ReplacerMissing(id),
         }
     }
 }
@@ -370,6 +374,7 @@ enum TxError {
     TargetMissing(String),
     TargetSuperseded { id: String, by: String },
     SpecMissing(String),
+    ReplacerMissing(String),
 }
 
 impl From<mongodb::error::Error> for TxError {
@@ -391,10 +396,44 @@ pub async fn create_adr(
     email: &str,
     new: &NewAdr,
 ) -> Result<AdrDoc, CreateError> {
+    create_in_transaction(db, project_id, email, new, None).await
+}
+
+/// How a record created by reconciliation enters the Local DB: in the status its ADR file
+/// records, rather than Pending, and possibly already replaced by a record that is there.
+#[derive(Debug, Clone)]
+pub struct Import {
+    /// The status the ADR file records (Pending, Accepted or Rejected).
+    pub status: Status,
+    /// A record already in the Local DB that replaces this one.
+    pub superseded_by: Option<String>,
+}
+
+/// Creates a record from one of the repo's ADR files during reconciliation, like
+/// [`create_adr`] but in its recorded status. When `superseded_by` names a record, the new one
+/// is created Superseded by it and that record lists it in `supersedes`, so the Supersede
+/// Chain links both ways (the reconciliation exception to ADR 0004: only that link is added).
+pub async fn import_adr(
+    db: &Database,
+    project_id: ObjectId,
+    email: &str,
+    new: &NewAdr,
+    import: &Import,
+) -> Result<AdrDoc, CreateError> {
+    create_in_transaction(db, project_id, email, new, Some(import)).await
+}
+
+async fn create_in_transaction(
+    db: &Database,
+    project_id: ObjectId,
+    email: &str,
+    new: &NewAdr,
+    import: Option<&Import>,
+) -> Result<AdrDoc, CreateError> {
     for attempt in 0..CREATE_ATTEMPTS {
         let mut session = db.client().start_session().await?;
         session.start_transaction().await?;
-        let outcome = match insert_adr(db, &mut session, project_id, email, new).await {
+        let outcome = match insert_adr(db, &mut session, project_id, email, new, import).await {
             Ok(adr) => session
                 .commit_transaction()
                 .await
@@ -423,6 +462,7 @@ async fn insert_adr(
     project_id: ObjectId,
     email: &str,
     new: &NewAdr,
+    import: Option<&Import>,
 ) -> Result<AdrDoc, TxError> {
     let adrs = db.collection::<AdrDoc>(ADRS);
     // Check the cited Spec and every target before writing anything.
@@ -449,6 +489,14 @@ async fn insert_adr(
         }
     }
 
+    let replacer = import.and_then(|i| i.superseded_by.clone());
+    if let Some(replacer) = &replacer {
+        adrs.find_one(doc! { "project_id": project_id, "adr_id": replacer })
+            .session(&mut *session)
+            .await?
+            .ok_or_else(|| TxError::ReplacerMissing(replacer.clone()))?;
+    }
+
     let prefix = ids::prefix(&ids::author_hash(email), ids::Kind::Adr);
     let filter = doc! {
         "project_id": project_id,
@@ -473,7 +521,11 @@ async fn insert_adr(
     let adr = AdrDoc {
         project_id,
         adr_id: ids::mint(&prefix, number, &new.functional_name),
-        status: Status::Pending,
+        status: match import {
+            None => Status::Pending,
+            Some(_) if replacer.is_some() => Status::Superseded,
+            Some(i) => i.status,
+        },
         title: new.title.clone(),
         problem_statement: new.problem_statement.clone(),
         decisions_taken: new.decisions_taken.clone(),
@@ -484,13 +536,25 @@ async fn insert_adr(
         rules: new.rules.clone(),
         spec: new.spec.clone(),
         supersedes: new.supersedes.clone(),
-        superseded_by: None,
+        superseded_by: replacer.clone(),
         created_by: email.to_owned(),
         updated_by: email.to_owned(),
         created_at: now,
         updated_at: now,
     };
     adrs.insert_one(&adr).session(&mut *session).await?;
+
+    if let Some(replacer) = &replacer {
+        adrs.update_one(
+            doc! { "project_id": project_id, "adr_id": replacer },
+            doc! {
+                "$push": { "supersedes": &adr.adr_id },
+                "$set": { "updated_by": email, "updated_at": now },
+            },
+        )
+        .session(&mut *session)
+        .await?;
+    }
 
     for target in &new.supersedes {
         // The status guard makes a concurrent Supersede of the same target lose cleanly.

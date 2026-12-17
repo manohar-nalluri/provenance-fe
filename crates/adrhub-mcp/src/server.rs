@@ -7,7 +7,7 @@ use rmcp::{
     ErrorData, Peer, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
-        CallToolResult, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+        CallToolResult, Extensions, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
         ListPromptsResult, PaginatedRequestParams, Prompt, PromptMessage, Role, ServerCapabilities,
         ServerConfig,
     },
@@ -22,6 +22,7 @@ use crate::{
     guidance::{INSTRUCTIONS, Topic},
     ids,
     project::{self, RepoInfo},
+    reconciliation::{self, LogEntry, Outcome, TASK_HEADER},
     render,
     store::{self, NewAdr, NewSpec, Status},
 };
@@ -412,6 +413,60 @@ fn tidy_list(values: Vec<String>) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ImportAdrFileArgs {
+    /// The ADR file you are importing, relative to the repo root (or absolute), e.g.
+    /// `docs/adr/0007-use-postgres.md`. The file is left in place.
+    pub file: String,
+    /// Why you import it this way, e.g. why it Supersedes a record. Recorded in the
+    /// reconciliation change log.
+    pub reason: String,
+    /// The status the file records: pending, accepted or rejected. The record keeps it
+    /// (records created outside reconciliation always start pending).
+    pub status: String,
+    /// ADR ID of a record already in ADR Hub that replaces this file's decision. The record is
+    /// then created Superseded by it, and that record lists it in its `supersedes`.
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    /// The record to create from the file, as for create_adr. Put the ADR IDs of the
+    /// records it replaces in `supersedes`.
+    #[serde(flatten)]
+    pub record: CreateAdrArgs,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SkipAdrFileArgs {
+    /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
+    /// your client advertises MCP roots.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// The ADR file you are leaving out, relative to the repo root (or absolute).
+    pub file: String,
+    /// Why it should not be imported, e.g. which record already covers it. Recorded in the
+    /// reconciliation change log.
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PermissionPromptArgs {
+    /// The tool asking for permission.
+    pub tool_name: String,
+    /// The tool's input.
+    #[serde(default)]
+    #[allow(dead_code)] // part of what Claude Code sends; every request is denied regardless
+    pub input: serde_json::Value,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub tool_use_id: Option<String>,
+}
+
+/// The Mac app's Task a call is made for, from the `x-adrhub-task` header.
+fn task_of(extensions: &Extensions) -> Option<String> {
+    let parts = extensions.get::<http::request::Parts>()?;
+    let task = parts.headers.get(TASK_HEADER)?.to_str().ok()?.trim();
+    (!task.is_empty()).then(|| task.to_owned())
+}
+
 #[tool_router]
 impl AdrHub {
     #[tool(
@@ -568,6 +623,57 @@ impl AdrHub {
     }
 
     #[tool(
+        description = "Import one of the repo's ADR files into ADR Hub as a new record, in the \
+        status the file records. Use during the ADR Hub app's reconciliation before a Project's \
+        Initial Upload. Give the file and the record's content as for create_adr. If it replaces \
+        records already in ADR Hub, list their ADR IDs in `supersedes`; if a record already in \
+        ADR Hub replaces it, name that record in `superseded_by` (it is then created Superseded \
+        and linked into that record's Supersede Chain). The server mints the ADR ID. The file is \
+        left in place. Give a reason; it is recorded in the reconciliation change log."
+    )]
+    async fn import_adr_file(
+        &self,
+        Parameters(args): Parameters<ImportAdrFileArgs>,
+        peer: Peer<RoleServer>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(self.import(args, &peer, task_of(&extensions)).await))
+    }
+
+    #[tool(
+        description = "Leave one of the repo's ADR files out of ADR Hub. Use during the ADR Hub \
+        app's reconciliation before a Project's Initial Upload, e.g. when a record in ADR Hub \
+        already replaces it. Nothing is created and the file stays in the repo. Give a \
+        reason; it is recorded in the reconciliation change log."
+    )]
+    async fn skip_adr_file(
+        &self,
+        Parameters(args): Parameters<SkipAdrFileArgs>,
+        peer: Peer<RoleServer>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(self.skip(args, &peer, task_of(&extensions)).await))
+    }
+
+    #[tool(
+        description = "Permission decisions for the ADR Hub app's unattended Tasks. Use only as \
+        Claude Code's permission prompt tool, never directly: it denies every request."
+    )]
+    async fn permission_prompt(
+        &self,
+        Parameters(args): Parameters<PermissionPromptArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let decision = serde_json::json!({
+            "behavior": "deny",
+            "message": format!(
+                "ADR Hub Tasks run with read-only tools and the ADR Hub tools only; {} is not allowed.",
+                args.tool_name.trim()
+            ),
+        });
+        Ok(respond(Ok(decision.to_string())))
+    }
+
+    #[tool(
         description = "Fetch longer ADR Hub process guidance by topic: `interview` (question \
         the developer about a change, grounded in existing decisions), `authoring` (record the \
         resulting Spec and Decision Records) or `review` (check code or a plan against the \
@@ -655,6 +761,95 @@ impl AdrHub {
             .await?;
         let adr = store::create_adr(self.db(), ctx.project_id, &ctx.repo.email, &new).await?;
         Ok(render::adr(&adr, &ctx.repo.identifier))
+    }
+
+    /// The repo-relative path of an existing ADR file, and the reason, checked.
+    fn adr_file(ctx: &Ctx, file: &str, reason: &str) -> Result<(String, String), ToolError> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(ToolError::Invalid("`reason` must say why; it goes in the change log.".to_owned()));
+        }
+        let file = project::repo_relative(&ctx.repo.root, file.trim())?;
+        if !ctx.repo.root.join(&file).is_file() {
+            return Err(ToolError::Invalid(format!("`{file}` is not a file in the repo.")));
+        }
+        Ok((file, reason.to_owned()))
+    }
+
+    async fn import(
+        &self,
+        args: ImportAdrFileArgs,
+        peer: &Peer<RoleServer>,
+        task: Option<String>,
+    ) -> Result<String, ToolError> {
+        let repo_path = args.record.repo_path.clone();
+        let status = match Status::parse(&args.status) {
+            Some(s @ (Status::Pending | Status::Accepted | Status::Rejected)) => s,
+            _ => {
+                return Err(ToolError::Invalid(format!(
+                    "`status` must be the file's status: pending, accepted or rejected (got `{}`). \
+                     For a decision replaced by a record in ADR Hub, pass that record in `superseded_by`.",
+                    args.status.trim()
+                )));
+            }
+        };
+        let superseded_by = args.superseded_by.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let new = args.record.validate()?;
+        let ctx = self.resolve(repo_path.as_deref(), peer).await?;
+        let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
+        self.shared
+            .indexes
+            .get_or_try_init(|| store::ensure_indexes(self.db()))
+            .await?;
+        let import = store::Import { status, superseded_by };
+        let adr = store::import_adr(self.db(), ctx.project_id, &ctx.repo.email, &new, &import).await?;
+        if let Some(task) = task {
+            let outcome = Outcome::Imported {
+                adr_id: adr.adr_id.clone(),
+                status: adr.status.as_str().to_owned(),
+                supersedes: adr.supersedes.clone(),
+                superseded_by: adr.superseded_by.clone(),
+            };
+            reconciliation::record(self.db(), &LogEntry {
+                task,
+                project_id: ctx.project_id,
+                file: file.clone(),
+                outcome,
+                reason,
+                at: mongodb::bson::DateTime::now(),
+            })
+            .await?;
+        }
+        Ok(format!(
+            "Imported `{file}` as {}.\n\n{}",
+            adr.adr_id,
+            render::adr(&adr, &ctx.repo.identifier)
+        ))
+    }
+
+    async fn skip(
+        &self,
+        args: SkipAdrFileArgs,
+        peer: &Peer<RoleServer>,
+        task: Option<String>,
+    ) -> Result<String, ToolError> {
+        let task = task.ok_or_else(|| {
+            ToolError::Invalid(
+                "skip_adr_file is only for the ADR Hub app's reconciliation Tasks.".to_owned(),
+            )
+        })?;
+        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
+        reconciliation::record(self.db(), &LogEntry {
+            task,
+            project_id: ctx.project_id,
+            file: file.clone(),
+            outcome: Outcome::NotImported,
+            reason,
+            at: mongodb::bson::DateTime::now(),
+        })
+        .await?;
+        Ok(format!("Left `{file}` out of ADR Hub; it stays in the repo."))
     }
 
     async fn concepts(&self, args: RepoArgs, peer: &Peer<RoleServer>) -> Result<String, ToolError> {
