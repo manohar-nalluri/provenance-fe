@@ -1,6 +1,7 @@
 //! Test harness: the real server in-process on an ephemeral localhost port, reached over
-//! Streamable HTTP with the `rmcp` client. Each test gets a uniquely named MongoDB database
-//! (dropped afterwards) and temporary git repos. The only seam is the MCP tool interface;
+//! Streamable HTTP with the `rmcp` client. Each test gets its own Local DB: a temporary file,
+//! or, when `TEST_MONGO_URI` is set, a uniquely named MongoDB database (dropped afterwards);
+//! and temporary git repos. The only seam is the MCP tool interface;
 //! the harness writes to the database only to set up what the Mac app would (linking a Project).
 
 #![allow(dead_code)] // each test binary uses a different subset of the helpers
@@ -11,8 +12,8 @@ use std::{
     process::Command,
 };
 
-use adrhub_mcp::{Config, RunningServer};
-use mongodb::bson::{DateTime, doc};
+use adrhub_mcp::{Backend, Config, RunningServer};
+use mongodb::bson::{Bson, DateTime, Document, doc};
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
     model::{
@@ -25,40 +26,124 @@ use rmcp::{
 use serde_json::Value;
 use tempfile::TempDir;
 
-pub const MONGO_URI: &str = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true";
+/// MongoDB to test against instead of a file, if any.
+fn mongo_uri() -> Option<String> {
+    std::env::var("TEST_MONGO_URI")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
 
-fn mongo_uri() -> String {
-    std::env::var("TEST_MONGO_URI").unwrap_or_else(|_| MONGO_URI.to_owned())
+/// Whether the tests run against MongoDB (`TEST_MONGO_URI`) rather than a Local DB file.
+pub fn on_mongo() -> bool {
+    mongo_uri().is_some()
+}
+
+/// Skips the rest of a test unless it runs against MongoDB: for what only MongoDB has (an old
+/// `glossary` collection, MongoDB's own indexes, views).
+#[macro_export]
+macro_rules! mongo_only {
+    () => {
+        if !common::on_mongo() {
+            eprintln!("skipped: MongoDB only (set TEST_MONGO_URI to run it)");
+            return;
+        }
+    };
+}
+
+fn fresh_db_name() -> String {
+    format!("adrhub_mcp_test_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// A collection's table in the Local DB file (only names the schema has).
+fn file_table(collection: &str) -> &str {
+    const TABLES: [&str; 7] = [
+        "users",
+        "projects",
+        "links",
+        "adrs",
+        "specs",
+        "concepts",
+        "reconciliation_log",
+    ];
+    assert!(
+        TABLES.contains(&collection),
+        "`{collection}` is not a Local DB collection"
+    );
+    collection
+}
+
+/// Every document of `collection` in the Local DB file at `path`, oldest insert first.
+fn file_docs(path: &Path, collection: &str) -> Vec<Document> {
+    let conn = rusqlite::Connection::open(path).expect("open the test Local DB file");
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT doc FROM {} ORDER BY rowid",
+            file_table(collection)
+        ))
+        .expect("query the Local DB file");
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("read the Local DB file")
+        .map(|json| {
+            let value: Value = serde_json::from_str(&json.expect("row")).expect("JSON document");
+            match Bson::try_from(value).expect("Extended JSON") {
+                Bson::Document(doc) => doc,
+                other => panic!("not a document: {other}"),
+            }
+        })
+        .collect()
 }
 
 pub struct TestEnv {
     pub url: String,
-    db_name: String,
-    db: mongodb::Database,
+    backend: Backend,
+    db: adrhub_mcp::LocalDb,
+    /// The MongoDB database, when testing against MongoDB.
+    mongo: Option<mongodb::Database>,
+    /// Projects linked so far, to find a record's Project by.
+    linked: std::sync::Mutex<Vec<String>>,
     server: Option<RunningServer>,
     dirs: Vec<TempDir>,
 }
 
 impl TestEnv {
     pub async fn new() -> Self {
-        Self::seeded(|_| async {}).await
+        let db_dir = TempDir::new().expect("temp dir");
+        let backend = match mongo_uri() {
+            Some(uri) => Backend::Mongo {
+                uri,
+                db: fresh_db_name(),
+            },
+            None => Backend::File(db_dir.path().join("local.db")),
+        };
+        Self::start(backend, db_dir).await
     }
 
-    /// Like [`TestEnv::new`], but `seed` writes to the database before the server starts, as
-    /// an earlier version of the Mac app would have left it. Setup only.
+    /// Like [`TestEnv::new`], but on MongoDB only, where `seed` writes to the database before
+    /// the server starts, as an earlier version of the Mac app would have left it. Setup only;
+    /// tests that use it start with [`mongo_only!`].
     pub async fn seeded<F, Fut>(seed: F) -> Self
     where
         F: FnOnce(mongodb::Database) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        let db_name = format!("adrhub_mcp_test_{}", uuid::Uuid::new_v4().simple());
-        let client = mongodb::Client::with_uri_str(mongo_uri())
+        let uri =
+            mongo_uri().expect("TestEnv::seeded needs TEST_MONGO_URI (start with mongo_only!)");
+        let db = fresh_db_name();
+        let client = mongodb::Client::with_uri_str(&uri)
             .await
             .expect("connect to test Mongo");
-        seed(client.database(&db_name)).await;
+        seed(client.database(&db)).await;
+        Self::start(
+            Backend::Mongo { uri, db },
+            TempDir::new().expect("temp dir"),
+        )
+        .await
+    }
+
+    async fn start(backend: Backend, db_dir: TempDir) -> Self {
         let config = Config {
-            mongo_uri: mongo_uri(),
-            mongo_db: db_name.clone(),
+            backend: backend.clone(),
             port: 0,
             // Keep the developer's own ~/.gitconfig (and its user.email) out of the tests.
             git_global_config: Some(PathBuf::from("/dev/null")),
@@ -69,12 +154,27 @@ impl TestEnv {
         let server = adrhub_mcp::start(config, listener)
             .await
             .expect("server starts");
+        let db = adrhub_mcp::LocalDb::open(&backend)
+            .await
+            .expect("open the test Local DB")
+            .with_git_global_config("/dev/null");
+        let mongo = match &backend {
+            Backend::Mongo { uri, db } => Some(
+                mongodb::Client::with_uri_str(uri)
+                    .await
+                    .expect("connect to test Mongo")
+                    .database(db),
+            ),
+            Backend::File(_) => None,
+        };
         Self {
             url: format!("http://{}/mcp", server.addr()),
-            db: client.database(&db_name),
-            db_name,
+            backend,
+            db,
+            mongo,
+            linked: Default::default(),
             server: Some(server),
-            dirs: Vec::new(),
+            dirs: vec![db_dir],
         }
     }
 
@@ -102,10 +202,10 @@ impl TestEnv {
     /// Links a Project in the Local DB, as the Mac app does. Setup only.
     pub async fn link_project(&self, identifier: &str) {
         self.db
-            .collection::<mongodb::bson::Document>("projects")
-            .insert_one(doc! { "identifier": identifier, "created_at": DateTime::now() })
+            .link_project(identifier)
             .await
             .expect("link project");
+        self.linked.lock().unwrap().push(identifier.to_owned());
     }
 
     /// Creates each of `concepts` in the Project of `repo` through create_concept, as an Agent
@@ -126,67 +226,102 @@ impl TestEnv {
     /// Sets a Decision Record's status (`accepted` or `rejected`), as the Mac app does after a
     /// merge. Setup only: never use it to verify a result.
     pub async fn set_status(&self, adr_id: &str, status: &str) {
-        let result = self
-            .db
-            .collection::<mongodb::bson::Document>("adrs")
-            .update_one(
-                doc! { "adr_id": adr_id },
-                doc! { "$set": { "status": status, "updated_at": DateTime::now() } },
-            )
-            .await
-            .expect("set status");
-        assert_eq!(
-            result.matched_count, 1,
-            "no record {adr_id} to set status on"
-        );
+        let linked = self.linked.lock().unwrap().clone();
+        let mut found = false;
+        for identifier in &linked {
+            found |= self
+                .db
+                .set_status(identifier, adr_id, status)
+                .await
+                .expect("set status");
+        }
+        assert!(found, "no record {adr_id} to set status on");
     }
 
     /// The stored `concepts` document named `concept`: the fields the sync loop reads, which
     /// no tool shows. Only for those fields; everything else is checked through the tools.
-    pub async fn concept_doc(&self, concept: &str) -> mongodb::bson::Document {
-        self.db
-            .collection::<mongodb::bson::Document>("concepts")
-            .find_one(doc! { "concept": concept })
-            .await
-            .expect("read concepts")
-            .unwrap_or_else(|| panic!("no Concept {concept} in `concepts`"))
+    pub async fn concept_doc(&self, concept: &str) -> Document {
+        self.stored("concepts", doc! { "concept": concept }).await
     }
 
-    /// The one stored document in `collection` matching `filter`: for fields only the sync
-    /// loop reads (such as `pushed_at`), which no tool shows.
-    pub async fn stored(
-        &self,
-        collection: &str,
-        filter: mongodb::bson::Document,
-    ) -> mongodb::bson::Document {
-        self.db
-            .collection::<mongodb::bson::Document>(collection)
-            .find_one(filter.clone())
-            .await
-            .expect("read stored document")
-            .unwrap_or_else(|| panic!("nothing in `{collection}` matches {filter}"))
+    /// The one stored document in `collection` matching `filter` (top-level fields, equal):
+    /// for fields only the sync loop reads (such as `pushed_at`), which no tool shows.
+    pub async fn stored(&self, collection: &str, filter: Document) -> Document {
+        let found = match &self.backend {
+            Backend::Mongo { .. } => self
+                .raw_db()
+                .collection::<Document>(collection)
+                .find_one(filter.clone())
+                .await
+                .expect("read stored document"),
+            Backend::File(path) => file_docs(path, collection)
+                .into_iter()
+                .find(|d| filter.iter().all(|(k, v)| d.get(k) == Some(v))),
+        };
+        found.unwrap_or_else(|| panic!("nothing in `{collection}` matches {filter}"))
+    }
+
+    /// The documents of `collection` the hub has not accepted yet (`pushed_at` null or
+    /// missing), found the way the sync loop looks for them.
+    pub async fn unsent(&self, collection: &str) -> Vec<Document> {
+        match &self.backend {
+            Backend::Mongo { .. } => {
+                use futures_util::TryStreamExt;
+                self.raw_db()
+                    .collection::<Document>(collection)
+                    .find(doc! { "pushed_at": null })
+                    .await
+                    .expect("find unsent")
+                    .try_collect()
+                    .await
+                    .expect("read unsent")
+            }
+            Backend::File(path) => file_docs(path, collection)
+                .into_iter()
+                .filter(|d| matches!(d.get("pushed_at"), None | Some(Bson::Null)))
+                .collect(),
+        }
     }
 
     /// Marks every document in `collection` as accepted by the hub, as the sync loop does after
     /// a push. Setup only.
     pub async fn mark_pushed(&self, collection: &str) {
-        self.db
-            .collection::<mongodb::bson::Document>(collection)
-            .update_many(doc! {}, doc! { "$set": { "pushed_at": DateTime::now() } })
-            .await
-            .expect("mark pushed");
+        match &self.backend {
+            Backend::Mongo { .. } => {
+                self.raw_db()
+                    .collection::<Document>(collection)
+                    .update_many(doc! {}, doc! { "$set": { "pushed_at": DateTime::now() } })
+                    .await
+                    .expect("mark pushed");
+            }
+            Backend::File(path) => {
+                let now = DateTime::now().try_to_rfc3339_string().expect("now");
+                rusqlite::Connection::open(path)
+                    .expect("open the test Local DB file")
+                    .execute(
+                        &format!(
+                            "UPDATE {} SET doc = json_set(doc, '$.pushed_at', json(?1))",
+                            file_table(collection)
+                        ),
+                        [serde_json::json!({ "$date": now }).to_string()],
+                    )
+                    .expect("mark pushed");
+            }
+        }
     }
 
-    /// This test's Local DB, for reading what only the sync loop reads (`pushed_at`).
+    /// This test's MongoDB database (MongoDB only).
     pub fn raw_db(&self) -> &mongodb::Database {
-        &self.db
+        self.mongo
+            .as_ref()
+            .expect("raw_db is MongoDB only; start the test with mongo_only!")
     }
 
-    /// The key patterns of `collection`'s indexes.
-    pub async fn index_keys(&self, collection: &str) -> Vec<mongodb::bson::Document> {
+    /// The key patterns of `collection`'s MongoDB indexes (MongoDB only).
+    pub async fn index_keys(&self, collection: &str) -> Vec<Document> {
         use futures_util::TryStreamExt;
-        self.db
-            .collection::<mongodb::bson::Document>(collection)
+        self.raw_db()
+            .collection::<Document>(collection)
             .list_indexes()
             .await
             .expect("list indexes")
@@ -203,25 +338,32 @@ impl TestEnv {
 
     /// A connection made for one of the Mac app's Tasks (sends the Task header).
     pub async fn connect_as_task(&self, task: &str) -> RunningService<RoleClient, Agent> {
+        self.connect_with_header(adrhub_mcp::TASK_HEADER, task).await
+    }
+
+    /// A connection made for one of the Mac app's Chats, pinned to `repo` (ADR 0008).
+    pub async fn connect_pinned(&self, repo: &Path) -> RunningService<RoleClient, Agent> {
+        self.connect_with_header(adrhub_mcp::PROJECT_HEADER, repo.to_str().expect("utf-8 path"))
+            .await
+    }
+
+    async fn connect_with_header(&self, name: &'static str, value: &str) -> RunningService<RoleClient, Agent> {
         use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
         let headers = std::collections::HashMap::from([(
-            http::HeaderName::from_static(adrhub_mcp::TASK_HEADER),
-            http::HeaderValue::from_str(task).expect("header value"),
+            http::HeaderName::from_static(name),
+            http::HeaderValue::from_str(value).expect("header value"),
         )]);
         let config = StreamableHttpClientTransportConfig::with_uri(self.url.as_str())
             .custom_headers(headers);
         Agent { roots: None }
             .serve(StreamableHttpClientTransport::from_config(config))
             .await
-            .expect("task connects")
+            .expect("connects")
     }
 
     /// The Mac app's read access to this test's Local DB.
     pub async fn local_db(&self) -> adrhub_mcp::LocalDb {
-        adrhub_mcp::LocalDb::connect(&mongo_uri(), &self.db_name)
-            .await
-            .expect("local db")
-            .with_git_global_config("/dev/null")
+        self.db.clone()
     }
 
     /// An Agent connection whose client advertises these MCP roots (None = no roots capability).
@@ -242,13 +384,16 @@ impl Drop for TestEnv {
         if let Some(server) = self.server.take() {
             server.shutdown();
         }
-        let db_name = self.db_name.clone();
-        // Drop the test database on a separate runtime; Drop can't await.
+        // A file goes with its temp dir; a MongoDB test database is dropped.
+        let Backend::Mongo { uri, db } = self.backend.clone() else {
+            return;
+        };
+        // On a separate runtime; Drop can't await.
         let _ = std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("runtime");
             rt.block_on(async {
-                if let Ok(client) = mongodb::Client::with_uri_str(mongo_uri()).await {
-                    let _ = client.database(&db_name).drop().await;
+                if let Ok(client) = mongodb::Client::with_uri_str(&uri).await {
+                    let _ = client.database(&db).drop().await;
                 }
             });
         })
@@ -324,6 +469,40 @@ impl ToolOutput {
         assert!(self.is_error, "expected a tool error, got: {}", self.text);
         self.text
     }
+}
+
+/// `create_adr` arguments made valid under "Spec first": when `args` names neither a `spec`
+/// nor anything it `supersedes`, creates a Spec in the same repo (via `create_spec`, as an
+/// Agent would) and cites it. For tests whose subject is not the Spec rule itself.
+pub async fn with_spec(agent: &RunningService<RoleClient, Agent>, mut args: Value) -> Value {
+    let map = args
+        .as_object_mut()
+        .expect("create_adr arguments are an object");
+    let revises = map
+        .get("supersedes")
+        .and_then(Value::as_array)
+        .is_some_and(|s| !s.is_empty());
+    if map.contains_key("spec") || revises {
+        return args;
+    }
+    let mut spec_args = serde_json::json!({
+        "functional_name": "behind-the-decision",
+        "title": "Spec behind the decision",
+        "content": "## Behaviour\n\nAs decided.",
+    });
+    if let Some(repo) = map.get("repo_path") {
+        spec_args["repo_path"] = repo.clone();
+    }
+    let text = call(agent, "create_spec", spec_args).await.ok();
+    let id = text
+        .lines()
+        .find_map(|l| l.strip_prefix("**ID:** "))
+        .unwrap_or_else(|| panic!("no ID line in: {text}"))
+        .trim()
+        .trim_matches('`')
+        .to_owned();
+    map.insert("spec".to_owned(), Value::String(id));
+    args
 }
 
 /// Calls a tool the way an Agent would.

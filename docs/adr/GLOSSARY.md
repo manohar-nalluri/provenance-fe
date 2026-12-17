@@ -57,7 +57,7 @@ Term: Project link
 Description: The one-time backend call `POST /projects/link` with a repository's Remote URL, made when the User imports it. It returns the project id and the ADRs.
 
 Term: Mock data
-Description: Placeholder content with no backend source (the Conflicts card and the chat pane). Every visible string carries the prefix `Mock:` and the constants are named `MOCK_*`.
+Description: Placeholder content with no backend source (the Conflicts card and the Conflicts tab). Every visible string carries the prefix `Mock:` and the constants are named `MOCK_*`.
 
 Term: Theme tokens
 Description: The named colour, spacing and radius values in `theme/mod.rs`. UI code reads them from there and never uses literal values.

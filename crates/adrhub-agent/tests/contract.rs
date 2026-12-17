@@ -55,32 +55,38 @@ fn manifest_dir() -> PathBuf {
 }
 
 /// The ADR Hub MCP server for contract runs: the real server in-process on an ephemeral
-/// localhost port, against the local MongoDB replica set (`TEST_MONGO_URI` overrides), in a
-/// database reset at the start of each run, with the contract Project linked.
+/// localhost port, on a Local DB file reset at the start of each run, with the contract
+/// Project linked.
 struct Hub {
     url: String,
 }
 
 const CONTRACT_PROJECT: &str = "github.com/acme/contract-test";
-const CONTRACT_DB: &str = "adrhub_contract_test";
+
+/// The contract runs' Local DB file, in a folder of its own.
+fn contract_backend() -> adrhub_mcp::Backend {
+    adrhub_mcp::Backend::File(std::env::temp_dir().join("adrhub_contract_test").join("local.db"))
+}
 
 fn hub() -> &'static Hub {
     static HUB: std::sync::OnceLock<Hub> = std::sync::OnceLock::new();
     HUB.get_or_init(|| {
         let runtime: &'static tokio::runtime::Runtime =
             Box::leak(Box::new(tokio::runtime::Runtime::new().expect("tokio runtime")));
-        let uri = std::env::var("TEST_MONGO_URI").unwrap_or_else(|_| adrhub_mcp::DEFAULT_MONGO_URI.to_owned());
+        let backend = contract_backend();
+        if let adrhub_mcp::Backend::File(path) = &backend {
+            let _ = std::fs::remove_dir_all(path.parent().expect("contract folder"));
+        }
         runtime.block_on(async {
-            let db = mongodb::Client::with_uri_str(&uri).await.expect("MongoDB").database(CONTRACT_DB);
-            db.drop().await.expect("reset contract database");
-            db.collection::<mongodb::bson::Document>("projects")
-                .insert_one(mongodb::bson::doc! { "identifier": CONTRACT_PROJECT, "created_at": mongodb::bson::DateTime::now() })
+            adrhub_mcp::LocalDb::open(&backend)
+                .await
+                .expect("open the contract Local DB")
+                .link_project(CONTRACT_PROJECT)
                 .await
                 .expect("link the contract Project");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let config = adrhub_mcp::Config {
-                mongo_uri: uri.clone(),
-                mongo_db: CONTRACT_DB.into(),
+                backend,
                 port: 0,
                 git_global_config: Some(PathBuf::from("/dev/null")),
             };
@@ -112,6 +118,7 @@ fn chat_setup() -> PermissionSetup {
         settings: "{}".into(),
         mcp_config: mcp_config(None),
         permission_prompt: PermissionPrompt::Live,
+        system_prompt: None,
     }
 }
 
@@ -125,6 +132,7 @@ fn task_setup(id: &str, answers_dir: &Path) -> PermissionSetup {
             .to_string(),
         mcp_config: mcp_config(Some(id)),
         permission_prompt: PermissionPrompt::McpTool(format!("mcp__adrhub__{}", adrhub_mcp::PERMISSION_PROMPT_TOOL)),
+        system_prompt: None,
     }
 }
 
@@ -490,6 +498,7 @@ fn the_agent_runs_a_task_through_questions_end_to_end() {
     let server = McpServer {
         url: hub().url.clone(),
         task_header: adrhub_mcp::TASK_HEADER.into(),
+        project_header: adrhub_mcp::PROJECT_HEADER.into(),
         permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
     };
     let mut config = AgentConfig::new(Arc::new(SystemDriver), server);
@@ -541,6 +550,7 @@ fn a_real_task_imports_an_adr_file_and_its_change_log_names_the_task() {
     let server = McpServer {
         url: hub().url.clone(),
         task_header: adrhub_mcp::TASK_HEADER.into(),
+        project_header: adrhub_mcp::PROJECT_HEADER.into(),
         permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
     };
     let mut config = AgentConfig::new(Arc::new(SystemDriver), server);
@@ -568,10 +578,9 @@ fn a_real_task_imports_an_adr_file_and_its_change_log_names_the_task() {
         }
     }
 
-    let uri = std::env::var("TEST_MONGO_URI").unwrap_or_else(|_| adrhub_mcp::DEFAULT_MONGO_URI.to_owned());
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let log = runtime.block_on(async {
-        let db = adrhub_mcp::LocalDb::connect(&uri, CONTRACT_DB).await.unwrap();
+        let db = adrhub_mcp::LocalDb::open(&contract_backend()).await.unwrap();
         db.change_log(task.id.as_str()).await.unwrap()
     });
     assert_eq!(log.len(), 1, "{log:?}");

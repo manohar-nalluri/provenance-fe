@@ -5,7 +5,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::{Agent, TestEnv, call};
+use common::{Agent, TestEnv, call, with_spec};
 use mongodb::{
     Database, IndexModel,
     bson::{DateTime, Document, doc, oid::ObjectId},
@@ -87,6 +87,7 @@ async fn add_aliases(
 
 #[tokio::test]
 async fn an_old_glossary_is_readable_as_concepts_after_startup() {
+    mongo_only!();
     let mut env = TestEnv::seeded(|db| async move {
         seed_glossary(
             db,
@@ -122,6 +123,7 @@ fn aliases_of(text: &str, concept: &str) -> Vec<String> {
 
 #[tokio::test]
 async fn two_writers_cannot_both_claim_the_same_alias() {
+    mongo_only!();
     let mut env = TestEnv::seeded(|db| async move {
         seed_glossary(db, &[("Tax Rounding", &[]), ("Invoicing", &[])]).await;
     })
@@ -163,6 +165,7 @@ async fn two_writers_cannot_both_claim_the_same_alias() {
 
 #[tokio::test]
 async fn an_old_glossary_keeps_its_namespace_after_startup() {
+    mongo_only!();
     let mut env = TestEnv::seeded(|db| async move {
         seed_glossary(
             db,
@@ -184,15 +187,19 @@ async fn an_old_glossary_keeps_its_namespace_after_startup() {
     let text = call(
         &agent,
         "create_adr",
-        json!({
-            "repo_path": sam,
-            "functional_name": "line-tax",
-            "title": "Round tax per line",
-            "problem_statement": "Totals disagree by a cent.",
-            "decisions_taken": "Round each line, then sum.",
-            "affects": ["src/billing"],
-            "concepts": ["rounding mode"],
-        }),
+        with_spec(
+            &agent,
+            json!({
+                "repo_path": sam,
+                "functional_name": "line-tax",
+                "title": "Round tax per line",
+                "problem_statement": "Totals disagree by a cent.",
+                "decisions_taken": "Round each line, then sum.",
+                "affects": ["src/billing"],
+                "concepts": ["rounding mode"],
+            }),
+        )
+        .await,
     )
     .await
     .ok();
@@ -205,6 +212,7 @@ async fn an_old_glossary_keeps_its_namespace_after_startup() {
 
 #[tokio::test]
 async fn concepts_that_already_collide_are_reported_not_fatal() {
+    mongo_only!();
     let mut env = TestEnv::seeded(|db| async move {
         seed_glossary(
             db,
@@ -228,6 +236,7 @@ async fn concepts_that_already_collide_are_reported_not_fatal() {
 
 #[tokio::test]
 async fn an_alias_taken_by_another_concept_is_refused_while_old_collisions_remain() {
+    mongo_only!();
     // The old collision on `Billing` keeps the unique index from being built.
     let mut env = TestEnv::seeded(|db| async move {
         seed_glossary(
@@ -287,6 +296,7 @@ async fn seed_concepts(db: &Database, concepts: &[(&str, &[&str])]) {
 
 #[tokio::test]
 async fn an_old_glossary_left_beside_concepts_is_merged_into_them() {
+    mongo_only!();
     let mut env = TestEnv::seeded(|db| async move {
         seed_glossary(
             db.clone(),
@@ -355,6 +365,7 @@ fn keys_index() -> Document {
 
 #[tokio::test]
 async fn the_old_name_index_is_replaced_once_the_keys_index_is_built() {
+    mongo_only!();
     let mut env = TestEnv::seeded(|db| async move {
         seed_glossary(db, &[("Tax Rounding", &["Rounding Mode"])]).await;
     })
@@ -371,6 +382,7 @@ async fn the_old_name_index_is_replaced_once_the_keys_index_is_built() {
 
 #[tokio::test]
 async fn the_old_name_index_stays_while_old_collisions_keep_the_keys_index_out() {
+    mongo_only!();
     let mut env = TestEnv::seeded(|db| async move {
         seed_glossary(
             db,
@@ -391,6 +403,7 @@ async fn the_old_name_index_stays_while_old_collisions_keep_the_keys_index_out()
 
 #[tokio::test]
 async fn a_name_index_without_the_old_collation_is_not_dropped() {
+    mongo_only!();
     let mut env = TestEnv::seeded(|db| async move {
         seed_glossary(db.clone(), &[("Tax Rounding", &[])]).await;
         db.collection::<Document>("glossary")
@@ -415,6 +428,7 @@ async fn a_name_index_without_the_old_collation_is_not_dropped() {
 
 #[tokio::test]
 async fn a_local_db_that_cannot_be_readied_still_serves_reads() {
+    mongo_only!();
     let mut env = TestEnv::seeded(|db| async move {
         seed_glossary(db.clone(), &[("Tax Rounding", &["Rounding Mode"])]).await;
         // Something this version cannot prepare: indexes cannot be built on a view.
@@ -477,7 +491,9 @@ async fn concept_names_and_aliases_are_at_most_100_characters() {
     .err();
     assert!(err.contains("100"), "{err}");
     env.create_concepts(&sam, &[&hundred]).await;
-    call(&agent, "create_adr", adr(&hundred)).await.ok();
+    call(&agent, "create_adr", with_spec(&agent, adr(&hundred)).await)
+        .await
+        .ok();
 
     let name = format!("{} {}", "a".repeat(49), "b".repeat(50));
     let err = add_aliases(&agent, &sam, &name, &["Short", &long])

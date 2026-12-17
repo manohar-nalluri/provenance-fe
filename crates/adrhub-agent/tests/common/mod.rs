@@ -39,6 +39,7 @@ pub fn mcp_server() -> McpServer {
     McpServer {
         url: "http://127.0.0.1:7419/mcp".into(),
         task_header: "x-adrhub-task".into(),
+        project_header: "x-adrhub-project".into(),
         permission_prompt_tool: "permission_prompt".into(),
     }
 }

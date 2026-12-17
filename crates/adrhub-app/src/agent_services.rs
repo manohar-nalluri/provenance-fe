@@ -2,9 +2,12 @@
 //!
 //! The ADR Hub server (`adrhub-mcp`) runs inside the app on `127.0.0.1` unless one is already
 //! listening on its port (e.g. started with `cargo run -p adrhub-mcp`), in which case that one
-//! is used. Its settings come from the same environment variables (`MONGO_URI`, `MONGO_DB`,
-//! `ADRHUB_MCP_PORT`). Everything else stays in the app's data folder on this Mac:
+//! is used. Its settings come from the same environment variables (`ADRHUB_MCP_PORT`, and
+//! `MONGO_URI`/`MONGO_DB` to use a MongoDB server instead of the Local DB file). Everything
+//! else stays in the app's data folder on this Mac:
 //!
+//! - `local.db`: the Local DB, one SQLite file shaped like the hub's MongoDB collections,
+//!   created at launch if it isn't there (`ADRHUB_LOCAL_DB` moves it);
 //! - `conversations/`: Conversation records, so Chats and waiting Tasks survive a quit;
 //! - `answers/`: Answers handed to the question hook (owner-only, removed once used);
 //! - `waiting/`: what each waiting Task had seen, for the changed-files notice;
@@ -44,6 +47,11 @@ struct EmbeddedServer {
 
 impl gpui::Global for AgentServices {}
 
+/// Why [`AgentServices`] could not start, for screens that would use the Agent.
+pub struct AgentStartFailure(pub String);
+
+impl gpui::Global for AgentStartFailure {}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
     #[error("could not prepare the app's data folder: {0}")]
@@ -75,14 +83,14 @@ impl AgentServices {
         // Answers are the User's alone: only they can read the folder.
         fs::set_permissions(&answers, fs::Permissions::from_mode(0o700))?;
 
+        // Opening the Local DB creates it on first launch.
+        let hub = Arc::new(LocalDbRecords::open(&config.backend).map_err(StartError::LocalDb)?);
         let (url, server) = serve(config.clone())?;
-        let hub = Arc::new(
-            LocalDbRecords::connect(&config.mongo_uri, &config.mongo_db).map_err(StartError::LocalDb)?,
-        );
 
         let mcp = McpServer {
             url,
             task_header: adrhub_mcp::TASK_HEADER.into(),
+            project_header: adrhub_mcp::PROJECT_HEADER.into(),
             permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
         };
         let mut agent_config = AgentConfig::new(Arc::new(SystemDriver), mcp);
@@ -147,13 +155,14 @@ mod tests {
     #[test]
     fn starting_runs_the_adr_hub_server_and_a_private_answers_folder() {
         let dir = tempfile::tempdir().unwrap();
+        let local_db = dir.path().join("local.db");
         let config = adrhub_mcp::Config {
-            mongo_uri: adrhub_mcp::DEFAULT_MONGO_URI.into(),
-            mongo_db: "adrhub_app_services_test".into(),
+            backend: adrhub_mcp::Backend::File(local_db.clone()),
             port: 0,
             git_global_config: None,
         };
         let services = AgentServices::start_with(dir.path(), config).unwrap();
+        assert!(local_db.is_file(), "the Local DB file is created at launch");
         let mode = fs::metadata(dir.path().join("answers")).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         assert!(services.agent.conversations().is_empty());

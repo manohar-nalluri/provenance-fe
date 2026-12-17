@@ -32,8 +32,33 @@ fn starting_a_chat_launches_the_agent_headless_in_the_project_folder() {
     assert_eq!(agent.state(&chat.id), Some(ConversationState::Idle));
     // ADRs change only through the app's tools (Manohar-ADR-002): no file-editing tools.
     assert_eq!(launch.flag_value("--tools"), Some("Read,Grep,Glob"));
-    assert_eq!(launch.flag_value("--allowedTools"), Some("Read,Grep,Glob,mcp__adrhub"));
+    // Reads run without asking only inside the Project's folder: a bare `Read` rule would
+    // let the Agent read any file on the Mac (the Project boundary).
+    assert_eq!(launch.flag_value("--allowedTools"), Some("Read(//work/shop/**),mcp__adrhub"));
     assert_eq!(launch.flag_value("--permission-prompt-tool"), Some("stdio"), "other permissions are asked live");
+}
+
+#[test]
+fn a_chats_adr_hub_connection_is_pinned_to_its_project() {
+    let driver = Arc::new(FakeDriver::new());
+    let agent = agent(&driver);
+    agent.start_chat(project("shop")).unwrap();
+
+    let mcp: Value = serde_json::from_str(driver.launches()[0].flag_value("--mcp-config").unwrap()).unwrap();
+    assert_eq!(mcp["mcpServers"]["adrhub"]["headers"]["x-adrhub-project"], "/work/shop");
+}
+
+#[test]
+fn a_chat_starts_with_instructions_about_its_project_and_tools() {
+    let driver = Arc::new(FakeDriver::new());
+    let agent = agent(&driver);
+    agent.start_chat(project("shop")).unwrap();
+
+    let prompt = driver.launches()[0].flag_value("--append-system-prompt").unwrap().to_owned();
+    assert!(prompt.contains("`/work/shop`"), "{prompt}");
+    assert!(prompt.contains("get_concepts"), "{prompt}");
+    assert!(prompt.contains("ADR IDs"), "{prompt}");
+    assert!(prompt.contains("never change code"), "{prompt}");
 }
 
 #[test]

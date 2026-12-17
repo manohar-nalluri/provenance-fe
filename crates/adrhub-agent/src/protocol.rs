@@ -113,6 +113,17 @@ pub(crate) fn permission_reply(request_id: &str, allow: bool, input: &Value) -> 
         .to_string()
 }
 
+/// Why a Chat's request to read outside its Project's folder was refused.
+pub(crate) const OUTSIDE_PROJECT: &str =
+    "Refused: this Chat can only read files inside its Project's folder. Do not try other paths outside it.";
+
+/// A denial the app makes on its own, with the reason the Agent is told.
+pub(crate) fn permission_refusal(request_id: &str, message: &str) -> String {
+    json!({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
+        "response": {"behavior": "deny", "message": message}}})
+    .to_string()
+}
+
 /// A short description of what a tool call is aimed at, e.g. a file path or a pattern.
 pub(crate) fn tool_target(input: &Value) -> Option<String> {
     if let (Some(origin), Some(id)) = (input["origin"].as_str(), input["id"].as_str()) {
