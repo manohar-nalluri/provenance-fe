@@ -93,7 +93,15 @@ impl Root {
 
     fn apply(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
         match event {
-            SessionEvent::SignedIn { email } => self.start_up(email.into(), cx),
+            SessionEvent::SignedIn { email } => {
+                // Signed in through the browser: come back in front of it. The browser
+                // also opens provenance://signed-in, which does this reliably in the
+                // bundled app; this covers runs outside the bundle.
+                if matches!(self.screen, Screen::SignedOut(_)) {
+                    cx.activate(true);
+                }
+                self.start_up(email.into(), cx)
+            }
             SessionEvent::SignedOut { reason } => self.show_login(reason, cx),
         }
         cx.notify();

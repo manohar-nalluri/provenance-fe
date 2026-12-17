@@ -74,6 +74,27 @@ unset PROVENANCE_SIGNING_IDENTITY FAKE_IDENTITY FAKE_CODESIGN_EXIT FAKE_BINARY_E
 FAKE_IDENTITY="provenance-dev" FAKE_CODESIGN_EXIT=1 run one
 check codesign_failure_should_show_the_reason "$(contains "$work/err" "ambiguous identity")"
 
+# app_binary_should_run_from_a_registered_signed_bundle
+mkdir -p "$work/target/debug"
+cp "$work/binary" "$work/target/debug/provenance-fe"
+cat > "$work/bin/lsregister" <<'STUB'
+#!/bin/sh
+echo "$@" >> "$FAKE_LSREGISTER_LOG"
+STUB
+chmod +x "$work/bin/lsregister"
+: > "$work/codesign.log"
+: > "$work/lsregister.log"
+PATH="$work/bin:$PATH" FAKE_CODESIGN_LOG="$work/codesign.log" FAKE_IDENTITY="provenance-dev" \
+  FAKE_LSREGISTER_LOG="$work/lsregister.log" PROVENANCE_LSREGISTER="$work/bin/lsregister" \
+  "$here/sign-and-run.sh" "$work/target/debug/provenance-fe" one > "$work/out" 2> "$work/err"
+bundle="$work/target/debug/Provenance.app"
+check app_binary_should_run_from_a_registered_signed_bundle \
+  "$([ -x "$bundle/Contents/MacOS/provenance-fe" ] \
+    && [ "$(contains "$bundle/Contents/Info.plist" "<string>provenance</string>")" = yes ] \
+    && [ "$(contains "$work/codesign.log" "--identifier io.foxsense.provenance.dev $bundle")" = yes ] \
+    && [ "$(contains "$work/lsregister.log" "-f $bundle")" = yes ] \
+    && [ "$(contains "$work/out" arg:one)" = yes ] && echo yes || echo no)"
+
 # no_binary_should_fail_with_usage
 PATH="$work/bin:$PATH" "$here/sign-and-run.sh" > "$work/out" 2> "$work/err"
 check no_binary_should_fail_with_usage \
