@@ -1,3 +1,3 @@
 fn main() {
-    println!("Hello, world!");
+    adrhub_app::run();
 }
