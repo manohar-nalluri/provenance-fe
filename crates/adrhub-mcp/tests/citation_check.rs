@@ -28,6 +28,20 @@ async fn setup() -> (TestEnv, PathBuf, Conn) {
 
 /// Creates a Decision Record governing `affects`; returns its ADR ID.
 async fn create(agent: &Conn, repo: &Path, name: &str, affects: &[&str]) -> String {
+    revise(agent, repo, name, affects, &[], "Round tax on each line, then sum.").await
+}
+
+/// Creates a record that Supersedes `supersedes` with `decisions`; with the old decision
+/// unchanged, the server updates the old record in place instead (ADR 0009). Returns the ID
+/// the server answers with.
+async fn revise(
+    agent: &Conn,
+    repo: &Path,
+    name: &str,
+    affects: &[&str],
+    supersedes: &[&str],
+    decisions: &str,
+) -> String {
     let text = call(
         agent,
         "create_adr",
@@ -38,9 +52,10 @@ async fn create(agent: &Conn, repo: &Path, name: &str, affects: &[&str]) -> Stri
                 "functional_name": name,
                 "title": format!("Title of {name}"),
                 "problem_statement": "Invoice totals disagree with the tax authority by a cent.",
-                "decisions_taken": "Round tax on each line, then sum.",
+                "decisions_taken": decisions,
                 "affects": affects,
                 "concepts": ["Tax Rounding"],
+                "supersedes": supersedes,
             }),
         )
         .await,
@@ -200,4 +215,98 @@ async fn json_output_lists_each_failure_for_an_agent_to_parse() {
     assert_eq!(report["failures"][0]["adr_id"], id.as_str(), "{report}");
     assert_eq!(report["failures"][0]["file"], "src/tax.rs", "{report}");
     assert_eq!(report["failures"][0]["line"], 1, "{report}");
+}
+
+// --- Following the Supersede Chain (ticket 02) ---
+
+#[tokio::test]
+async fn a_citation_moves_freely_within_what_the_latest_record_affects() {
+    let (env, repo, agent) = setup().await;
+    let old = create(&agent, &repo, "line-rounding", &["src/tax"]).await;
+    revise(&agent, &repo, "line-rounding", &["src/billing"], &[&old], "Round in billing.").await;
+    write_file(&repo, "src/tax/total.rs", &format!("// Decision: {old}\nfn round() {{}}\n"));
+    commit_all(&repo, "round per line");
+
+    write_file(&repo, "src/tax/total.rs", "\n");
+    write_file(&repo, "src/billing/round.rs", &format!("// Decision: {old}\nfn round() {{}}\n"));
+    stage_all(&repo);
+
+    assert_eq!(env.adrhub(&repo, &["check"]).code, 0);
+}
+
+#[tokio::test]
+async fn removing_a_citation_passes_once_the_records_affects_drop_the_file_in_place() {
+    let (env, repo, agent) = setup().await;
+    let id = create(&agent, &repo, "line-rounding", &["src/tax.rs", "src/legacy.rs"]).await;
+    write_file(&repo, "src/legacy.rs", &format!("// Decision: {id}\nfn round() {{}}\n"));
+    commit_all(&repo, "round per line");
+
+    // Same decision, narrower Affects: updated in place, same ADR ID (ADR 0009).
+    let same = revise(&agent, &repo, "line-rounding", &["src/tax.rs"], &[&id], "Round tax on each line, then sum.").await;
+    assert_eq!(same, id, "updated in place");
+    common::remove_file(&repo, "src/legacy.rs");
+    stage_all(&repo);
+
+    let out = env.adrhub(&repo, &["check"]);
+    assert_eq!(out.code, 0, "{out:?}");
+}
+
+#[tokio::test]
+async fn removing_a_citation_passes_after_a_supersede_that_drops_the_file() {
+    let (env, repo, agent) = setup().await;
+    let old = create(&agent, &repo, "line-rounding", &["src/tax.rs", "src/legacy.rs"]).await;
+    write_file(&repo, "src/legacy.rs", &format!("// Decision: {old}\nfn round() {{}}\n"));
+    commit_all(&repo, "round per line");
+
+    revise(&agent, &repo, "line-rounding", &["src/tax.rs"], &[&old], "Round once, in tax only.").await;
+    common::remove_file(&repo, "src/legacy.rs");
+    stage_all(&repo);
+
+    let out = env.adrhub(&repo, &["check"]);
+    assert_eq!(out.code, 0, "{out:?}");
+}
+
+#[tokio::test]
+async fn a_citation_of_a_superseded_record_left_as_written_passes() {
+    let (env, repo, agent) = setup().await;
+    let old = create(&agent, &repo, "line-rounding", &["src/tax.rs"]).await;
+    write_file(&repo, "src/tax.rs", &format!("// Decision: {old}\nfn round() {{}}\n"));
+    commit_all(&repo, "round per line");
+    revise(&agent, &repo, "line-rounding", &["src/tax.rs"], &[&old], "Round in cents.").await;
+
+    write_file(&repo, "src/tax.rs", &format!("// Decision: {old}\nfn round() {{ todo!() }}\n"));
+    stage_all(&repo);
+
+    assert_eq!(env.adrhub(&repo, &["check"]).code, 0);
+}
+
+#[tokio::test]
+async fn rewriting_a_superseded_citation_to_its_successor_fails_as_a_removal() {
+    let (env, repo, agent) = setup().await;
+    let old = create(&agent, &repo, "line-rounding", &["src/tax.rs"]).await;
+    write_file(&repo, "src/tax.rs", &format!("// Decision: {old}\nfn round() {{}}\n"));
+    commit_all(&repo, "round per line");
+    let new = revise(&agent, &repo, "line-rounding", &["src/tax.rs"], &[&old], "Round in cents.").await;
+    assert_ne!(new, old);
+
+    write_file(&repo, "src/tax.rs", &format!("// Decision: {new}\nfn round() {{}}\n"));
+    stage_all(&repo);
+
+    let out = env.adrhub(&repo, &["check"]);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(out.stdout.contains(&old), "{out:?}");
+}
+
+#[tokio::test]
+async fn a_rejected_record_still_keeps_its_citations() {
+    let (env, repo, agent) = setup().await;
+    let id = create(&agent, &repo, "line-rounding", &["src/tax.rs"]).await;
+    write_file(&repo, "src/tax.rs", &format!("// Decision: {id}\nfn round() {{}}\n"));
+    commit_all(&repo, "round per line");
+    env.set_status(&id, "rejected").await;
+
+    write_file(&repo, "src/tax.rs", "fn round() {}\n");
+    stage_all(&repo);
+
+    assert_eq!(env.adrhub(&repo, &["check"]).code, 1);
 }

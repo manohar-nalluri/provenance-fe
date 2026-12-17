@@ -249,14 +249,22 @@ fn citation_check(changes: &Changes, records: &BTreeMap<String, AdrDoc>) -> Repo
     // Each added Citation can stand in for one removed Citation of the same ADR ID.
     let mut unused: Vec<&CitedLine> = changes.added.iter().collect();
     for removed in &changes.removed {
-        let record = records.get(&removed.adr_id);
+        // A Citation of a Superseded record still names its chain: Lookup by ID answers with
+        // the latest record, so that record's Affects are the ones that count. Its status
+        // never matters by itself.
+        let latest = latest_in_chain(records, &removed.adr_id);
         let replaced = unused.iter().position(|added| {
             added.adr_id == removed.adr_id
                 && (added.file == removed.file
-                    || record.is_some_and(|r| affects(r, &added.file)))
+                    || latest.is_some_and(|r| affects(r, &added.file)))
         });
         if let Some(i) = replaced {
             unused.swap_remove(i);
+            continue;
+        }
+        // The decision no longer governs this file (its Affects dropped it, in place or by a
+        // Supersede), so the code it cited can go.
+        if !latest.is_some_and(|r| affects(r, &removed.file)) {
             continue;
         }
         report.failures.push(Finding {
@@ -271,6 +279,20 @@ fn citation_check(changes: &Changes, records: &BTreeMap<String, AdrDoc>) -> Repo
         });
     }
     report
+}
+
+/// The latest record in the Supersede Chain of `adr_id`, following `superseded_by` and
+/// stopping at a missing record or a cycle.
+fn latest_in_chain<'a>(records: &'a BTreeMap<String, AdrDoc>, adr_id: &str) -> Option<&'a AdrDoc> {
+    let mut current = records.get(adr_id)?;
+    let mut seen = std::collections::HashSet::from([current.adr_id.as_str()]);
+    while let Some(next) = current.superseded_by.as_deref().and_then(|id| records.get(id)) {
+        if !seen.insert(next.adr_id.as_str()) {
+            break;
+        }
+        current = next;
+    }
+    Some(current)
 }
 
 /// Whether `record` governs the repo-relative `file` (same rule as Lookup by Files).
