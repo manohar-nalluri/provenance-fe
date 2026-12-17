@@ -61,6 +61,7 @@ async fn setup() -> Setup {
     let mut env = TestEnv::new().await;
     env.link_project(PROJECT).await;
     let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    env.create_concepts(&sam, &["Tax Rounding"]).await;
     Setup { env, sam }
 }
 
@@ -177,10 +178,6 @@ async fn adr_citing_a_missing_spec_is_an_error_and_nothing_is_created() {
         .await
         .ok();
     assert!(list.contains("No matching Decision Records"), "{list}");
-    let concepts = call(&agent, "get_concepts", json!({ "repo_path": sam }))
-        .await
-        .ok();
-    assert!(!concepts.contains("Tax Rounding"), "{concepts}");
 }
 
 #[tokio::test]

@@ -32,7 +32,12 @@ pub const PERMISSION_PROMPT_TOOL: &str = "permission_prompt";
 pub enum Outcome {
     /// Imported as a new record in `status`, Superseding the listed records (if any), or
     /// itself Superseded by a record already in ADR Hub.
-    Imported { adr_id: String, status: String, supersedes: Vec<String>, superseded_by: Option<String> },
+    Imported {
+        adr_id: String,
+        status: String,
+        supersedes: Vec<String>,
+        superseded_by: Option<String>,
+    },
     /// Left out of the Local DB; the file stays in the repo.
     NotImported,
 }
@@ -54,7 +59,9 @@ pub struct LogEntry {
 pub(crate) async fn record(db: &Db, entry: &LogEntry) -> Result<(), DbError> {
     match db {
         Db::Mongo(db) => {
-            db.collection::<LogEntry>(RECONCILIATION_LOG).insert_one(entry).await?;
+            db.collection::<LogEntry>(RECONCILIATION_LOG)
+                .insert_one(entry)
+                .await?;
         }
         Db::File(f) => {
             f.write(|d| d.insert(RECONCILIATION_LOG, entry))?;
@@ -123,7 +130,10 @@ impl LocalDb {
     /// Opens the Local DB. The file is created, with every collection of the hub's schema, if it
     /// doesn't exist yet; a MongoDB server is contacted lazily, on the first call.
     pub async fn open(backend: &Backend) -> Result<Self, DbError> {
-        Ok(Self { db: Db::open(backend).await?, git_global_config: None })
+        Ok(Self {
+            db: Db::open(backend).await?,
+            git_global_config: None,
+        })
     }
 
     /// Read git settings from `path` instead of the User's global git config (for tests).
@@ -159,8 +169,14 @@ impl LocalDb {
 
     /// Sets the status of record `adr_id` of the linked Project `identifier`, as the app does
     /// once a decision is accepted or rejected. Returns whether the record exists.
-    pub async fn set_status(&self, identifier: &str, adr_id: &str, status: &str) -> Result<bool, LocalDbError> {
-        let status = store::Status::parse(status).ok_or_else(|| LocalDbError::UnknownStatus(status.to_owned()))?;
+    pub async fn set_status(
+        &self,
+        identifier: &str,
+        adr_id: &str,
+        status: &str,
+    ) -> Result<bool, LocalDbError> {
+        let status = store::Status::parse(status)
+            .ok_or_else(|| LocalDbError::UnknownStatus(status.to_owned()))?;
         let project = store::find_project(&self.db, identifier)
             .await?
             .ok_or_else(|| LocalDbError::NotLinked(identifier.to_owned()))?;

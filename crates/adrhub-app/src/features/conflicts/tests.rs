@@ -514,6 +514,7 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
 
     // Records already in ADR Hub, created as a teammate's Agent would.
     let teammate = McpClient::connect(&real.url, vec![]);
+    teammate.call("create_concept", json!({"repo_path": repo, "concept": "Architecture"}));
     let graphql = id_in(&teammate.call(
         "create_adr",
         adr_args(&repo, "public-api-graphql", "Use GraphQL for the public API", json!({"affects": ["src/api"]})),

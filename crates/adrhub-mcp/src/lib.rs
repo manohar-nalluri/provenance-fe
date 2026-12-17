@@ -77,7 +77,15 @@ pub async fn start(config: Config, listener: TcpListener) -> Result<RunningServe
     let shared = Arc::new(server::Shared {
         db: db::Db::open(&config.backend).await?,
         git_global_config: config.git_global_config.clone(),
-        indexes: Default::default(),
+        prepared: Default::default(),
+    });
+    // Ready the Local DB now (renaming an old `glossary`, building indexes); if MongoDB is
+    // down, the first tool call tries again.
+    let preparing = shared.clone();
+    tokio::spawn(async move {
+        if let Err(e) = preparing.prepare().await {
+            tracing::warn!("could not ready the Local DB yet: {e}");
+        }
     });
 
     let cancel = CancellationToken::new();

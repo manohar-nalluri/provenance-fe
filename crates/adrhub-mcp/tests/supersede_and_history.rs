@@ -92,6 +92,7 @@ async fn setup() -> Setup {
     env.link_project(PROJECT).await;
     let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
     let alex = env.repo(Some(ORIGIN), Some("alex@example.com"));
+    env.create_concepts(&sam, &["Tax Rounding"]).await;
     Setup { env, sam, alex }
 }
 
@@ -373,6 +374,7 @@ async fn a_superseded_record_of_another_project_cannot_be_named() {
         Some("https://github.com/acme/other.git"),
         Some("sam@example.com"),
     );
+    env.create_concepts(&elsewhere, &["Tax Rounding"]).await;
     let agent = env.connect().await;
     let foreign = create(&agent, adr_args(&elsewhere, "foreign", json!({}))).await;
 

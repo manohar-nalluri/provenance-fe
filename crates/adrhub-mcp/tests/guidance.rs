@@ -119,6 +119,7 @@ async fn every_tool_is_the_specs_and_says_when_to_use_it() {
         [
             "add_aliases",
             "create_adr",
+            "create_concept",
             "create_spec",
             "get_adr",
             "get_adr_history",
@@ -142,4 +143,43 @@ async fn every_tool_is_the_specs_and_says_when_to_use_it() {
             tool.name
         );
     }
+}
+
+#[tokio::test]
+async fn guidance_says_to_create_a_concept_before_tagging_a_record_with_it() {
+    let env = TestEnv::new().await;
+    let agent = env.connect().await;
+
+    // The ground rules, so every topic carries the Concept workflow.
+    for topic in TOPICS {
+        let guide = call(&agent, "get_guide", json!({ "topic": topic }))
+            .await
+            .ok();
+        let rules = guide
+            .split("## Ground rules")
+            .nth(1)
+            .and_then(|rest| rest.split("## Workflow").next())
+            .unwrap_or_else(|| panic!("no ground rules: {guide}"));
+        assert!(rules.contains("get_concepts"), "{topic}: {rules}");
+        assert!(rules.contains("create_concept"), "{topic}: {rules}");
+    }
+    let authoring = call(&agent, "get_guide", json!({ "topic": "authoring" }))
+        .await
+        .ok();
+    let workflow = authoring.split("## Workflow").nth(1).unwrap();
+    assert!(workflow.contains("create_concept"), "{workflow}");
+    assert!(!workflow.contains("new ones are added"), "{workflow}");
+
+    let tools = agent.list_all_tools().await.expect("list tools");
+    for name in ["create_adr", "get_concepts"] {
+        let tool = tools.iter().find(|t| t.name == name).expect(name);
+        let description = tool.description.as_deref().unwrap_or_default();
+        assert!(
+            description.contains("create_concept"),
+            "{name}: {description}"
+        );
+    }
+    let create_adr = tools.iter().find(|t| t.name == "create_adr").unwrap();
+    let schema = serde_json::to_string(&create_adr.input_schema).unwrap();
+    assert!(!schema.contains("new ones are added"), "{schema}");
 }

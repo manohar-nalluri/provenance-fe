@@ -20,16 +20,19 @@ use serde::{Serialize, de::DeserializeOwned};
 const SCHEMA: &str = include_str!("schema.sql");
 
 /// The document tables `schema.sql` creates: the only names ever put into SQL text.
-const COLLECTIONS: [&str; 8] = [
+const COLLECTIONS: [&str; 7] = [
     "users",
     "projects",
     "links",
     "adrs",
     "specs",
     "concepts",
-    "glossary",
     "reconciliation_log",
 ];
+
+/// Where an earlier version of the file kept the Concept Glossary (see
+/// [`Docs::take_legacy_glossary`]).
+const LEGACY_GLOSSARY: &str = "glossary";
 
 /// How long a write waits for another process's write to finish before failing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,10 +46,7 @@ pub enum FileError {
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
     #[error("a document in `{collection}` could not be read or written: {reason}")]
-    Document {
-        collection: String,
-        reason: String,
-    },
+    Document { collection: String, reason: String },
 }
 
 impl FileError {
@@ -85,8 +85,7 @@ impl FileDb {
     /// collection and index of the hub's schema exists.
     pub fn open(path: &Path) -> Result<Self, FileError> {
         if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(folder)
-                .map_err(|e| FileError::Folder(folder.to_owned(), e))?;
+            std::fs::create_dir_all(folder).map_err(|e| FileError::Folder(folder.to_owned(), e))?;
         }
         let conn = Connection::open(path).map_err(|e| FileError::Open(path.to_owned(), e))?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -127,7 +126,9 @@ impl FileDb {
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
         // A panic mid-call can't leave a transaction open (it rolls back on drop).
-        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -142,7 +143,8 @@ impl Docs<'_> {
         project: Option<ObjectId>,
     ) -> Result<Vec<T>, FileError> {
         let table = table(collection);
-        let sql = format!("SELECT doc FROM {table} WHERE ?1 IS NULL OR project_id = ?1 ORDER BY rowid");
+        let sql =
+            format!("SELECT doc FROM {table} WHERE ?1 IS NULL OR project_id = ?1 ORDER BY rowid");
         self.query(table, &sql, params![project.map(|p| p.to_hex())])
     }
 
@@ -175,7 +177,10 @@ impl Docs<'_> {
         field: &str,
         value: &str,
     ) -> Result<Option<T>, FileError> {
-        Ok(self.find(collection, project, field, value)?.into_iter().next())
+        Ok(self
+            .find(collection, project, field, value)?
+            .into_iter()
+            .next())
     }
 
     /// Inserts `value` as a new document, giving it an `_id` if it has none. Fails with a
@@ -186,7 +191,10 @@ impl Docs<'_> {
         let id = match fields.get("_id") {
             Some(Bson::ObjectId(id)) => *id,
             Some(other) => {
-                return Err(FileError::document(table, format!("_id is not an ObjectId: {other}")));
+                return Err(FileError::document(
+                    table,
+                    format!("_id is not an ObjectId: {other}"),
+                ));
             }
             None => ObjectId::new(),
         };
@@ -225,6 +233,26 @@ impl Docs<'_> {
             params![encode(doc), id.to_hex()],
         )?;
         Ok(true)
+    }
+
+    /// The documents of the `glossary` table an earlier version of the file kept Concepts in,
+    /// removing the table; `None` if there is none. Part of readying the file (`store::prepare`).
+    pub fn take_legacy_glossary(&self) -> Result<Option<Vec<Document>>, FileError> {
+        let exists: bool = self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![LEGACY_GLOSSARY],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        let docs = self.query(
+            LEGACY_GLOSSARY,
+            "SELECT doc FROM glossary ORDER BY rowid",
+            [],
+        )?;
+        self.0.execute_batch("DROP TABLE glossary")?;
+        Ok(Some(docs))
     }
 
     fn query<T: DeserializeOwned>(
@@ -281,7 +309,10 @@ mod tests {
         let mut s = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
             .unwrap();
-        s.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        s.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
     }
 
     #[test]
@@ -290,7 +321,10 @@ mod tests {
         assert!(dir.path().join("nested/local.db").is_file());
         let tables = tables(&db);
         for collection in COLLECTIONS {
-            assert!(tables.iter().any(|t| t == collection), "{collection} missing: {tables:?}");
+            assert!(
+                tables.iter().any(|t| t == collection),
+                "{collection} missing: {tables:?}"
+            );
         }
         // Opening again keeps what is there.
         db.write(|d| d.insert("projects", &doc! { "identifier": "github.com/a/b" }))
@@ -336,28 +370,79 @@ mod tests {
 
         insert("adrs", doc! { "project_id": p, "adr_id": "A" }).unwrap();
         assert!(dup(insert("adrs", doc! { "project_id": p, "adr_id": "A" })));
-        insert("adrs", doc! { "project_id": ObjectId::new(), "adr_id": "A" }).unwrap();
+        insert(
+            "adrs",
+            doc! { "project_id": ObjectId::new(), "adr_id": "A" },
+        )
+        .unwrap();
 
         insert("specs", doc! { "project_id": p, "spec_id": "S" }).unwrap();
-        assert!(dup(insert("specs", doc! { "project_id": p, "spec_id": "S" })));
+        assert!(dup(insert(
+            "specs",
+            doc! { "project_id": p, "spec_id": "S" }
+        )));
 
         insert("projects", doc! { "identifier": "github.com/a/b" }).unwrap();
-        assert!(dup(insert("projects", doc! { "identifier": "github.com/a/b" })));
+        assert!(dup(insert(
+            "projects",
+            doc! { "identifier": "github.com/a/b" }
+        )));
 
         insert("users", doc! { "email": "a@b.c" }).unwrap();
         assert!(dup(insert("users", doc! { "email": "a@b.c" })));
 
         insert("links", doc! { "user_email": "a@b.c", "project_id": p }).unwrap();
-        assert!(dup(insert("links", doc! { "user_email": "a@b.c", "project_id": p })));
+        assert!(dup(insert(
+            "links",
+            doc! { "user_email": "a@b.c", "project_id": p }
+        )));
 
         // Concept keys are unique across names and Aliases of a Project.
-        insert("concepts", doc! { "project_id": p, "keys": ["auth", "login"] }).unwrap();
-        assert!(dup(insert("concepts", doc! { "project_id": p, "keys": ["login"] })));
-        insert("concepts", doc! { "project_id": ObjectId::new(), "keys": ["login"] }).unwrap();
+        insert(
+            "concepts",
+            doc! { "project_id": p, "keys": ["auth", "login"] },
+        )
+        .unwrap();
+        assert!(dup(insert(
+            "concepts",
+            doc! { "project_id": p, "keys": ["login"] }
+        )));
+        insert(
+            "concepts",
+            doc! { "project_id": ObjectId::new(), "keys": ["login"] },
+        )
+        .unwrap();
+    }
 
-        // Glossary names are unique ignoring case.
-        insert("glossary", doc! { "project_id": p, "concept": "Auth" }).unwrap();
-        assert!(dup(insert("glossary", doc! { "project_id": p, "concept": "auth" })));
+    #[test]
+    fn unsent_documents_are_indexed_by_project() {
+        let (_dir, db) = temp_db();
+        let conn = db.lock();
+        for collection in ["adrs", "specs", "concepts"] {
+            let found: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                    params![format!("{collection}_project_pushed_at")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(found, "{collection} has no (project_id, pushed_at) index");
+        }
+    }
+
+    #[test]
+    fn an_old_glossary_table_is_handed_over_once() {
+        let (dir, db) = temp_db();
+        db.lock()
+            .execute_batch(
+                r#"CREATE TABLE glossary (_id TEXT PRIMARY KEY, doc TEXT NOT NULL);
+                   INSERT INTO glossary VALUES ('a', '{"concept": "Auth"}');"#,
+            )
+            .unwrap();
+        let taken = db.write(|d| d.take_legacy_glossary()).unwrap().unwrap();
+        assert_eq!(taken[0].get_str("concept").unwrap(), "Auth");
+        assert!(db.write(|d| d.take_legacy_glossary()).unwrap().is_none());
+        drop(dir);
     }
 
     #[test]
@@ -379,26 +464,40 @@ mod tests {
         let (_dir, db) = temp_db();
         let p = ObjectId::new();
         let id = db
-            .write(|d| d.insert("adrs", &doc! { "project_id": p, "adr_id": "A", "status": "pending", "extra": 1 }))
+            .write(|d| {
+                d.insert(
+                    "adrs",
+                    &doc! { "project_id": p, "adr_id": "A", "status": "pending", "extra": 1 },
+                )
+            })
             .unwrap();
         let found = db
-            .write(|d| d.update("adrs", Some(p), "adr_id", "A", |doc| {
-                doc.insert("status", "accepted");
-            }))
+            .write(|d| {
+                d.update("adrs", Some(p), "adr_id", "A", |doc| {
+                    doc.insert("status", "accepted");
+                })
+            })
             .unwrap();
         assert!(found);
-        let doc: Document = db.read(|d| d.find_one("adrs", None, "adr_id", "A")).unwrap().unwrap();
+        let doc: Document = db
+            .read(|d| d.find_one("adrs", None, "adr_id", "A"))
+            .unwrap()
+            .unwrap();
         assert_eq!(doc.get_str("status").unwrap(), "accepted");
         assert_eq!(doc.get_i32("extra").unwrap(), 1);
         assert_eq!(doc.get_object_id("_id").unwrap(), id);
-        assert!(!db.write(|d| d.update("adrs", Some(p), "adr_id", "B", |_| {})).unwrap());
+        assert!(
+            !db.write(|d| d.update("adrs", Some(p), "adr_id", "B", |_| {}))
+                .unwrap()
+        );
     }
 
     #[test]
     fn two_handles_on_one_file_see_each_others_writes() {
         let (dir, db) = temp_db();
         let other = FileDb::open(&dir.path().join("nested/local.db")).unwrap();
-        db.write(|d| d.insert("projects", &doc! { "identifier": "github.com/a/b" })).unwrap();
+        db.write(|d| d.insert("projects", &doc! { "identifier": "github.com/a/b" }))
+            .unwrap();
         let seen: Vec<Document> = other.read(|d| d.all("projects", None)).unwrap();
         assert_eq!(seen.len(), 1);
     }

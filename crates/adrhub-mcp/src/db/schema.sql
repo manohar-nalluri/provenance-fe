@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS adrs (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS adrs_project_adr_id ON adrs (project_id, json_extract(doc, '$.adr_id'));
 CREATE INDEX IF NOT EXISTS adrs_project_updated_at ON adrs (project_id, json_extract(doc, '$.updated_at."$date"'));
+-- What the sync loop has yet to push: `pushed_at` null or missing, per Project.
+CREATE INDEX IF NOT EXISTS adrs_project_pushed_at ON adrs (project_id, json_extract(doc, '$.pushed_at'));
 
 -- specs: unique (project_id, spec_id); (project_id, updated_at) serves Sync.
 CREATE TABLE IF NOT EXISTS specs (
@@ -49,8 +51,9 @@ CREATE TABLE IF NOT EXISTS specs (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS specs_project_spec_id ON specs (project_id, json_extract(doc, '$.spec_id'));
 CREATE INDEX IF NOT EXISTS specs_project_updated_at ON specs (project_id, json_extract(doc, '$.updated_at."$date"'));
+CREATE INDEX IF NOT EXISTS specs_project_pushed_at ON specs (project_id, json_extract(doc, '$.pushed_at'));
 
--- concepts: Mongo's multikey unique index on (project_id, keys) means every name and Alias
+-- concepts (the Concept Glossary): Mongo's multikey unique index on (project_id, keys) means every name and Alias
 -- key is unique across a Project's Concepts. SQLite can't index array elements, so
 -- `concepts_keys` holds one row per key, kept in step by triggers.
 CREATE TABLE IF NOT EXISTS concepts (
@@ -59,6 +62,7 @@ CREATE TABLE IF NOT EXISTS concepts (
     project_id TEXT GENERATED ALWAYS AS (json_extract(doc, '$.project_id."$oid"')) VIRTUAL
 );
 CREATE INDEX IF NOT EXISTS concepts_project_updated_at ON concepts (project_id, json_extract(doc, '$.updated_at."$date"'));
+CREATE INDEX IF NOT EXISTS concepts_project_pushed_at ON concepts (project_id, json_extract(doc, '$.pushed_at'));
 CREATE TABLE IF NOT EXISTS concepts_keys (
     concept TEXT NOT NULL REFERENCES concepts (_id) ON DELETE CASCADE,
     project_id TEXT,
@@ -79,15 +83,6 @@ CREATE TRIGGER IF NOT EXISTS concepts_keys_delete AFTER DELETE ON concepts BEGIN
 END;
 
 -- ---- collections only the Local DB has -------------------------------------------------------
-
--- glossary (the MCP server's Concepts): unique (project_id, concept), ignoring case, like the
--- Mongo index's `en` strength-2 collation (SQLite's lower() folds ASCII only).
-CREATE TABLE IF NOT EXISTS glossary (
-    _id TEXT PRIMARY KEY,
-    doc TEXT NOT NULL CHECK (json_valid(doc)),
-    project_id TEXT GENERATED ALWAYS AS (json_extract(doc, '$.project_id."$oid"')) VIRTUAL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS glossary_project_concept ON glossary (project_id, lower(json_extract(doc, '$.concept')));
 
 -- reconciliation_log: each Task's decisions, read back per Task.
 CREATE TABLE IF NOT EXISTS reconciliation_log (

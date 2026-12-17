@@ -7,15 +7,32 @@
 /// Returns:
 ///     The `url` values under `[remote "..."]` sections, in file order.
 pub fn parse_remote_urls(config_text: &str) -> Vec<String> {
-    let mut in_remote_section = false;
+    parse_remote_urls_by_name(config_text)
+        .into_iter()
+        .map(|(_, url)| url)
+        .collect()
+}
+
+/// Reads every remote name and URL from the text of a `.git/config` file.
+///
+/// Section and key names match case-insensitively; remote names are case-sensitive.
+///
+/// Args:
+///     config_text: The full contents of the config file.
+///
+/// Returns:
+///     `(remote name, url)` pairs for each `url` line, in file order.
+pub fn parse_remote_urls_by_name(config_text: &str) -> Vec<(String, String)> {
+    let mut remote_name: Option<&str> = None;
     let mut urls = Vec::new();
     for line in config_text.lines().map(str::trim) {
         if line.starts_with('[') {
-            in_remote_section = line.ends_with(']')
-                && line
-                    .get(..8)
-                    .is_some_and(|head| head.eq_ignore_ascii_case("[remote "));
-        } else if in_remote_section
+            remote_name = line
+                .get(..8)
+                .filter(|head| head.eq_ignore_ascii_case("[remote "))
+                .and_then(|_| line.strip_suffix(']'))
+                .map(|header| header[8..].trim().trim_matches('"'));
+        } else if let Some(name) = remote_name
             && !line.starts_with('#')
             && !line.starts_with(';')
             && let Some((key, value)) = line.split_once('=')
@@ -23,7 +40,7 @@ pub fn parse_remote_urls(config_text: &str) -> Vec<String> {
         {
             let value = clean_value(value);
             if !value.is_empty() {
-                urls.push(value.to_owned());
+                urls.push((name.to_owned(), value.to_owned()));
             }
         }
     }
@@ -154,6 +171,19 @@ mod tests {
         assert_eq!(
             parse_remote_urls(text),
             ["https://h/a.git", "https://h/b.git", "https://h/c#frag"]
+        );
+    }
+
+    #[test]
+    fn parse_remote_urls_by_name_should_pair_names_and_keep_case() {
+        let text = "[remote \"origin\"]\n\turl = u1\n\turl = u2\n[Remote \"Origin\"]\n\turl = u3\n";
+        assert_eq!(
+            parse_remote_urls_by_name(text),
+            [
+                ("origin".to_owned(), "u1".to_owned()),
+                ("origin".to_owned(), "u2".to_owned()),
+                ("Origin".to_owned(), "u3".to_owned())
+            ]
         );
     }
 }

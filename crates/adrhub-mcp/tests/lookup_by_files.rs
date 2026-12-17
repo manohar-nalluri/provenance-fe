@@ -87,6 +87,7 @@ async fn setup() -> Setup {
     let mut env = TestEnv::new().await;
     env.link_project(PROJECT).await;
     let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    env.create_concepts(&sam, &["Tax Rounding"]).await;
     Setup { env, sam }
 }
 

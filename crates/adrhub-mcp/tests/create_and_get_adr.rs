@@ -59,6 +59,8 @@ async fn setup() -> Setup {
     let mut env = TestEnv::new().await;
     env.link_project(PROJECT).await;
     let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    env.create_concepts(&sam, &["Tax Rounding", "Invoicing"])
+        .await;
     Setup { env, sam }
 }
 
@@ -87,6 +89,7 @@ async fn author_hash_ignores_email_case() {
     let mut env = TestEnv::new().await;
     env.link_project(PROJECT).await;
     let repo = env.repo(Some(ORIGIN), Some("Sam@Example.COM"));
+    env.create_concepts(&repo, &["Tax Rounding"]).await;
     let agent = env.connect().await;
 
     let id = create(&agent, adr_args(&repo, "x", json!({}))).await;
@@ -159,6 +162,7 @@ async fn numbers_are_per_project() {
         Some("git@github.com:acme/gadgets.git"),
         Some("sam@example.com"),
     );
+    env.create_concepts(&other, &["Tax Rounding"]).await;
     let agent = env.connect().await;
 
     create(&agent, adr_args(&sam, "one", json!({}))).await;
@@ -340,7 +344,7 @@ async fn records_of_another_project_are_not_found() {
 }
 
 #[tokio::test]
-async fn new_concepts_join_the_glossary_and_existing_ones_are_reused() {
+async fn existing_concepts_are_reused_in_the_glossarys_spelling() {
     let Setup { env, sam } = setup().await;
     let agent = env.connect().await;
 
@@ -355,11 +359,7 @@ async fn new_concepts_join_the_glossary_and_existing_ones_are_reused() {
     .await;
     let id = create(
         &agent,
-        adr_args(
-            &sam,
-            "b",
-            json!({ "concepts": ["  tax   ROUNDING ", "Currency"] }),
-        ),
+        adr_args(&sam, "b", json!({ "concepts": ["  tax   ROUNDING "] })),
     )
     .await;
 
@@ -370,11 +370,7 @@ async fn new_concepts_join_the_glossary_and_existing_ones_are_reused() {
         .lines()
         .filter_map(|l| l.strip_prefix("- "))
         .collect();
-    assert_eq!(
-        names,
-        ["Currency", "Invoicing", "Tax Rounding"],
-        "{concepts}"
-    );
+    assert_eq!(names, ["Invoicing", "Tax Rounding"], "{concepts}");
 
     // The record carries the glossary's spelling of a reused Concept.
     let text = call(&agent, "get_adr", json!({ "repo_path": sam, "id": id }))
