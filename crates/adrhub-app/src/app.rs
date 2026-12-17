@@ -28,6 +28,7 @@ use crate::{
             view::{DialogEvent, GuardrailsDialog},
         },
         home,
+        menu_bar::{self, login_item},
         repo_import::{
             ApiLinker, ImportEvent, ImportModel, ImportView, ImportViewEvent, LinkState, Linker,
         },
@@ -956,18 +957,131 @@ pub fn run() {
                 cx.set_global(AgentStartFailure(e.to_string()));
             }
         }
-        let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(720.0), px(560.0))),
-                ..Default::default()
-            },
-            |_, cx| cx.new(Root::new),
-        )
-        .detach_and_log_err(cx);
+        start_at_login_by_default();
+        open_main_window(cx);
+        #[cfg(target_os = "macos")]
+        menu_bar_item(cx);
         cx.activate(true);
     });
+}
+
+fn open_main_window(cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(720.0), px(560.0))),
+            ..Default::default()
+        },
+        |_, cx| cx.new(Root::new),
+    )
+    .detach_and_log_err(cx);
+}
+
+/// Marks that the User turned Start at login off, so the app never turns it back on.
+fn login_opt_out_marker() -> PathBuf {
+    agent_services::data_dir().join("start-at-login-off")
+}
+
+/// Provenance starts at login unless the User turned that off.
+fn start_at_login_by_default() {
+    let (Some(home), Ok(program)) = (home_folder(), std::env::current_exe()) else {
+        return;
+    };
+    // Only an app bundle registers itself; a bare binary (a test run, say) never does.
+    let in_bundle = program.to_string_lossy().contains(".app/Contents/MacOS/");
+    if in_bundle
+        && !login_item::is_enabled(&home)
+        && !login_opt_out_marker().exists()
+        && let Err(e) = login_item::enable(&home, &program)
+    {
+        eprintln!("provenance: could not start at login: {e}");
+    }
+}
+
+/// How often the menu bar re-checks the server and the Local DB, and reads clicks.
+const MENU_BAR_TICK: std::time::Duration = std::time::Duration::from_millis(250);
+/// Status checks happen every this many ticks.
+const MENU_BAR_STATUS_EVERY: u32 = 20;
+
+/// The menu bar item: red or green status, Start/Stop, Open, Start at login, Quit.
+#[cfg(target_os = "macos")]
+fn menu_bar_item(cx: &mut App) {
+    use crate::features::menu_bar::status_item::{MenuAction, StatusItem};
+    let (sender, actions) = std::sync::mpsc::channel();
+    let Some(item) = StatusItem::new(sender) else {
+        return;
+    };
+    let show = |item: &StatusItem, cx: &App| {
+        let status = match cx.try_global::<AgentServices>() {
+            Some(services) => menu_bar::check_status(services.server_addr(), services.local_db()),
+            None => menu_bar::ServiceStatus {
+                server: false,
+                local_db: false,
+            },
+        };
+        let login = home_folder().is_some_and(|home| login_item::is_enabled(&home));
+        item.show(&menu_bar::menu_model(status, login));
+    };
+    show(&item, cx);
+    cx.spawn(async move |cx| {
+        let mut ticks = 0u32;
+        loop {
+            cx.background_executor().timer(MENU_BAR_TICK).await;
+            ticks = ticks.wrapping_add(1);
+            let mut changed = ticks.is_multiple_of(MENU_BAR_STATUS_EVERY);
+            while let Ok(action) = actions.try_recv() {
+                changed = true;
+                cx.update(|cx| match action {
+                    MenuAction::Open => {
+                        if cx.windows().is_empty() {
+                            open_main_window(cx);
+                        }
+                        cx.activate(true);
+                    }
+                    MenuAction::Toggle => toggle_server(cx),
+                    MenuAction::StartAtLogin => toggle_start_at_login(),
+                    MenuAction::Quit => cx.quit(),
+                });
+            }
+            if changed {
+                cx.update(|cx| show(&item, cx));
+            }
+        }
+    })
+    .detach();
+}
+
+/// Start or Stop in the menu bar.
+fn toggle_server(cx: &mut App) {
+    if !cx.has_global::<AgentServices>() {
+        return;
+    }
+    cx.update_global::<AgentServices, _>(|services, _| {
+        if menu_bar::check_status(services.server_addr(), services.local_db()).server {
+            services.stop_server();
+        } else if let Err(e) = services.start_server() {
+            eprintln!("provenance: could not start the ADR Hub server: {e}");
+        }
+    });
+}
+
+fn toggle_start_at_login() {
+    let (Some(home), Ok(program)) = (home_folder(), std::env::current_exe()) else {
+        return;
+    };
+    let marker = login_opt_out_marker();
+    let result = if login_item::is_enabled(&home) {
+        login_item::disable(&home).and_then(|()| std::fs::write(&marker, b""))
+    } else {
+        login_item::enable(&home, &program).and_then(|()| match std::fs::remove_file(&marker) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        })
+    };
+    if let Err(e) = result {
+        eprintln!("provenance: could not change Start at login: {e}");
+    }
 }
 
 #[cfg(test)]
