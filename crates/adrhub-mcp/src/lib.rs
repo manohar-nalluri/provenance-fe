@@ -10,6 +10,7 @@ mod ids;
 mod project;
 pub mod reconciliation;
 mod render;
+pub mod rule_check;
 mod server;
 mod store;
 

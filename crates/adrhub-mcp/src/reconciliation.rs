@@ -311,6 +311,8 @@ impl LocalDb {
                 affects: record.affects.clone(),
                 concepts: record.concepts.clone(),
                 rules: record.rules.clone(),
+                // The hub does not carry Rule Checks yet (Guardrails ticket 04).
+                rule_checks: Vec::new(),
                 spec: record.spec.clone(),
                 supersedes: record.supersedes.clone(),
                 superseded_by: record.superseded_by.clone(),

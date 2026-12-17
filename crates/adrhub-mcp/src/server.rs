@@ -26,6 +26,7 @@ use crate::{
     reconciliation::{self, LogEntry, Outcome, TASK_HEADER},
     PROJECT_HEADER,
     render,
+    rule_check::{self, CheckStatus, RuleCheck},
     store::{self, NewAdr, NewSpec, Status},
 };
 
@@ -305,6 +306,19 @@ pub struct CreateConceptArgs {
     pub aliases: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RuleCheckArgs {
+    /// The Rule this check enforces: its 1-based position in `rules`.
+    pub rule: u32,
+    /// The ast-grep language of the files it checks, e.g. "rust", "typescript", "python".
+    pub language: String,
+    /// An ast-grep pattern (`$VAR` matches one node, `$$$ARGS` many) matching code that breaks
+    /// the Rule, e.g. "$A as f64".
+    pub pattern: String,
+    /// What to tell whoever wrote matching code, e.g. "Money is never a float; use Cents."
+    pub message: String,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateAdrArgs {
     /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
@@ -335,6 +349,11 @@ pub struct CreateAdrArgs {
     /// Short, checkable statements the decision imposes on code.
     #[serde(default)]
     pub rules: Vec<String>,
+    /// Rule Checks: for each Rule a code pattern can express, an ast-grep pattern that matches
+    /// code breaking it. Patterns only, never scripts. A new or changed check is Pending (it only
+    /// warns) until it is Accepted; an unchanged one keeps its status.
+    #[serde(default)]
+    pub rule_checks: Vec<RuleCheckArgs>,
     /// Spec ID of the Spec this decision came out of. Required for a new record: create the
     /// Spec first with create_spec. May be omitted only when `supersedes` is given.
     #[serde(default)]
@@ -365,6 +384,7 @@ impl CreateAdrArgs {
         };
         let optional =
             |value: Option<String>| value.map(|v| v.trim().to_owned()).unwrap_or_default();
+        let rules = tidy_list(self.rules);
         Ok(NewAdr {
             functional_name,
             title: required("title", self.title)?,
@@ -385,7 +405,8 @@ impl CreateAdrArgs {
                         .map(|()| concepts)
                 },
             )?,
-            rules: tidy_list(self.rules),
+            rule_checks: rule_checks(self.rule_checks, rules.len())?,
+            rules,
             spec: self
                 .spec
                 .map(|s| s.trim().to_owned())
@@ -393,6 +414,40 @@ impl CreateAdrArgs {
             supersedes: tidy_list(self.supersedes),
         })
     }
+}
+
+/// Validated Rule Checks for a record with `rules` Rules, each Pending until written.
+fn rule_checks(args: Vec<RuleCheckArgs>, rules: usize) -> Result<Vec<RuleCheck>, ToolError> {
+    args.into_iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let at = format!("`rule_checks[{i}]`");
+            let rule = usize::try_from(a.rule).unwrap_or(usize::MAX);
+            if rule == 0 || rule > rules {
+                return Err(ToolError::Invalid(format!(
+                    "{at} names Rule {}, but the record has {rules} Rules. Give the 1-based \
+                     position of the Rule it enforces in `rules`.",
+                    a.rule
+                )));
+            }
+            let pattern = a.pattern.trim().to_owned();
+            let message = a.message.trim().to_owned();
+            if pattern.is_empty() || message.is_empty() {
+                return Err(ToolError::Invalid(format!(
+                    "{at} needs a `pattern` and a `message`."
+                )));
+            }
+            rule_check::validate(&a.language, &pattern)
+                .map_err(|e| ToolError::Invalid(format!("{at}: {e}")))?;
+            Ok(RuleCheck {
+                rule: a.rule,
+                language: a.language.trim().to_lowercase(),
+                pattern,
+                message,
+                status: CheckStatus::Pending,
+            })
+        })
+        .collect()
 }
 
 /// Spec first (ADR 0007): a new decision must come out of a Spec. A revision (Supersede) may

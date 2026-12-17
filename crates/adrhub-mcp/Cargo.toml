@@ -17,6 +17,8 @@ name = "adrhub"
 path = "src/bin/adrhub.rs"
 
 [dependencies]
+ast-grep-core = "0.51.4"
+ast-grep-language = "0.51.4"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 futures-util = "0.3"
 http = "1"

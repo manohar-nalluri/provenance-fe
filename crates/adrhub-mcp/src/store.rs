@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     db::{Db, DbError, FileError, file::Docs},
     ids,
+    rule_check::{self, CheckStatus, RuleCheck},
 };
 
 pub const PROJECTS: &str = "projects";
@@ -217,6 +218,9 @@ pub struct AdrDoc {
     pub affects: Vec<String>,
     pub concepts: Vec<String>,
     pub rules: Vec<String>,
+    /// Patterns that find code breaking the Rules (ADR 0010); absent on older records.
+    #[serde(default)]
+    pub rule_checks: Vec<RuleCheck>,
     /// Spec ID of the linked Spec.
     pub spec: Option<String>,
     pub supersedes: Vec<String>,
@@ -653,15 +657,45 @@ pub async fn set_status(
                 .await?
                 .matched_count
                 == 1
+                && (status != Status::Accepted || accept_rule_checks_mongo(db, project_id, adr_id).await?)
         }
         Db::File(f) => f.write(|d| {
             d.update(ADRS, Some(project_id), "adr_id", adr_id, |doc| {
                 doc.insert("status", status.as_str());
                 doc.insert("updated_at", now);
                 doc.insert("pushed_at", Bson::Null);
+                if status == Status::Accepted {
+                    accept_rule_checks(doc);
+                }
             })
         })?,
     })
+}
+
+/// Accepting a record accepts the Rule Checks it carries (ADR 0010).
+fn accept_rule_checks(doc: &mut Document) {
+    if let Ok(checks) = doc.get_array_mut("rule_checks") {
+        for check in checks.iter_mut() {
+            if let Bson::Document(check) = check {
+                check.insert("status", CheckStatus::Accepted.as_str());
+            }
+        }
+    }
+}
+
+/// [`accept_rule_checks`] on MongoDB. Always true: the record was found just before.
+async fn accept_rule_checks_mongo(
+    db: &Database,
+    project_id: ObjectId,
+    adr_id: &str,
+) -> Result<bool, mongodb::error::Error> {
+    db.collection::<Document>(ADRS)
+        .update_one(
+            doc! { "project_id": project_id, "adr_id": adr_id, "rule_checks.0": { "$exists": true } },
+            doc! { "$set": { "rule_checks.$[].status": CheckStatus::Accepted.as_str() } },
+        )
+        .await?;
+    Ok(true)
 }
 
 /// Decision Records the hub has not accepted as they are now (`pushed_at` empty).
@@ -949,6 +983,8 @@ pub struct NewAdr {
     pub affects: Vec<String>,
     pub concepts: Vec<String>,
     pub rules: Vec<String>,
+    /// Validated Rule Checks; their status is decided on write (see `rule_check::carry_status`).
+    pub rule_checks: Vec<RuleCheck>,
     pub spec: Option<String>,
     /// ADR IDs this record Supersedes (deduplicated).
     pub supersedes: Vec<String>,
@@ -1174,6 +1210,7 @@ async fn insert_adr(
             "affects": &updated.affects,
             "concepts": &updated.concepts,
             "rules": &updated.rules,
+            "rule_checks": rule_checks_bson(&updated.rule_checks),
             "updated_by": email,
             "updated_at": updated.updated_at,
             "pushed_at": Bson::Null,
@@ -1228,7 +1265,7 @@ async fn insert_adr(
     .await?;
     let now = DateTime::now();
     let adr_id = ids::mint(&prefix, number, &new.functional_name);
-    let adr = new_adr_doc(project_id, email, new, import, adr_id, concepts, now);
+    let adr = new_adr_doc(project_id, email, new, import, &targets, adr_id, concepts, now);
     adrs.insert_one(&adr).session(&mut *session).await?;
 
     if let Some(replacer) = &replacer {
@@ -1296,6 +1333,7 @@ fn file_insert_adr(
             doc.insert("affects", updated.affects.clone());
             doc.insert("concepts", updated.concepts.clone());
             doc.insert("rules", updated.rules.clone());
+            doc.insert("rule_checks", rule_checks_bson(&updated.rule_checks));
             doc.insert("updated_by", email);
             doc.insert("updated_at", updated.updated_at);
             doc.insert("pushed_at", Bson::Null);
@@ -1321,7 +1359,7 @@ fn file_insert_adr(
     }
     let now = DateTime::now();
     let adr_id = ids::mint(&prefix, number, &new.functional_name);
-    let adr = new_adr_doc(project_id, email, new, import, adr_id, concepts, now);
+    let adr = new_adr_doc(project_id, email, new, import, &targets, adr_id, concepts, now);
     d.insert(ADRS, &adr)?;
 
     if let Some(replacer) = &replacer {
@@ -1385,22 +1423,28 @@ fn same_decision(old: &AdrDoc, new: &NewAdr) -> bool {
         && (new.spec.is_none() || new.spec == old.spec)
 }
 
-/// `old` with `new`'s Affects and Rules and the resolved `concepts`, or
-/// [`TxError::NothingChanged`] when all three already match (Affects and Concepts in any
-/// order; Rules in order, ignoring surrounding whitespace).
+/// `old` with `new`'s Affects, Rules and Rule Checks and the resolved `concepts`, or
+/// [`TxError::NothingChanged`] when all of them already match (Affects and Concepts in any
+/// order; Rules and Rule Checks in order, Rules ignoring surrounding whitespace). A new or
+/// changed Rule Check is Pending; an unchanged one keeps its status.
 fn retag(old: &AdrDoc, new: &NewAdr, concepts: Vec<String>, email: &str) -> Result<AdrDoc, TxError> {
     let same_set = |a: &[String], b: &[String]| {
         a.iter().collect::<HashSet<_>>() == b.iter().collect::<HashSet<_>>()
     };
     let same_rules = old.rules.len() == new.rules.len()
         && old.rules.iter().zip(&new.rules).all(|(a, b)| a.trim() == b.trim());
-    if same_set(&old.affects, &new.affects) && same_set(&old.concepts, &concepts) && same_rules {
+    if same_set(&old.affects, &new.affects)
+        && same_set(&old.concepts, &concepts)
+        && same_rules
+        && rule_check::same_checks(&old.rule_checks, &new.rule_checks)
+    {
         return Err(TxError::NothingChanged(old.adr_id.clone()));
     }
     let mut updated = old.clone();
     updated.affects = new.affects.clone();
     updated.concepts = concepts;
     updated.rules = new.rules.clone();
+    updated.rule_checks = rule_check::carry_status(&new.rule_checks, &old.rule_checks);
     updated.updated_by = email.to_owned();
     updated.updated_at = DateTime::now();
     updated.pushed_at = None;
@@ -1415,11 +1459,14 @@ fn next_number<'a>(ids: impl Iterator<Item = &'a str>, prefix: &str) -> u32 {
         + 1
 }
 
+#[allow(clippy::too_many_arguments)]
 fn new_adr_doc(
     project_id: ObjectId,
     email: &str,
     new: &NewAdr,
     import: Option<&Import>,
+    // The records it Supersedes: an unchanged Rule Check keeps its status from them.
+    targets: &[AdrDoc],
     adr_id: String,
     concepts: Vec<String>,
     now: DateTime,
@@ -1441,6 +1488,10 @@ fn new_adr_doc(
         affects: new.affects.clone(),
         concepts,
         rules: new.rules.clone(),
+        rule_checks: rule_check::carry_status(
+            &new.rule_checks,
+            targets.iter().flat_map(|t| &t.rule_checks),
+        ),
         spec: new.spec.clone(),
         supersedes: new.supersedes.clone(),
         superseded_by: replacer,
@@ -1450,6 +1501,11 @@ fn new_adr_doc(
         updated_at: now,
         pushed_at: None,
     }
+}
+
+/// Rule Checks as stored in a document.
+fn rule_checks_bson(checks: &[RuleCheck]) -> Bson {
+    mongodb::bson::to_bson(checks).unwrap_or_else(|_| Bson::Array(Vec::new()))
 }
 
 /// Appends `value` to the array `field` of `doc`, creating it if needed (Mongo's `$push`).
