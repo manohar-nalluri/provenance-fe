@@ -199,7 +199,10 @@ fn push_arguments(
     user_config_ssh_command: Option<&str>,
     user_credential_helpers: &[String],
 ) -> Vec<String> {
-    let mut config: Vec<String> = ISOLATION_CONFIG.iter().map(|&entry| entry.to_owned()).collect();
+    let mut config: Vec<String> = ISOLATION_CONFIG
+        .iter()
+        .map(|&entry| entry.to_owned())
+        .collect();
     config.extend(
         user_credential_helpers
             .iter()
@@ -212,9 +215,7 @@ fn push_arguments(
         .into_iter()
         .flat_map(|entry| ["-c".to_owned(), entry])
         .collect();
-    arguments.extend(
-        ["push", "--dry-run", "--no-verify", remote_name, "HEAD"].map(str::to_owned),
-    );
+    arguments.extend(["push", "--dry-run", "--no-verify", remote_name, "HEAD"].map(str::to_owned));
     arguments
 }
 
@@ -934,10 +935,7 @@ mod tests {
     }
 
     fn assert_probe_blocked(access: &WriteAccess, marker: &Path) {
-        assert!(
-            !marker.exists(),
-            "hostile repository config ran a command"
-        );
+        assert!(!marker.exists(), "hostile repository config ran a command");
         assert!(
             matches!(access, WriteAccess::Denied(_) | WriteAccess::Unavailable(_)),
             "{access:?}"
@@ -972,9 +970,16 @@ mod tests {
         let receivepack = format!("touch '{}'; exit 1 #", marker.display());
         git(
             &repository,
-            &["config", "remote.origin.pushurl", repository.to_str().unwrap()],
+            &[
+                "config",
+                "remote.origin.pushurl",
+                repository.to_str().unwrap(),
+            ],
         );
-        git(&repository, &["config", "remote.origin.receivepack", &receivepack]);
+        git(
+            &repository,
+            &["config", "remote.origin.receivepack", &receivepack],
+        );
 
         let access = check_write_access(&repository, &SystemGit);
 
@@ -993,7 +998,10 @@ mod tests {
         let rewrite = format!("url.{}.pushInsteadOf", repository.display());
         git(&repository, &["config", "protocol.file.allow", "always"]);
         git(&repository, &["config", &rewrite, "https://127.0.0.1:1/"]);
-        git(&repository, &["config", "remote.origin.receivepack", &receivepack]);
+        git(
+            &repository,
+            &["config", "remote.origin.receivepack", &receivepack],
+        );
 
         let access = check_write_access(&repository, &SystemGit);
 

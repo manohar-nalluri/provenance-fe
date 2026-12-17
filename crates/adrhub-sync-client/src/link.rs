@@ -40,13 +40,16 @@ struct ProjectView {
     identifier: String,
 }
 
-fn failure(status: u16, code: &str, message: &str) -> ApiFailure {
+pub(crate) fn failure(status: u16, code: &str, message: &str) -> ApiFailure {
     ApiFailure {
         status,
         code: code.to_owned(),
         message: message.to_owned(),
     }
 }
+
+/// The backend refuses a push for a Project the caller is not linked to; that is not a Session problem.
+const NOT_LINKED: &str = "not_linked";
 
 const RECOGNIZED_AUTH_CODES: [&str; 5] = [
     "token_expired",
@@ -58,8 +61,9 @@ const RECOGNIZED_AUTH_CODES: [&str; 5] = [
 
 /// A 401/403 with an unrecognized code (proxy, gateway, future code) must still
 /// end the Session, so it is reported as `invalid_token`.
-fn auth_status_failure(mut failure: ApiFailure) -> ApiFailure {
+pub(crate) fn auth_status_failure(mut failure: ApiFailure) -> ApiFailure {
     if matches!(failure.status, 401 | 403)
+        && failure.code != NOT_LINKED
         && !RECOGNIZED_AUTH_CODES.contains(&failure.code.as_str())
     {
         failure.code = "invalid_token".to_owned();
@@ -97,7 +101,7 @@ fn post_link(
 
 /// True for `https`, or for plain `http` only when the host is the loopback.
 // ADR: Sam-ADR-009
-fn is_secure_base_url(base_url: &str) -> bool {
+pub(crate) fn is_secure_base_url(base_url: &str) -> bool {
     let lowered = base_url.to_ascii_lowercase();
     if lowered.starts_with("https://") {
         return true;
@@ -116,6 +120,23 @@ fn is_secure_base_url(base_url: &str) -> bool {
         host_and_port.split(':').next().unwrap_or_default()
     };
     matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// Shared HTTP agent for every Sync API call.
+// ADR: Sam-ADR-009
+pub(crate) fn build_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        // Trust the macOS Keychain, so a backend whose certificate comes from a
+        // CA the user trusts there (e.g. a team's mkcert CA on a LAN) works.
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into()
 }
 
 /// Link `remote_url` to a Project on the backend and return its current ADRs.
@@ -141,23 +162,24 @@ pub fn link_project(
         )));
     }
     let url = format!("{}/projects/link", base_url.trim_end_matches('/'));
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(REQUEST_TIMEOUT))
-        // Trust the macOS Keychain, so a backend whose certificate comes from a
-        // CA the user trusts there (e.g. a team's mkcert CA on a LAN) works.
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
-        .into();
+    let agent = build_agent();
     call_with_auth(provider, |token| post_link(&agent, &url, token, remote_url))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    #[test]
+    fn a_403_not_linked_should_stay_an_api_failure_not_a_session_end() {
+        let failure = auth_status_failure(failure(403, "not_linked", "m"));
+        assert_eq!(failure.code, "not_linked");
+        let unknown = auth_status_failure(failure_with(403, "weird"));
+        assert_eq!(unknown.code, "invalid_token");
+    }
+
+    fn failure_with(status: u16, code: &str) -> ApiFailure {
+        failure(status, code, "m")
+    }
+
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread::JoinHandle;
@@ -166,7 +188,7 @@ mod tests {
     use super::*;
     use crate::{RejectReason, TokenError};
 
-    struct Fake;
+    pub(crate) struct Fake;
 
     impl TokenProvider for Fake {
         fn id_token(&self) -> Result<String, TokenError> {
@@ -179,14 +201,14 @@ mod tests {
 
     const OK_BODY: &str = r#"{"project":{"id":"p1","identifier":"github.com/a/b"},"adrs":[{"project_id":"p1","adr_id":"Sam_ADR_001","status":"accepted","title":"T","affects":["src/"],"extra":1}]}"#;
 
-    fn error_body(code: &str) -> String {
+    pub(crate) fn error_body(code: &str) -> String {
         format!(r#"{{"error":{{"code":"{code}","message":"m"}}}}"#)
     }
 
     /// Serves one canned (status, body) per connection and returns the raw
     /// requests seen. Gives up after a deadline so a failing client assertion
     /// cannot hang the run.
-    fn stub(responses: Vec<(u16, String)>) -> (String, JoinHandle<Vec<String>>) {
+    pub(crate) fn stub(responses: Vec<(u16, String)>) -> (String, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -440,7 +462,10 @@ mod tests {
     #[test]
     fn plain_http_to_loopback_should_be_allowed() {
         for host in ["localhost", "LOCALHOST", "127.0.0.1", "[::1]"] {
-            assert!(is_secure_base_url(&format!("http://{host}:8080/api")), "{host}");
+            assert!(
+                is_secure_base_url(&format!("http://{host}:8080/api")),
+                "{host}"
+            );
             assert!(is_secure_base_url(&format!("http://{host}")), "{host}");
         }
         assert!(is_secure_base_url("https://backend.example.com"));

@@ -5,6 +5,8 @@
 
 mod auth;
 mod link;
+mod sync;
 
 pub use auth::{ApiFailure, CallError, RejectReason, TokenError, TokenProvider, call_with_auth};
 pub use link::{AdrSummary, LinkedProject, link_project};
+pub use sync::{AdrInput, BulkAdr, HubAdr, SyncPage, bulk_upload, pull_changes, push_adr};

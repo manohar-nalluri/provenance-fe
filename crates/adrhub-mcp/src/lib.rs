@@ -25,7 +25,9 @@ pub use config::{
     default_local_db_path,
 };
 pub use db::{DbError, FileError};
-pub use reconciliation::{LocalDb, PERMISSION_PROMPT_TOOL, TASK_HEADER};
+pub use reconciliation::{
+    AdrBrief, HubAdrRecord, LocalDb, PERMISSION_PROMPT_TOOL, TASK_HEADER, UnsentAdr,
+};
 
 /// Header carrying the checkout a Chat's connection is pinned to (ADR 0008): every tool call
 /// on that connection works on this Project only.

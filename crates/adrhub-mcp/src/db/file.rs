@@ -59,7 +59,7 @@ impl FileError {
         )
     }
 
-    fn document(collection: &str, reason: impl ToString) -> Self {
+    pub(crate) fn document(collection: &str, reason: impl ToString) -> Self {
         FileError::Document {
             collection: collection.to_owned(),
             reason: reason.to_string(),
