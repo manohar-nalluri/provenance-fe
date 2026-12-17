@@ -66,24 +66,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "adrhub-agent"
+version = "0.1.0"
+dependencies = [
+ "adrhub-agent",
+ "adrhub-domain",
+ "adrhub-mcp",
+ "async-channel",
+ "mongodb",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "adrhub-app"
 version = "0.1.0"
 dependencies = [
+ "adrhub-agent",
+ "adrhub-domain",
  "adrhub-git",
+ "adrhub-mcp",
  "adrhub-sync-client",
  "async-channel",
  "base64 0.22.1",
  "gpui",
  "gpui_platform",
  "keyring",
+ "mongodb",
  "rand 0.9.5",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "ureq",
  "url",
+]
+
+[[package]]
+name = "adrhub-domain"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -99,6 +128,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
+ "http",
  "mongodb",
  "reqwest",
  "rmcp",
@@ -4738,6 +4768,7 @@ dependencies = [
 name = "provenance-fe"
 version = "0.1.0"
 dependencies = [
+ "adrhub-agent",
  "adrhub-app",
 ]
 

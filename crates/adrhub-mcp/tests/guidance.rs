@@ -112,7 +112,8 @@ async fn every_tool_is_the_specs_and_says_when_to_use_it() {
     let tools = agent.list_all_tools().await.expect("list tools");
     let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     names.sort_unstable();
-    // The spec's tool list: no tool edits a Decision Record or Spec, or Supersedes a Spec.
+    // The spec's tool list, plus the Mac app's reconciliation tools: no tool edits a Decision
+    // Record or Spec, or Supersedes a Spec.
     assert_eq!(
         names,
         [
@@ -126,8 +127,11 @@ async fn every_tool_is_the_specs_and_says_when_to_use_it() {
             "get_concepts",
             "get_guide",
             "get_spec",
+            "import_adr_file",
             "list_adrs",
             "list_specs",
+            "permission_prompt",
+            "skip_adr_file",
         ]
     );
     for tool in &tools {

@@ -13,6 +13,7 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::{
+    agent_services::{self, AgentServices},
     features::{
         auth::{Auth, EndReason, LoginView, SessionEvent},
         home,
@@ -186,6 +187,11 @@ impl Render for Root {
 
 pub fn run() {
     application().run(|cx: &mut App| {
+        // Conversations, waiting Tasks and held Initial Uploads pick up where they left off.
+        match AgentServices::start(&agent_services::data_dir()) {
+            Ok(services) => cx.set_global(services),
+            Err(e) => eprintln!("provenance: the Agent is unavailable: {e}"),
+        }
         let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
         cx.open_window(
             WindowOptions {

@@ -77,8 +77,15 @@ The Project must already exist in the Local DB's `projects` collection. Linking 
 | `get_spec`            | Fetch a Spec by ID                                                 |
 | `list_specs`          | Get one-line summaries of Specs                                    |
 | `get_guide`           | Fetch process guidance: `interview`, `authoring`, `review`         |
+| `import_adr_file`     | Reconciliation: import one of the repo's ADR files as a new record in the status the file records, Superseding records already here or Superseded by one |
+| `skip_adr_file`       | Reconciliation: leave one of the repo's ADR files out (Tasks only)  |
+| `permission_prompt`   | The Mac app's unattended Tasks use it as their permission prompt tool; it denies everything |
 
 Records are never edited. A changed decision becomes a new record that Supersedes the old one. Only the Mac app sets Accepted or Rejected.
+
+### Reconciliation before an Initial Upload
+
+The Mac app starts a Task that decides, for each ADR file still in the repo (`docs/adr/`), whether it is imported as it is, imported Superseding records already in ADR Hub, imported as Superseded by a record already there, or left out. Imported records keep the status their file records; records created any other way start Pending. When a record already here replaces an imported one, that record gains it in `supersedes`, so the Supersede Chain links both ways: the one change reconciliation makes to an existing record (see ADR 0006). Files are never changed. The Task's MCP config sends an `x-adrhub-task` header with its id, and every `import_adr_file` and `skip_adr_file` call made with it is logged, with its reason, in the `reconciliation_log` collection. The app reads records and that log through `adrhub_mcp::LocalDb`.
 
 ## Tests
 

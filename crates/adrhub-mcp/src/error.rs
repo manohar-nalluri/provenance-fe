@@ -88,6 +88,11 @@ pub enum ToolError {
          Spec ID (list_specs), create the Spec first with create_spec, or leave `spec` out."
     )]
     CitedSpecMissing(String),
+    #[error(
+        "Decision Record `{0}` in `superseded_by` was not found in this Project, so nothing was \
+         created. Check the ADR ID (get_adr or list_adrs) and try again."
+    )]
+    ReplacerMissing(String),
     #[error("There is no guide topic `{topic}`. Use one of: {known}.")]
     UnknownTopic { topic: String, known: String },
     #[error(
@@ -120,6 +125,7 @@ impl From<crate::store::CreateError> for ToolError {
                 ToolError::SupersedeTargetSuperseded { id, by }
             }
             crate::store::CreateError::SpecMissing(id) => ToolError::CitedSpecMissing(id),
+            crate::store::CreateError::ReplacerMissing(id) => ToolError::ReplacerMissing(id),
         }
     }
 }

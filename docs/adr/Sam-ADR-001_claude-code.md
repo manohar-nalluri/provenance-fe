@@ -20,7 +20,7 @@ Superseded: none
 
 Superseded by: none
 
-Rules: Domain types never perform I/O. Only the app talks to the hub, through the `provenance-be` API. The MCP server and chat bot read only the local DB.
+Rules: Domain types never perform I/O. Only the app talks to the hub, through the `provenance-be` API. The chat bot reads only the local DB. The MCP server also writes ADRs to the local DB, as decided in Manohar-ADR-002.
 
 Project: provenance-fe (.git)
 
