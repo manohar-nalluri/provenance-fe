@@ -85,6 +85,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "adrhub-domain"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "adrhub-mcp"
+version = "0.1.0"
+dependencies = [
+ "adrhub-domain",
+ "adrhub-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "adrhub-store"
+version = "0.1.0"
+dependencies = [
+ "adrhub-domain",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "adrhub-sync-client"
 version = "0.1.0"
 dependencies = [

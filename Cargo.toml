@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/adrhub-sync-client", "crates/adrhub-app"]
+members = [".", "crates/adrhub-sync-client", "crates/adrhub-app", "crates/adrhub-domain", "crates/adrhub-store", "crates/adrhub-mcp"]
 resolver = "3"
 
 [package]
