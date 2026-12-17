@@ -4,7 +4,9 @@
 mod config;
 mod error;
 mod guidance;
+mod ids;
 mod project;
+mod render;
 mod server;
 mod store;
 
@@ -66,6 +68,7 @@ pub async fn start(config: Config, listener: TcpListener) -> Result<RunningServe
     let shared = Arc::new(server::Shared {
         db: client.database(&config.mongo_db),
         git_global_config: config.git_global_config.clone(),
+        indexes: Default::default(),
     });
 
     let cancel = CancellationToken::new();

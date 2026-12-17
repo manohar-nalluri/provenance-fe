@@ -40,6 +40,19 @@ pub enum ToolError {
     ProjectNotLinked(String),
     #[error("git could not be run ({0}). Ask the developer to check that git is installed.")]
     Git(String),
+    /// Bad tool input; the message names the field and what to send instead.
+    #[error("{0}")]
+    Invalid(String),
+    #[error(
+        "Decision Record `{id}` not found in {project}. Check the ADR ID (it is cited in code \
+         comments as `<hash>_ADR_<number>_<name>`); do not guess the decision."
+    )]
+    AdrNotFound { id: String, project: String },
+    #[error(
+        "Could not mint a unique ID because other records were being created at the same moment. \
+         Try again."
+    )]
+    Contention,
     #[error(
         "The Local DB could not be reached ({0}). Ask the developer to check that ADR Hub \
          (or its MongoDB) is running."
@@ -52,5 +65,14 @@ pub fn respond(outcome: Result<String, ToolError>) -> CallToolResult {
     match outcome {
         Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
         Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
+    }
+}
+
+impl From<crate::store::CreateError> for ToolError {
+    fn from(err: crate::store::CreateError) -> Self {
+        match err {
+            crate::store::CreateError::Db(e) => ToolError::Db(e),
+            crate::store::CreateError::Contention(_) => ToolError::Contention,
+        }
     }
 }
