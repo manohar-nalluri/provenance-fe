@@ -2,6 +2,7 @@
 
 use std::{fmt, path::PathBuf};
 
+pub use adrhub_domain::ProjectId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -35,8 +36,7 @@ impl fmt::Display for ConversationId {
 /// The Project a Conversation works in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
-    /// The Project Identifier (upstream git remote URL).
-    pub id: String,
+    pub id: ProjectId,
     /// The Project's local checkout; the Agent runs here.
     pub working_folder: PathBuf,
 }

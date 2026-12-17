@@ -24,7 +24,7 @@ use std::{
 use adrhub_agent::{
     driver::{LaunchSpec, LineReader, LineWriter, ProcessControl, ProcessDriver, SystemDriver},
     hook::{self, Answer, Handoff},
-    launch::{self, Launch, PermissionSetup},
+    launch::{self, Launch, PermissionPrompt, PermissionSetup},
 };
 use serde_json::{json, Value};
 
@@ -71,7 +71,7 @@ fn quote(p: &Path) -> String {
 }
 
 fn mcp_config(caller_args: &[&str]) -> String {
-    let mut args = vec!["--project".to_string(), "contract-test".into()];
+    let mut args = vec!["--data-dir".to_string(), contract_store(), "--project".into(), "contract-test".into()];
     args.extend(caller_args.iter().map(|s| s.to_string()));
     json!({"mcpServers": {"provenance": {"type": "stdio", "command": mcp_binary(), "args": args}}}).to_string()
 }
@@ -83,7 +83,7 @@ fn chat_setup() -> PermissionSetup {
         permission_mode: "default".into(),
         settings: "{}".into(),
         mcp_config: mcp_config(&[]),
-        permission_prompt_tool: "stdio".into(),
+        permission_prompt: PermissionPrompt::Live,
     }
 }
 
@@ -96,12 +96,13 @@ fn task_setup(id: &str, answers_dir: &Path) -> PermissionSetup {
         settings: json!({"hooks": {"PreToolUse": [{"matcher": hook::QUESTION_TOOL, "hooks": [{"type": "command", "command": hook_command}]}]}})
             .to_string(),
         mcp_config: mcp_config(&["--task", id]),
-        permission_prompt_tool: adrhub_mcp_permission_tool(),
+        permission_prompt: PermissionPrompt::McpTool(adrhub_mcp::PERMISSION_PROMPT_TOOL.into()),
     }
 }
 
-fn adrhub_mcp_permission_tool() -> String {
-    "mcp__provenance__permission_prompt".into()
+/// The MCP server's data folder for contract runs.
+fn contract_store() -> String {
+    std::env::temp_dir().join("provenance-contract-store").display().to_string()
 }
 
 struct Workspace {
@@ -458,11 +459,11 @@ fn the_agent_runs_a_task_through_questions_end_to_end() {
     config.extra_args = extra_args();
     config.answers_dir = ws.answers();
     config.hook = HookCommand { program: env!("CARGO_BIN_EXE_adrhub-agent-hook").into(), args: vec![] };
-    config.mcp_server = McpServerCommand { program: mcp_binary(), args: vec![] };
+    config.mcp_server = McpServerCommand { program: mcp_binary(), args: vec!["--data-dir".into(), contract_store()] };
     let agent = Agent::new(config).unwrap();
     agent.check_installation().expect("claude installed, signed in and new enough");
 
-    let project = Project { id: "contract-test".into(), working_folder: ws.project() };
+    let project = Project { id: adrhub_agent::ProjectId("contract-test".into()), working_folder: ws.project() };
     let task = agent
         .start_task(project, "Use the AskUserQuestion tool right now to ask me one question: which database should we use, with options Postgres and MongoDB. After you get the answer, reply with one sentence naming it.")
         .unwrap();

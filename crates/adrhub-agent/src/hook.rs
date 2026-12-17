@@ -53,6 +53,14 @@ pub fn write_handoff(dir: &Path, tool_use_id: &str, handoff: &Handoff) -> io::Re
     fs::rename(tmp, path)
 }
 
+/// Remove the hand-over once the Agent has taken the Answers, so they don't linger on disk.
+pub fn remove_handoff(dir: &Path, tool_use_id: &str) -> io::Result<()> {
+    match fs::remove_file(handoff_path(dir, tool_use_id)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Read Answers handed over for `tool_use_id`, if any.
 pub fn read_handoff(dir: &Path, tool_use_id: &str) -> Option<Handoff> {
     let bytes = fs::read(handoff_path(dir, tool_use_id)).ok()?;

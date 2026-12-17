@@ -20,7 +20,10 @@ use crate::{
 pub struct ConversationRecord {
     /// Chosen by the app; also Claude Code's thread id.
     pub id: ConversationId,
+    /// What the Conversation is now; a finished Task continued by the User is a Chat.
     pub kind: ConversationKind,
+    /// What the Conversation started as, so a Task stays recognisable after that.
+    pub started_as: ConversationKind,
     pub project: Project,
     /// Re-sent on every resume, because Claude Code does not restore it.
     pub setup: PermissionSetup,

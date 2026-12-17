@@ -3,7 +3,10 @@
 
 mod common;
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 use adrhub_agent::{
     fake::{FakeDriver, FakeScript},
@@ -83,6 +86,17 @@ fn hook_reply(answers_dir: &Path, tool_use_id: &str) -> Value {
     serde_json::from_str(&hook::decide(&input.to_string(), answers_dir)).unwrap()
 }
 
+/// A resumed run that, like the real hook, reads the handed-over Answers for
+/// `tool_use_id` while it runs, then emits `lines` once stdin closes.
+fn resumed_run(dir: &Path, tool_use_id: &str, lines: Vec<String>) -> (FakeScript, Arc<Mutex<Option<Value>>>) {
+    let seen = Arc::new(Mutex::new(None));
+    let (dir, id, out): (PathBuf, String, _) = (dir.to_owned(), tool_use_id.to_owned(), seen.clone());
+    let script = FakeScript::new().on_stdin_closed(lines).with_action(move || {
+        *out.lock().unwrap() = Some(hook_reply(&dir, &id));
+    });
+    (script, seen)
+}
+
 fn start(setup: &Setup, agent: &Agent) -> Started {
     let _ = setup;
     agent.start_task(project("shop"), GOAL).unwrap()
@@ -143,7 +157,8 @@ fn a_deferred_question_waits_for_answers_with_no_process_running() {
 fn only_a_complete_batch_resumes_the_task_and_all_answers_go_back_together() {
     let setup = Setup::new();
     setup.driver.push_script(FakeScript::new().on_user_message(deferred("toolu_two", &["Keep the cache?"])));
-    setup.driver.push_script(FakeScript::new().on_stdin_closed(fixture("task_resumed_with_answers")));
+    let (resumed, hook_saw) = resumed_run(setup.answers.path(), "toolu_two", fixture("task_resumed_with_answers"));
+    setup.driver.push_script(resumed);
     let agent = setup.agent();
     let task = start(&setup, &agent);
     questions_asked(&task.events);
@@ -166,7 +181,7 @@ fn only_a_complete_batch_resumes_the_task_and_all_answers_go_back_together() {
     }
     assert!(setup.driver.written(1).is_empty(), "resumed with no prompt, so the deferred call runs");
 
-    let reply = hook_reply(setup.answers.path(), "toolu_two");
+    let reply = hook_saw.lock().unwrap().clone().expect("the hook ran during the resumed run");
     assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "allow");
     assert_eq!(
         reply["hookSpecificOutput"]["updatedInput"]["answers"],
@@ -174,6 +189,11 @@ fn only_a_complete_batch_resumes_the_task_and_all_answers_go_back_together() {
     );
     assert_eq!(setup.driver.running(), 0);
     assert_eq!(agent.conversation(&task.id).unwrap().pending, None);
+    assert_eq!(
+        hook_reply(setup.answers.path(), "toolu_two")["hookSpecificOutput"]["permissionDecision"],
+        "defer",
+        "the Answers no longer linger on disk once the Agent has them"
+    );
 }
 
 #[test]
@@ -181,7 +201,8 @@ fn a_task_can_ask_a_second_batch_after_resuming() {
     let setup = Setup::new();
     setup.driver.push_script(FakeScript::new().on_user_message(deferred("toolu_first", &[])));
     setup.driver.push_script(FakeScript::new().on_stdin_closed(deferred("toolu_second", &["Also Redis?"])));
-    setup.driver.push_script(FakeScript::new().on_stdin_closed(fixture("task_resumed_with_answers")));
+    let (resumed, hook_saw) = resumed_run(setup.answers.path(), "toolu_second", fixture("task_resumed_with_answers"));
+    setup.driver.push_script(resumed);
     let agent = setup.agent();
     let task = start(&setup, &agent);
 
@@ -200,7 +221,7 @@ fn a_task_can_ask_a_second_batch_after_resuming() {
     until_state(&task.events, ConversationState::Done);
     assert_eq!(setup.driver.launches().len(), 3);
     assert_eq!(
-        hook_reply(setup.answers.path(), "toolu_second")["hookSpecificOutput"]["updatedInput"]["answers"],
+        hook_saw.lock().unwrap().clone().unwrap()["hookSpecificOutput"]["updatedInput"]["answers"],
         json!({"Which database should we use?": "MongoDB", "Also Redis?": ["Yes"]})
     );
 }
@@ -301,6 +322,7 @@ fn a_finished_task_can_be_continued_as_a_chat() {
     assert!(text(&turn).contains("hello world"));
     let record = agent.conversation(&task.id).unwrap();
     assert_eq!(record.kind, adrhub_agent::ConversationKind::Chat);
+    assert_eq!(record.started_as, adrhub_agent::ConversationKind::Task, "still recognisable as a Task");
     let resumed = &setup.driver.launches()[1];
     assert_eq!(resumed.flag_value("--resume"), Some(task.id.as_str()));
     assert_eq!(resumed.flag_value("--permission-prompt-tool"), Some("stdio"), "now a Chat: permissions asked live");

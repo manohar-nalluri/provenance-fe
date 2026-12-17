@@ -30,6 +30,10 @@ fn starting_a_chat_launches_the_agent_headless_in_the_project_folder() {
     assert!(!launch.has_flag("--bare"), "never --bare: it ignores the User's sign-in");
     assert_eq!(launch.flag_value("--session-id"), Some(chat.id.as_str()));
     assert_eq!(agent.state(&chat.id), Some(ConversationState::Idle));
+    // ADRs change only through the app's tools (Manohar-ADR-002): no file-editing tools.
+    assert_eq!(launch.flag_value("--tools"), Some("Read,Grep,Glob"));
+    assert_eq!(launch.flag_value("--allowedTools"), Some("Read,Grep,Glob,mcp__provenance"));
+    assert_eq!(launch.flag_value("--permission-prompt-tool"), Some("stdio"), "other permissions are asked live");
 }
 
 #[test]

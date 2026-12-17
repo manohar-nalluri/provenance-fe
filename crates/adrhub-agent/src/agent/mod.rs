@@ -1,5 +1,8 @@
 //! The Agent's operations and the per-Conversation event streams.
 
+mod process;
+mod setup;
+
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -136,6 +139,8 @@ struct Live {
     generation: u64,
     stdin: Box<dyn LineWriter>,
     control: Arc<dyn ProcessControl>,
+    /// The Answers hand-over this run consumes; removed when it exits.
+    handoff: Option<String>,
     /// How a Task's run ended, decided from its result and applied once it exits.
     outcome: Option<Outcome>,
     cancelled: bool,
@@ -278,6 +283,7 @@ impl Agent {
         let record = ConversationRecord {
             id: id.clone(),
             kind,
+            started_as: kind,
             project,
             setup,
             state: match kind {
@@ -382,6 +388,9 @@ impl Agent {
         hook::write_handoff(&self.shared.config.answers_dir, &batch.tool_use_id, &handoff)
             .map_err(|e| AgentError::Io(format!("could not hand the Answers over: {e}")))?;
         self.spawn(conversation, Launch::Resume)?;
+        if let Some(live) = conversation.process.as_mut() {
+            live.handoff = Some(batch.tool_use_id.clone());
+        }
         conversation.record.pending = None;
         conversation.record.answers.clear();
         conversation.record.waiting_since = None;
@@ -450,225 +459,10 @@ impl Agent {
     pub fn state(&self, id: &ConversationId) -> Option<ConversationState> {
         self.shared.conversations.lock().unwrap().get(id).map(|c| c.record.state.clone())
     }
-
-    fn mcp_config(&self, project: &Project, task: Option<&ConversationId>) -> String {
-        let server = &self.shared.config.mcp_server;
-        let mut args = server.args.clone();
-        args.extend(["--project".to_string(), project.id.clone()]);
-        if let Some(task) = task {
-            args.extend(["--task".to_string(), task.to_string()]);
-        }
-        json!({"mcpServers": {MCP_SERVER_NAME: {"type": "stdio", "command": server.program, "args": args}}}).to_string()
-    }
-
-    /// Chats: Claude Code's default tools; anything beyond read-only tools and the ADR
-    /// tools is asked for live over the control channel.
-    fn chat_setup(&self, project: &Project) -> PermissionSetup {
-        PermissionSetup {
-            tools: None,
-            allowed_tools: allowed_tools(),
-            permission_mode: "default".into(),
-            settings: "{}".into(),
-            mcp_config: self.mcp_config(project, None),
-            permission_prompt_tool: "stdio".into(),
-        }
-    }
-
-    /// Tasks: read-only repo tools, the question tool and the ADR tools only. Anything
-    /// else is denied by the MCP server's permission prompt tool, which headless mode
-    /// also needs before it offers the question tool at all.
-    fn task_setup(&self, project: &Project, id: &ConversationId) -> PermissionSetup {
-        let config = &self.shared.config;
-        let mut command: Vec<String> = vec![shell_quote(&config.hook.program.display().to_string())];
-        command.extend(config.hook.args.iter().map(|a| shell_quote(a)));
-        command.push("--answers-dir".into());
-        command.push(shell_quote(&config.answers_dir.display().to_string()));
-        let settings = json!({"hooks": {"PreToolUse": [{
-            "matcher": hook::QUESTION_TOOL,
-            "hooks": [{"type": "command", "command": command.join(" ")}],
-        }]}});
-        PermissionSetup {
-            tools: Some(READ_ONLY_TOOLS.iter().map(|s| s.to_string()).chain([hook::QUESTION_TOOL.to_string()]).collect()),
-            allowed_tools: allowed_tools(),
-            permission_mode: "default".into(),
-            settings: settings.to_string(),
-            mcp_config: self.mcp_config(project, Some(id)),
-            permission_prompt_tool: format!("mcp__{MCP_SERVER_NAME}__permission_prompt"),
-        }
-    }
-
-    /// Launch the Agent for `conversation`, refusing if it already has a process.
-    fn spawn(&self, conversation: &mut Conversation, how: Launch) -> Result<(), AgentError> {
-        if conversation.process.is_some() {
-            return Err(AgentError::AlreadyRunning);
-        }
-        let config = &self.shared.config;
-        let record = &conversation.record;
-        let spec = LaunchSpec {
-            program: config.program.clone(),
-            args: launch::arguments(record.id.as_str(), how, &record.setup, &config.extra_args),
-            working_folder: record.project.working_folder.clone(),
-        };
-        let spawned = config.driver.spawn(&spec).map_err(|e| match e {
-            SpawnError::NotFound(_) => AgentError::NotInstalled,
-            other => AgentError::Spawn(other.to_string()),
-        })?;
-        let generation = conversation.next_generation;
-        conversation.next_generation += 1;
-        let control: Arc<dyn ProcessControl> = Arc::from(spawned.control);
-        conversation.process =
-            Some(Live { generation, stdin: spawned.stdin, control: control.clone(), outcome: None, cancelled: false });
-
-        let shared = self.shared.clone();
-        let id = conversation.record.id.clone();
-        let stdout = spawned.stdout;
-        thread::Builder::new()
-            .name(format!("agent-{id}"))
-            .spawn(move || pump(shared, id, generation, stdout, control))
-            .map_err(|e| AgentError::Spawn(e.to_string()))?;
-        Ok(())
-    }
 }
 
-/// The app's MCP server as the Agent sees it; its tools are `mcp__provenance__*`.
-const MCP_SERVER_NAME: &str = "provenance";
 const DAY: u64 = 24 * 60 * 60;
-const READ_ONLY_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
-
-fn allowed_tools() -> Vec<String> {
-    READ_ONLY_TOOLS.iter().map(|s| s.to_string()).chain([format!("mcp__{MCP_SERVER_NAME}")]).collect()
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
 
 fn unix_seconds(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-/// Read one process's output until it ends, then record how it exited.
-fn pump(
-    shared: Arc<Shared>,
-    id: ConversationId,
-    generation: u64,
-    mut stdout: Box<dyn LineReader>,
-    control: Arc<dyn ProcessControl>,
-) {
-    while let Ok(Some(line)) = stdout.read_line() {
-        for incoming in protocol::parse(&line) {
-            shared.on_incoming(&id, generation, incoming);
-        }
-    }
-    let status = control.wait().unwrap_or(ExitStatus { code: None });
-    shared.on_exit(&id, generation, status);
-}
-
-impl Shared {
-    fn with_live<R>(&self, id: &ConversationId, generation: u64, f: impl FnOnce(&mut Conversation) -> R) -> Option<R> {
-        let mut conversations = self.conversations.lock().unwrap();
-        let c = conversations.get_mut(id)?;
-        if c.process.as_ref().map(|p| p.generation) != Some(generation) {
-            return None;
-        }
-        Some(f(c))
-    }
-
-    fn on_incoming(&self, id: &ConversationId, generation: u64, incoming: Incoming) {
-        self.with_live(id, generation, |c| match incoming {
-            Incoming::TextDelta(text) => c.emit(ConversationEvent::TextDelta(text)),
-            Incoming::ToolUse { name, input } => {
-                let target = protocol::tool_target(&input);
-                c.emit(ConversationEvent::ToolActivity { tool: name, target });
-            }
-            Incoming::PermissionRequest { request_id, tool_name, description, input } => match c.record.kind {
-                ConversationKind::Chat => {
-                    c.permissions.insert(request_id.clone(), input.clone());
-                    c.emit(ConversationEvent::PermissionRequested(PermissionRequest {
-                        id: request_id,
-                        tool: tool_name,
-                        description,
-                        input,
-                    }));
-                }
-                // Unattended work never escalates: deny, never turn it into a Question.
-                ConversationKind::Task => {
-                    let _ = c.write(&protocol::permission_reply(&request_id, false, &input));
-                }
-            },
-            Incoming::Result(result) => match c.record.kind {
-                ConversationKind::Chat => on_chat_result(c, result),
-                ConversationKind::Task => on_task_result(c, result),
-            },
-            Incoming::Ignored => {}
-        });
-    }
-
-    fn on_exit(&self, id: &ConversationId, generation: u64, status: ExitStatus) {
-        let now = unix_seconds(self.config.clock.now());
-        self.with_live(id, generation, |c| {
-            let live = c.process.take().expect("live process");
-            c.permissions.clear();
-            match c.record.kind {
-                ConversationKind::Chat => {
-                    if c.record.state == ConversationState::Running {
-                        c.emit(ConversationEvent::TurnEnded { interrupted: true });
-                        c.emit(ConversationEvent::Error(exit_reason(status)));
-                    }
-                    c.set_state(ConversationState::Idle);
-                }
-                ConversationKind::Task if live.cancelled => c.set_state(ConversationState::Cancelled),
-                ConversationKind::Task => match live.outcome {
-                    Some(Outcome::Questions(batch)) => {
-                        c.record.pending = Some(batch.clone());
-                        c.record.answers.clear();
-                        c.record.waiting_since = Some(now);
-                        c.record.expiry_warned = false;
-                        c.emit(ConversationEvent::QuestionsAsked(batch));
-                        c.set_state(ConversationState::WaitingForAnswers);
-                    }
-                    Some(Outcome::Done) if status.success() => c.set_state(ConversationState::Done),
-                    Some(Outcome::Failed(reason)) => c.set_state(ConversationState::Failed { reason }),
-                    Some(Outcome::Done) | None => {
-                        c.set_state(ConversationState::Failed { reason: exit_reason(status) });
-                    }
-                },
-            }
-        });
-    }
-}
-
-fn on_chat_result(c: &mut Conversation, result: TurnResult) {
-    let interrupted = result.interrupted();
-    c.emit(ConversationEvent::TurnEnded { interrupted });
-    if result.is_error && !interrupted {
-        c.emit(ConversationEvent::Error(result.text.unwrap_or(result.subtype)));
-    }
-    c.set_state(ConversationState::Idle);
-}
-
-/// A Task's run is over once it has a result: close stdin so the process exits, and
-/// apply the outcome when it has.
-fn on_task_result(c: &mut Conversation, result: TurnResult) {
-    c.emit(ConversationEvent::TurnEnded { interrupted: result.interrupted() });
-    let outcome = match &result.deferred {
-        Some(d) if d.name == hook::QUESTION_TOOL => Outcome::Questions(QuestionBatch::from_tool_input(&d.id, &d.input)),
-        Some(d) => Outcome::Failed(format!("the Agent paused on an unexpected tool: {}", d.name)),
-        None if result.is_error => Outcome::Failed(format!(
-            "the Agent reported an error: {}",
-            result.text.clone().unwrap_or_else(|| result.subtype.clone())
-        )),
-        None => Outcome::Done,
-    };
-    if let Some(live) = c.process.as_mut() {
-        live.outcome = Some(outcome);
-        live.stdin.close();
-    }
-}
-
-fn exit_reason(status: ExitStatus) -> String {
-    match status.code {
-        Some(code) => format!("the Agent stopped unexpectedly (exit code {code})"),
-        None => "the Agent was stopped by a signal".into(),
-    }
 }

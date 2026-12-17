@@ -21,8 +21,16 @@ pub struct PermissionSetup {
     pub settings: String,
     /// `--mcp-config`, as a JSON string.
     pub mcp_config: String,
-    /// `--permission-prompt-tool`: `stdio` to answer live over the control channel, or an MCP tool.
-    pub permission_prompt_tool: String,
+    /// Who answers permission requests (`--permission-prompt-tool`).
+    pub permission_prompt: PermissionPrompt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PermissionPrompt {
+    /// The app, live over the control channel (`stdio`); for Chats.
+    Live,
+    /// An MCP tool, e.g. the app's deny-all tool; for Tasks.
+    McpTool(String),
 }
 
 /// Whether this process starts the Conversation or picks it up again.
@@ -66,7 +74,10 @@ pub fn arguments(conversation_id: &str, launch: Launch, setup: &PermissionSetup,
     args.push("--mcp-config".into());
     args.push(setup.mcp_config.clone());
     args.push("--permission-prompt-tool".into());
-    args.push(setup.permission_prompt_tool.clone());
+    args.push(match &setup.permission_prompt {
+        PermissionPrompt::Live => "stdio".into(),
+        PermissionPrompt::McpTool(tool) => tool.clone(),
+    });
     args.extend(extra.iter().cloned());
     args
 }

@@ -9,7 +9,7 @@ use std::{
 
 use adrhub_agent::{
     fake::{lines, FakeDriver},
-    Agent, AgentConfig, ConversationEvent, ConversationState, Events, McpServerCommand, Project,
+    Agent, AgentConfig, ConversationEvent, ConversationState, Events, McpServerCommand, Project, ProjectId,
 };
 
 pub fn fixture(name: &str) -> Vec<String> {
@@ -26,7 +26,7 @@ pub fn split_at(all: Vec<String>, marker: &str) -> (Vec<String>, Vec<String>) {
 }
 
 pub fn project(name: &str) -> Project {
-    Project { id: format!("git@github.com:acme/{name}.git"), working_folder: PathBuf::from(format!("/work/{name}")) }
+    Project { id: ProjectId(format!("git@github.com:acme/{name}.git")), working_folder: PathBuf::from(format!("/work/{name}")) }
 }
 
 pub fn config(driver: &Arc<FakeDriver>) -> AgentConfig {

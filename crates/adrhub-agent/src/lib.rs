@@ -8,6 +8,7 @@ mod agent;
 mod conversation;
 pub mod driver;
 mod error;
+#[cfg(feature = "fake")]
 pub mod fake;
 pub mod hook;
 pub mod installation;
@@ -18,6 +19,6 @@ pub mod records;
 pub use agent::{Agent, AgentConfig, Clock, Events, HookCommand, McpServerCommand, ResumeNotice, Started, SystemClock};
 pub use conversation::{
     Choice, ConversationEvent, ConversationId, ConversationKind, ConversationState, PermissionRequest, Project,
-    Question, QuestionBatch,
+    ProjectId, Question, QuestionBatch,
 };
 pub use error::AgentError;
