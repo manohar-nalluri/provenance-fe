@@ -346,3 +346,164 @@ async fn adding_aliases_records_who_and_when() {
             > created.get_datetime("updated_at").expect("updated_at")
     );
 }
+
+async fn create_concept(
+    agent: &Conn,
+    repo: &PathBuf,
+    concept: &str,
+    aliases: &[&str],
+) -> common::ToolOutput {
+    call(
+        agent,
+        "create_concept",
+        json!({ "repo_path": repo, "concept": concept, "aliases": aliases }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_agent_creates_a_concept_with_aliases() {
+    let mut env = TestEnv::new().await;
+    env.link_project(PROJECT).await;
+    let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    let agent = env.connect().await;
+
+    let text = create_concept(&agent, &sam, "  Tax   Rounding ", &["Rounding Mode"])
+        .await
+        .ok();
+
+    assert!(text.contains("Tax Rounding"), "{text}");
+    assert!(text.contains("Rounding Mode"), "{text}");
+    assert_eq!(
+        aliases_of(&concepts_text(&agent, &sam).await, "Tax Rounding"),
+        ["Rounding Mode"]
+    );
+    let doc = env.concept_doc("Tax Rounding").await;
+    assert_eq!(doc.get_str("created_by").ok(), Some("sam@example.com"));
+}
+
+#[tokio::test]
+async fn a_name_that_is_already_a_concept_in_any_case_is_refused() {
+    let mut env = TestEnv::new().await;
+    env.link_project(PROJECT).await;
+    let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    let agent = env.connect().await;
+    create_concept(&agent, &sam, "Tax Rounding", &[]).await.ok();
+
+    let err = create_concept(&agent, &sam, " tax   ROUNDING", &["Line Rounding"])
+        .await
+        .err();
+
+    assert!(err.contains("already the Concept `Tax Rounding`"), "{err}");
+    let text = concepts_text(&agent, &sam).await;
+    assert_eq!(aliases_of(&text, "Tax Rounding"), Vec::<String>::new());
+    assert!(!text.to_lowercase().contains("line rounding"), "{text}");
+}
+
+#[tokio::test]
+async fn a_name_that_is_another_concepts_alias_is_refused() {
+    let mut env = TestEnv::new().await;
+    env.link_project(PROJECT).await;
+    let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    let agent = env.connect().await;
+    create_concept(&agent, &sam, "Tax Rounding", &["Rounding Mode"])
+        .await
+        .ok();
+
+    let err = create_concept(&agent, &sam, "rounding mode", &[])
+        .await
+        .err();
+
+    assert!(err.contains("`Tax Rounding`"), "{err}");
+    assert!(err.contains("nothing was created"), "{err}");
+    assert!(
+        !concepts_text(&agent, &sam)
+            .await
+            .contains("- rounding mode")
+    );
+}
+
+#[tokio::test]
+async fn an_alias_that_is_another_concepts_name_or_alias_is_refused() {
+    let mut env = TestEnv::new().await;
+    env.link_project(PROJECT).await;
+    let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    let agent = env.connect().await;
+    create_concept(&agent, &sam, "Tax Rounding", &["Rounding Mode"])
+        .await
+        .ok();
+
+    let by_name = create_concept(&agent, &sam, "Invoicing", &["Bills", "tax rounding"])
+        .await
+        .err();
+    let by_alias = create_concept(&agent, &sam, "Invoicing", &["ROUNDING mode"])
+        .await
+        .err();
+
+    assert!(by_name.contains("`Tax Rounding`"), "{by_name}");
+    assert!(by_alias.contains("`Tax Rounding`"), "{by_alias}");
+    let text = concepts_text(&agent, &sam).await;
+    assert!(!text.contains("Invoicing"), "{text}");
+    // Bills was not claimed by the refused call.
+    create_concept(&agent, &sam, "Bills", &[]).await.ok();
+}
+
+#[tokio::test]
+async fn creating_a_concept_enforces_the_limits() {
+    let mut env = TestEnv::new().await;
+    env.link_project(PROJECT).await;
+    let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    let agent = env.connect().await;
+    let long = "c".repeat(101);
+    let names: Vec<String> = (0..51).map(|i| format!("Name {i}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+
+    assert!(
+        create_concept(&agent, &sam, "   ", &[])
+            .await
+            .err()
+            .contains("blank")
+    );
+    assert!(
+        create_concept(&agent, &sam, &long, &[])
+            .await
+            .err()
+            .contains("100")
+    );
+    let err = create_concept(&agent, &sam, "Tax", &["Ok", &long])
+        .await
+        .err();
+    assert!(err.contains("100"), "{err}");
+    let err = create_concept(&agent, &sam, "Tax", &refs).await.err();
+    assert!(err.contains("50"), "{err}");
+    assert!(concepts_text(&agent, &sam).await.contains("No Concepts"));
+
+    // Repeats of the name or of each other don't count against the limit.
+    let mut fifty = refs[..50].to_vec();
+    fifty.extend(["tax", "name 0"]);
+    create_concept(&agent, &sam, "Tax", &fifty).await.ok();
+    assert_eq!(
+        aliases_of(&concepts_text(&agent, &sam).await, "Tax").len(),
+        50
+    );
+}
+
+#[tokio::test]
+async fn two_agents_cannot_both_create_the_same_concept() {
+    let mut env = TestEnv::new().await;
+    env.link_project(PROJECT).await;
+    let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    let (one, two) = (env.connect().await, env.connect().await);
+
+    for i in 0..10 {
+        let name = format!("Concept {i}");
+        let lower = name.to_lowercase();
+        let (a, b) = tokio::join!(
+            create_concept(&one, &sam, &name, &[]),
+            create_concept(&two, &sam, &lower, &[]),
+        );
+        assert!(a.is_error != b.is_error, "{} / {}", a.text, b.text);
+        let loser = if a.is_error { a.text } else { b.text };
+        assert!(loser.contains("already the Concept"), "{loser}");
+    }
+}

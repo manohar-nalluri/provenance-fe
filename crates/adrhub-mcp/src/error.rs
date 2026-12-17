@@ -74,6 +74,17 @@ pub enum ToolError {
     )]
     AliasTaken { alias: String, owner: String },
     #[error(
+        "`{name}` is already the Concept `{owner}`, so nothing was created. Tag records with \
+         `{owner}`; if teammates call it something else, use add_aliases on `{owner}`."
+    )]
+    ConceptExists { name: String, owner: String },
+    #[error(
+        "`{name}` already names the Concept `{owner}`, so nothing was created. One name can \
+         mean only one Concept: tag records with `{owner}` if that is what you mean, or choose \
+         a different name."
+    )]
+    NameTaken { name: String, owner: String },
+    #[error(
         "`{concept}` would have more than {max} Aliases, so none were added. Add only the \
          names teammates really use."
     )]

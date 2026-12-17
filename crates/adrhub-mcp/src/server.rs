@@ -214,6 +214,19 @@ pub struct AddAliasesArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateConceptArgs {
+    /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
+    /// your client advertises MCP roots.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// The new Concept's name (1-100 characters), as the domain calls it, e.g. "Tax Rounding".
+    pub concept: String,
+    /// Other names teammates use for it (at most 50, each 1-100 characters).
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateAdrArgs {
     /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
     /// your client advertises MCP roots.
@@ -421,7 +434,8 @@ fn check_concept_name(field: &str, name: &str) -> Result<(), ToolError> {
 fn concept_error(err: store::ConceptError, concept: &str) -> ToolError {
     match err {
         store::ConceptError::Db(e) => ToolError::Db(e),
-        store::ConceptError::Taken { name, owner } => ToolError::AliasTaken {
+        store::ConceptError::Taken { name, owner }
+        | store::ConceptError::Exists { name, owner } => ToolError::AliasTaken {
             alias: name,
             owner: owner.concept,
         },
@@ -608,6 +622,21 @@ impl AdrHub {
         peer: Peer<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(respond(self.aliases(args, &peer).await))
+    }
+
+    #[tool(
+        description = "Add a new Concept (a domain idea Decision Records are tagged with) to the \
+        Project's Concept Glossary, optionally with Aliases (other names teammates use for it). \
+        Use when a record is about an idea get_concepts does not list yet, before tagging the \
+        record with it. Refused if the name is already a Concept, or if the name or an \
+        Alias already names another Concept; the error says which one to use instead."
+    )]
+    async fn create_concept(
+        &self,
+        Parameters(args): Parameters<CreateConceptArgs>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(self.new_concept(args, &peer).await))
     }
 
     #[tool(
@@ -915,6 +944,49 @@ impl AdrHub {
     async fn known_concept(&self, ctx: &Ctx, name: &str) -> Result<store::ConceptDoc, ToolError> {
         let known = store::concepts(self.db(), ctx.project_id).await?;
         resolve_concept(ctx, &known, name).cloned()
+    }
+
+    async fn new_concept(
+        &self,
+        args: CreateConceptArgs,
+        peer: &Peer<RoleServer>,
+    ) -> Result<String, ToolError> {
+        let name = required("concept", args.concept)?;
+        check_concept_name("concept", &name)?;
+        let aliases = tidy_list(args.aliases);
+        for alias in &aliases {
+            check_concept_name("aliases", alias)?;
+        }
+        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let created =
+            store::create_concept(self.db(), ctx.project_id, &ctx.repo.email, &name, &aliases)
+                .await
+                .map_err(|e| match e {
+                    store::ConceptError::Db(e) => ToolError::Db(e),
+                    store::ConceptError::Exists { name, owner } => ToolError::ConceptExists {
+                        name,
+                        owner: owner.concept,
+                    },
+                    store::ConceptError::Taken { name, owner } => ToolError::NameTaken {
+                        name,
+                        owner: owner.concept,
+                    },
+                    store::ConceptError::TooManyAliases => ToolError::Invalid(format!(
+                        "`aliases` has more than {} names; a Concept has at most {}, so nothing \
+                         was created. Give only the names teammates really use.",
+                        store::MAX_ALIASES,
+                        store::MAX_ALIASES
+                    )),
+                })?;
+        let mut out = format!(
+            "Created Concept {} in {}",
+            created.concept, ctx.repo.identifier
+        );
+        if !created.aliases.is_empty() {
+            out.push_str(&format!(" (aliases: {})", created.aliases.join(", ")));
+        }
+        out.push_str(". Tag Decision Records with this name.");
+        Ok(out)
     }
 
     async fn aliases(

@@ -6,6 +6,6 @@
 
 **Status:** ready-for-agent
 
-- [ ] Tool registered with optional `repo_path`, validated limits, returns the created Concept
-- [ ] ConceptExists for a name matching an existing Concept (any case/spacing); AliasTaken for a name or Alias owned elsewhere
-- [ ] Tests for user stories 1–3
+- [x] Tool registered with optional `repo_path`, validated limits, returns the created Concept
+- [x] ConceptExists for a name matching an existing Concept (any case/spacing); AliasTaken for a name or Alias owned elsewhere
+- [x] Tests for user stories 1–3

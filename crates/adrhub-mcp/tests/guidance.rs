@@ -119,6 +119,7 @@ async fn every_tool_is_the_specs_and_says_when_to_use_it() {
         [
             "add_aliases",
             "create_adr",
+            "create_concept",
             "create_spec",
             "get_adr",
             "get_adr_history",

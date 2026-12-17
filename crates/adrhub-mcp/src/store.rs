@@ -57,7 +57,19 @@ impl ConceptDoc {
     /// A new Concept named `name` (tidied) with `aliases` (tidied), created by `email` now.
     pub fn new(project_id: ObjectId, email: &str, name: &str, aliases: &[String]) -> Self {
         let concept = tidy_concept(name);
-        let aliases: Vec<String> = aliases.iter().map(|a| tidy_concept(a)).collect();
+        // Aliases that repeat the name or each other (ignoring case and spacing) are dropped.
+        let mut seen = vec![concept_key(&concept)];
+        let aliases: Vec<String> = aliases
+            .iter()
+            .map(|a| tidy_concept(a))
+            .filter(|a| {
+                let key = concept_key(a);
+                !seen.contains(&key) && {
+                    seen.push(key);
+                    true
+                }
+            })
+            .collect();
         let now = DateTime::now();
         ConceptDoc {
             project_id,
@@ -990,6 +1002,64 @@ pub enum ConceptError {
     /// The Concept would have more than [`MAX_ALIASES`] Aliases.
     #[error("more than {MAX_ALIASES} aliases")]
     TooManyAliases,
+    /// The requested name is already the name of the Concept `owner`.
+    #[error("{name} is already the Concept {}", owner.concept)]
+    Exists {
+        name: String,
+        owner: Box<ConceptDoc>,
+    },
+}
+
+/// Inserts a new Concept named `name` with `aliases`, created by `email`, and returns it. All
+/// or nothing: refused as [`ConceptError::Exists`] if `name` is already a Concept's name, or as
+/// [`ConceptError::Taken`] if it or an Alias is already another Concept's name or Alias.
+pub async fn create_concept(
+    db: &Database,
+    project_id: ObjectId,
+    email: &str,
+    name: &str,
+    aliases: &[String],
+) -> Result<ConceptDoc, ConceptError> {
+    let concept = ConceptDoc::new(project_id, email, name, aliases);
+    if concept.aliases.len() > MAX_ALIASES {
+        return Err(ConceptError::TooManyAliases);
+    }
+    let names: Vec<String> = std::iter::once(&concept.concept)
+        .chain(&concept.aliases)
+        .cloned()
+        .collect();
+    // Checked first as well, so a Project whose old Concepts kept the unique index from
+    // being built still refuses; the index alone settles concurrent writers.
+    if let Some(taken) = clash(db, project_id, &names, None).await? {
+        return Err(as_exists(taken, &concept.concept));
+    }
+    match db
+        .collection::<ConceptDoc>(CONCEPTS)
+        .insert_one(&concept)
+        .await
+    {
+        Ok(_) => Ok(concept),
+        Err(e) if command_code(&e) == Some(11000) => {
+            match clash(db, project_id, &names, None).await? {
+                Some(taken) => Err(as_exists(taken, &concept.concept)),
+                None => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A clash on the requested name `name` with another Concept's own name is
+/// [`ConceptError::Exists`]; any other clash stays as it is.
+fn as_exists(err: ConceptError, name: &str) -> ConceptError {
+    match err {
+        ConceptError::Taken { name: taken, owner }
+            if taken == name && concept_key(&owner.concept) == concept_key(name) =>
+        {
+            ConceptError::Exists { name: taken, owner }
+        }
+        other => other,
+    }
 }
 
 /// Appends `aliases` (tidied, none of them already the Concept's) to the Concept named exactly
