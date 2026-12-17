@@ -592,6 +592,55 @@ impl Root {
         cx.notify();
     }
 
+    /// Accepts the Rule Checks of record `adr_id` in the Selected repository, which the User
+    /// reviewed, then syncs so the hub (and so every teammate) gets them Accepted.
+    fn accept_rule_checks(&mut self, adr_id: String, cx: &mut Context<Self>) {
+        let Screen::SignedIn {
+            selected: Some(path),
+            ..
+        } = &self.screen
+        else {
+            return;
+        };
+        let (Some(repository), Some(services)) = (
+            self.saved.iter().find(|r| &r.path == path),
+            &self.services,
+        ) else {
+            return;
+        };
+        let identifier = repository.identifier.clone();
+        let path = path.clone();
+        let syncer = services.syncer.clone();
+        cx.spawn(async move |this, cx| {
+            let accepted = cx
+                .background_spawn({
+                    let adr_id = adr_id.clone();
+                    async move { syncer.accept_rule_checks(&identifier, &adr_id) }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match accepted {
+                    Ok(_) => {
+                        if let Some(adr) = this
+                            .saved
+                            .iter_mut()
+                            .find(|r| r.path == path)
+                            .and_then(|r| r.adrs.iter_mut().find(|a| a.adr_id == adr_id))
+                        {
+                            adr.pending_rule_checks = 0;
+                        }
+                        this.save_saved();
+                        this.sync_now(cx);
+                    }
+                    Err(e) => this.add_notice(format!("Could not accept the Rule Checks: {e}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// The launch check for one repository: rewrites an older Guardrails file, follows the
     /// app to where it is now, and puts back a review-skill block a plugin update removed. A
     /// removed hook is only reported.
@@ -928,6 +977,11 @@ impl Render for Root {
                 let on_select = |path: PathBuf| -> ClickHandler {
                     Box::new(cx.listener(move |this, _, _, cx| this.select(path.clone(), cx)))
                 };
+                let on_accept_checks = |adr_id: String| -> ClickHandler {
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.accept_rule_checks(adr_id.clone(), cx)
+                    }))
+                };
                 let main_window = home::view(
                     email,
                     &self.saved,
@@ -943,6 +997,7 @@ impl Render for Root {
                         }
                     }),
                     cx.listener(|this, _, _, cx| this.guardrails_clicked(cx)),
+                    &on_accept_checks,
                     self.chat.clone().map(|chat| chat.into_any_element()),
                 );
                 let dialog = self.guardrails_dialog.as_ref().map(|(d, _)| d.clone());
@@ -2022,6 +2077,7 @@ mod tests {
             title: "t".into(),
             status: "accepted".into(),
             affects: Vec::new(),
+            pending_rule_checks: 0,
         }
     }
 

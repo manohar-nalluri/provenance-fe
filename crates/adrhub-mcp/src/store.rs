@@ -665,15 +665,55 @@ pub async fn set_status(
                 doc.insert("updated_at", now);
                 doc.insert("pushed_at", Bson::Null);
                 if status == Status::Accepted {
-                    accept_rule_checks(doc);
+                    accept_rule_checks_in(doc);
                 }
             })
         })?,
     })
 }
 
+/// Accepts the Pending Rule Checks of record `adr_id` (the User reviewed them; ADR 0010) and
+/// marks it unsent so the hub gets them. Returns whether there were any.
+pub async fn accept_rule_checks(
+    db: &Db,
+    project_id: ObjectId,
+    adr_id: &str,
+) -> Result<bool, DbError> {
+    let has_pending = find_adr(db, project_id, adr_id)
+        .await?
+        .is_some_and(|adr| adr.rule_checks.iter().any(|c| c.status == CheckStatus::Pending));
+    if !has_pending {
+        return Ok(false);
+    }
+    let now = DateTime::now();
+    match db {
+        Db::Mongo(db) => {
+            db.collection::<Document>(ADRS)
+                .update_one(
+                    doc! { "project_id": project_id, "adr_id": adr_id },
+                    doc! { "$set": {
+                        "rule_checks.$[].status": CheckStatus::Accepted.as_str(),
+                        "updated_at": now,
+                        "pushed_at": Bson::Null,
+                    } },
+                )
+                .await?;
+        }
+        Db::File(f) => {
+            f.write(|d| {
+                d.update(ADRS, Some(project_id), "adr_id", adr_id, |doc| {
+                    accept_rule_checks_in(doc);
+                    doc.insert("updated_at", now);
+                    doc.insert("pushed_at", Bson::Null);
+                })
+            })?;
+        }
+    }
+    Ok(true)
+}
+
 /// Accepting a record accepts the Rule Checks it carries (ADR 0010).
-fn accept_rule_checks(doc: &mut Document) {
+fn accept_rule_checks_in(doc: &mut Document) {
     if let Ok(checks) = doc.get_array_mut("rule_checks") {
         for check in checks.iter_mut() {
             if let Bson::Document(check) = check {

@@ -198,6 +198,7 @@ mod tests {
                 title: "Title".to_string(),
                 status: "Accepted".to_string(),
                 affects: vec!["src".to_string()],
+                pending_rule_checks: 0,
             }],
             guardrails: None,
         }

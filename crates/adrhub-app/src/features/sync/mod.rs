@@ -76,6 +76,12 @@ pub trait Syncer: Send + Sync {
         since: Option<&str>,
         held: &[String],
     ) -> CycleReport;
+
+    /// Accepts the Pending Rule Checks of record `adr_id` in the Project `identifier`, once the
+    /// User has reviewed them. Returns whether there were any.
+    fn accept_rule_checks(&self, _identifier: &str, _adr_id: &str) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 pub struct HubSyncer {
@@ -278,6 +284,7 @@ pub fn run_cycle(
                     title: b.title,
                     status: b.status,
                     affects: b.affects,
+                    pending_rule_checks: b.pending_rule_checks,
                 })
                 .collect();
             report.summaries.push((repository.remote_url.clone(), adrs));
@@ -444,6 +451,19 @@ impl RealSyncer {
 }
 
 impl Syncer for RealSyncer {
+    fn accept_rule_checks(&self, identifier: &str, adr_id: &str) -> Result<bool, String> {
+        let store = self.store.get_or_init(|| {
+            self.backend
+                .clone()
+                .and_then(|backend| LocalDbStore::open(&backend).map(Arc::new))
+        });
+        let store = store.as_ref().map_err(Clone::clone)?;
+        store
+            .runtime
+            .block_on(store.db.accept_rule_checks(identifier, adr_id))
+            .map_err(|e| e.to_string())
+    }
+
     fn run(
         &self,
         repositories: &[SavedRepository],

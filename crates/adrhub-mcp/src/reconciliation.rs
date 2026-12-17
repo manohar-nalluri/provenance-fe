@@ -130,6 +130,8 @@ pub struct AdrBrief {
     pub title: String,
     pub status: String,
     pub affects: Vec<String>,
+    /// Rule Checks still waiting for the User's review (they only warn until accepted).
+    pub pending_rule_checks: usize,
 }
 
 /// A Decision Record received from the hub (`GET /sync`).
@@ -350,12 +352,28 @@ impl LocalDb {
             .await?
             .into_iter()
             .map(|d| AdrBrief {
+                pending_rule_checks: d
+                    .rule_checks
+                    .iter()
+                    .filter(|c| c.status == crate::rule_check::CheckStatus::Pending)
+                    .count(),
                 adr_id: d.adr_id,
                 title: d.title,
                 status: d.status.as_str().to_owned(),
                 affects: d.affects,
             })
             .collect())
+    }
+
+    /// Accepts the Pending Rule Checks of record `adr_id` of the linked Project `identifier`,
+    /// as the User does after reviewing them. Returns whether there were any.
+    pub async fn accept_rule_checks(
+        &self,
+        identifier: &str,
+        adr_id: &str,
+    ) -> Result<bool, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(store::accept_rule_checks(&self.db, project.id, adr_id).await?)
     }
 
     /// ADR IDs of the linked Project `identifier` that are still `pending`.
@@ -522,6 +540,37 @@ mod sync_tests {
         let unsent = db.unsent_adrs(IDENTIFIER).await.unwrap();
         assert_eq!(unsent[0].title, "renamed");
         assert_eq!(unsent[0].rule_checks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn accepting_rule_checks_should_accept_them_and_queue_the_record_for_the_hub() {
+        use crate::rule_check::{CheckStatus, RuleCheck};
+        let (_dir, db) = linked_db().await;
+        let check = RuleCheck {
+            rule: 1,
+            language: "rust".into(),
+            pattern: "$A as f64".into(),
+            message: "m".into(),
+            status: CheckStatus::Pending,
+        };
+        // An Accepted record that gained a Pending check in place.
+        let mut hub = record("A_ADR_001_x", "accepted", "t");
+        hub.rules = vec!["Money is integer cents.".into()];
+        hub.rule_checks = Some(vec![check.clone()]);
+        db.apply_hub_adrs(IDENTIFIER, &[hub]).await.unwrap();
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap()[0].pending_rule_checks, 1);
+
+        assert!(db.accept_rule_checks(IDENTIFIER, "A_ADR_001_x").await.unwrap());
+
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap()[0].pending_rule_checks, 0);
+        let unsent = db.unsent_adrs(IDENTIFIER).await.unwrap();
+        assert_eq!(unsent[0].status, "accepted");
+        assert_eq!(
+            unsent[0].rule_checks,
+            vec![RuleCheck { status: CheckStatus::Accepted, ..check }]
+        );
+        // Nothing to accept: says so.
+        assert!(!db.accept_rule_checks(IDENTIFIER, "A_ADR_404_x").await.unwrap());
     }
 
     #[tokio::test]
