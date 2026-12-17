@@ -144,6 +144,13 @@ pub fn link_project(
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(REQUEST_TIMEOUT))
+        // Trust the macOS Keychain, so a backend whose certificate comes from a
+        // CA the user trusts there (e.g. a team's mkcert CA on a LAN) works.
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
         .build()
         .into();
     call_with_auth(provider, |token| post_link(&agent, &url, token, remote_url))
