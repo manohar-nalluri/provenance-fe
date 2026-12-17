@@ -1,0 +1,63 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+.DocumentRevisions-V100
+.TemporaryItems
+
+# Editors and IDEs
+.idea/
+.vscode/
+.zed/
+*.swp
+*.swo
+*~
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Local databases and mongod data
+*.sqlite
+*.sqlite3
+*.db
+.adrhub-dev/
+data/db/
+mongod.lock
+
+# Logs
+*.log
+logs/
+
+# Built bundles and downloaded binaries
+*.app
+*.dmg
+*.pkg
+dist/
+vendor/mongod/
+
+# Coverage and profiling
+/coverage/
+lcov.info
+*.profraw
+*.profdata
+tarpaulin-report.html
+flamegraph.svg
+
+# Claude Code and Superpowers (personal, not shared)
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.superpowers/

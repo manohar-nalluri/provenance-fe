@@ -1,0 +1,35 @@
+[package]
+name = "adrhub-app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+adrhub-agent = { path = "../adrhub-agent" }
+adrhub-domain = { path = "../adrhub-domain" }
+adrhub-git = { path = "../adrhub-git" }
+adrhub-mcp = { path = "../adrhub-mcp" }
+adrhub-sync-client = { path = "../adrhub-sync-client" }
+async-channel = "2"
+base64 = "0.22"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+keyring = { version = "3", features = ["apple-native"] }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "net"] }
+ureq = { version = "3", features = ["json"] }
+url = "2"
+
+[dev-dependencies]
+adrhub-agent = { path = "../adrhub-agent", features = ["fake"] }
+gpui = { version = "0.3.0", features = ["test-support"] }
+tempfile = "3"
+
+# The menu bar item (gpui has no NSStatusItem).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSStatusBar", "NSStatusItem", "NSMenu", "NSMenuItem", "NSButton", "NSControl", "NSView", "NSResponder", "NSStatusBarButton", "NSCell", "NSButtonCell", "NSActionCell"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSString"] }
