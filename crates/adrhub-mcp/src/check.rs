@@ -1,0 +1,361 @@
+//! `adrhub check`: the Citation Check (Guardrails). Reads a change from git and the Project's
+//! Decision Records from the Local DB, and refuses a change that loses a Citation.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::LazyLock,
+};
+
+use regex::Regex;
+use tokio::process::Command;
+
+use crate::{
+    config::Backend,
+    db::{Db, DbError},
+    project,
+    store::{self, AdrDoc},
+};
+
+/// What to check.
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub backend: Backend,
+    /// Check everything since this commit (committed and not). `None` checks what is staged.
+    pub base: Option<String>,
+    /// Overrides git's global config file (tests).
+    pub git_global_config: Option<PathBuf>,
+    /// Print the report as JSON, for an Agent to parse.
+    pub json: bool,
+}
+
+/// One thing the check found, at a line of the change.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Finding {
+    pub file: String,
+    pub line: usize,
+    pub adr_id: String,
+    pub message: String,
+}
+
+/// What the check found.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub failures: Vec<Finding>,
+}
+
+impl Report {
+    pub fn passed(&self) -> bool {
+        self.failures.is_empty()
+    }
+}
+
+/// Why the check could not run at all (as opposed to failing).
+#[derive(Debug, thiserror::Error)]
+pub enum CheckError {
+    #[error("Provenance isn't running; start it from the menu bar. ({0})")]
+    LocalDbDown(String),
+    #[error("{0}")]
+    Repo(String),
+    #[error(
+        "Project `{0}` is not linked in Provenance. Open the app and import this repository."
+    )]
+    NotLinked(String),
+    #[error("git failed: {0}")]
+    Git(String),
+}
+
+impl From<DbError> for CheckError {
+    fn from(e: DbError) -> Self {
+        CheckError::LocalDbDown(e.to_string())
+    }
+}
+
+/// Runs the Citation Check on the repo containing `dir`.
+pub async fn run(dir: &Path, options: &Options) -> Result<Report, CheckError> {
+    let git_config = options.git_global_config.as_deref();
+    let (root, identifier) = project::read_project(dir, git_config)
+        .await
+        .map_err(|e| CheckError::Repo(e.to_string()))?;
+    let db = open_existing(&options.backend).await?;
+    let project = store::find_project(&db, &identifier)
+        .await?
+        .ok_or_else(|| CheckError::NotLinked(identifier.clone()))?;
+    let records: BTreeMap<String, AdrDoc> = store::all_adrs(&db, project.id)
+        .await?
+        .into_iter()
+        .map(|a| (a.adr_id.clone(), a))
+        .collect();
+
+    let diff = git_diff(&root, options.base.as_deref(), git_config).await?;
+    let changes = parse_diff(&diff);
+    Ok(citation_check(&changes, &records))
+}
+
+/// Opens the Local DB without creating it: a missing file means the app has never run here.
+async fn open_existing(backend: &Backend) -> Result<Db, CheckError> {
+    if let Backend::File(path) = backend
+        && !path.exists()
+    {
+        return Err(CheckError::LocalDbDown(format!(
+            "no Local DB at {}",
+            path.display()
+        )));
+    }
+    Ok(Db::open(backend).await?)
+}
+
+async fn git_diff(
+    root: &Path,
+    base: Option<&str>,
+    git_global_config: Option<&Path>,
+) -> Result<String, CheckError> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(root)
+        .args(["diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0"]);
+    match base {
+        Some(base) => cmd.arg(base),
+        None => cmd.arg("--cached"),
+    };
+    cmd.stdin(Stdio::null());
+    if let Some(global) = git_global_config {
+        cmd.env("GIT_CONFIG_GLOBAL", global)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+    }
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| CheckError::Git(e.to_string()))?;
+    if !out.status.success() {
+        return Err(CheckError::Git(
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// A Citation on a removed or added line of the change.
+#[derive(Debug, Clone)]
+struct CitedLine {
+    file: String,
+    /// Line number in the old file (removed) or the new file (added).
+    line: usize,
+    adr_id: String,
+}
+
+#[derive(Debug, Default)]
+struct Changes {
+    removed: Vec<CitedLine>,
+    added: Vec<CitedLine>,
+}
+
+/// Reads the Citations a `git diff -U0 --no-renames` removes and adds.
+fn parse_diff(diff: &str) -> Changes {
+    let mut changes = Changes::default();
+    let (mut old_file, mut new_file) = (String::new(), String::new());
+    let (mut old_line, mut new_line) = (0usize, 0usize);
+    for line in diff.lines() {
+        if let Some(path) = line.strip_prefix("--- ") {
+            old_file = diff_path(path);
+        } else if let Some(path) = line.strip_prefix("+++ ") {
+            new_file = diff_path(path);
+        } else if let Some(hunk) = line.strip_prefix("@@ ") {
+            (old_line, new_line) = hunk_starts(hunk);
+        } else if let Some(text) = line.strip_prefix('-') {
+            for adr_id in citations(text) {
+                changes.removed.push(CitedLine {
+                    file: old_file.clone(),
+                    line: old_line,
+                    adr_id,
+                });
+            }
+            old_line += 1;
+        } else if let Some(text) = line.strip_prefix('+') {
+            for adr_id in citations(text) {
+                changes.added.push(CitedLine {
+                    file: new_file.clone(),
+                    line: new_line,
+                    adr_id,
+                });
+            }
+            new_line += 1;
+        }
+    }
+    changes
+}
+
+/// `a/src/x.rs` → `src/x.rs`; `/dev/null` stays as it is.
+fn diff_path(raw: &str) -> String {
+    let raw = raw.trim_end();
+    raw.strip_prefix("a/")
+        .or_else(|| raw.strip_prefix("b/"))
+        .unwrap_or(raw)
+        .to_owned()
+}
+
+/// The first old and new line numbers of a hunk header `-a,b +c,d @@`.
+fn hunk_starts(hunk: &str) -> (usize, usize) {
+    let mut parts = hunk.split_whitespace();
+    let start = |part: Option<&str>, sign: char| {
+        part.and_then(|p| p.strip_prefix(sign))
+            .and_then(|p| p.split(',').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    let old = start(parts.next(), '-');
+    let new = start(parts.next(), '+');
+    (old, new)
+}
+
+/// An ADR ID: `<Author Hash>_ADR_<Number>_<Functional Name>`, or a legacy `<Name>-ADR-<Number>`.
+static ADR_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:[0-9a-f]{8}_ADR_[0-9]+_[a-z0-9-]*[a-z0-9]|[A-Za-z][A-Za-z0-9]*-ADR-[0-9]+)\b")
+        .expect("valid regex")
+});
+
+/// Where a comment starts, in the languages a repository is likely to hold.
+static COMMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"//|#|/\*|<!--|--|;|^\s*\*").expect("valid regex"));
+
+/// The ADR IDs cited in a comment on this line.
+fn citations(line: &str) -> Vec<String> {
+    let Some(start) = COMMENT.find(line) else {
+        return Vec::new();
+    };
+    ADR_ID
+        .find_iter(&line[start.start()..])
+        .map(|m| m.as_str().to_owned())
+        .collect()
+}
+
+fn citation_check(changes: &Changes, records: &BTreeMap<String, AdrDoc>) -> Report {
+    let mut report = Report::default();
+    for added in &changes.added {
+        if !records.contains_key(&added.adr_id) {
+            report.failures.push(Finding {
+                file: added.file.clone(),
+                line: added.line,
+                adr_id: added.adr_id.clone(),
+                message: format!(
+                    "cites {}, which is not a Decision Record of this Project. Cite the ADR ID \
+                     the record has (get_adr finds it); do not invent one.",
+                    added.adr_id
+                ),
+            });
+        }
+    }
+    // Each added Citation can stand in for one removed Citation of the same ADR ID.
+    let mut unused: Vec<&CitedLine> = changes.added.iter().collect();
+    for removed in &changes.removed {
+        let record = records.get(&removed.adr_id);
+        let replaced = unused.iter().position(|added| {
+            added.adr_id == removed.adr_id
+                && (added.file == removed.file
+                    || record.is_some_and(|r| affects(r, &added.file)))
+        });
+        if let Some(i) = replaced {
+            unused.swap_remove(i);
+            continue;
+        }
+        report.failures.push(Finding {
+            file: removed.file.clone(),
+            line: removed.line,
+            adr_id: removed.adr_id.clone(),
+            message: format!(
+                "removes the Citation of {}. Keep it next to the code that implements that \
+                 decision, or move it with that code into a file the record Affects.",
+                removed.adr_id
+            ),
+        });
+    }
+    report
+}
+
+/// Whether `record` governs the repo-relative `file` (same rule as Lookup by Files).
+fn affects(record: &AdrDoc, file: &str) -> bool {
+    record.affects.iter().any(|entry| store::covers(entry, file))
+}
+
+/// The report as JSON: `{ "passed": bool, "failures": [{ file, line, adr_id, message }] }`.
+pub fn render_json(report: &Report) -> String {
+    let value = serde_json::json!({
+        "passed": report.passed(),
+        "failures": report.failures,
+    });
+    format!("{value}\n")
+}
+
+/// Prints `report` for a person or an Agent to act on.
+pub fn render(report: &Report) -> String {
+    let mut out = String::new();
+    for f in &report.failures {
+        out.push_str(&format!("FAIL {}:{} {}: {}\n", f.file, f.line, f.adr_id, f.message));
+    }
+    if report.passed() {
+        out.push_str("Citation Check passed.\n");
+    } else {
+        out.push_str(&format!("Citation Check failed: {} problem(s).\n", report.failures.len()));
+    }
+    out
+}
+
+/// Runs `adrhub check [--base <commit>]` from command-line arguments (after `check`) and
+/// returns the process exit code: 0 passed, 1 failed, 2 could not run.
+pub fn run_from_args(args: impl Iterator<Item = String>) -> i32 {
+    let mut base = None;
+    let mut json = false;
+    let mut args = args;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--base" => match args.next() {
+                Some(commit) => base = Some(commit),
+                None => {
+                    eprintln!("adrhub check: --base needs a commit");
+                    return 2;
+                }
+            },
+            "--json" => json = true,
+            other => {
+                eprintln!("adrhub check: unknown argument `{other}`");
+                return 2;
+            }
+        }
+    }
+    let backend = match crate::Config::from_env() {
+        Ok(config) => config.backend,
+        Err(e) => {
+            eprintln!("adrhub check: {e}");
+            return 2;
+        }
+    };
+    let options = Options {
+        backend,
+        base,
+        git_global_config: None,
+        json,
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("adrhub check: {e}");
+            return 2;
+        }
+    };
+    let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match runtime.block_on(run(&dir, &options)) {
+        Ok(report) => {
+            if options.json {
+                print!("{}", render_json(&report));
+            } else {
+                print!("{}", render(&report));
+            }
+            if report.passed() { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("adrhub check: {e}");
+            2
+        }
+    }
+}

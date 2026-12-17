@@ -128,6 +128,7 @@ dependencies = [
  "futures-util",
  "http",
  "mongodb",
+ "regex",
  "reqwest",
  "rmcp",
  "rusqlite",
@@ -4803,6 +4804,7 @@ version = "0.1.0"
 dependencies = [
  "adrhub-agent",
  "adrhub-app",
+ "adrhub-mcp",
 ]
 
 [[package]]

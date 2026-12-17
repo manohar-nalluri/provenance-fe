@@ -11,11 +11,17 @@ path = "src/lib.rs"
 name = "adrhub-mcp"
 path = "src/main.rs"
 
+# `adrhub check`: the Citation Check, run by the pre-commit hook and Decision Review.
+[[bin]]
+name = "adrhub"
+path = "src/bin/adrhub.rs"
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 futures-util = "0.3"
 http = "1"
 mongodb = "3.10"
+regex = "1"
 rmcp = { version = "3.15", features = ["server", "macros", "transport-streamable-http-server"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 schemars = "1"
