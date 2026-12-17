@@ -1,7 +1,9 @@
 //! Reconciliation before a Project's Initial Upload: the Mac app's Task decides, for each ADR
-//! file still in the repo, whether to import it into the Local DB (as it is, or Superseding a
-//! hub record) or to leave it out. Records are never edited (ADR 0004); importing only ever
-//! creates new ones. Each decision a Task makes is logged with the Agent's reason.
+//! file still in the repo, whether to import it into the Local DB (as it is, Superseding
+//! records there, or Superseded by one) or to leave it out. Imported records keep the status
+//! their file records. Importing only creates records; the one exception to ADR 0004 is that a
+//! record replacing an imported one gains it in `supersedes`, so the chain links both ways.
+//! Each decision a Task makes is logged with the Agent's reason.
 
 use std::path::{Path, PathBuf};
 
@@ -27,8 +29,9 @@ pub const PERMISSION_PROMPT_TOOL: &str = "permission_prompt";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
-    /// Imported as a new record, Superseding the listed hub records (if any).
-    Imported { adr_id: String, supersedes: Vec<String> },
+    /// Imported as a new record in `status`, Superseding the listed records (if any), or
+    /// itself Superseded by a record already in ADR Hub.
+    Imported { adr_id: String, status: String, supersedes: Vec<String>, superseded_by: Option<String> },
     /// Left out of the Local DB; the file stays in the repo.
     NotImported,
 }

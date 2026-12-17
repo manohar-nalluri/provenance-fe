@@ -40,6 +40,8 @@ pub struct AdrFile {
     /// The ADR ID the file declares (`id:` line), or its file name.
     pub id: String,
     pub title: String,
+    /// The status the file records (`Status:` line), if any.
+    pub status: Option<String>,
     /// SHA-256 of the contents, to notice edits.
     pub hash: String,
 }
@@ -97,6 +99,7 @@ fn parse_file(repo: &Path, path: &Path, text: &str) -> AdrFile {
         path: path.strip_prefix(repo).unwrap_or(path).display().to_string(),
         id: field("id").unwrap_or_else(|| stem.clone()),
         title: field("title").or(heading).unwrap_or(stem),
+        status: field("status").map(|s| s.to_lowercase()),
         hash: hex(&Sha256::digest(text.as_bytes())),
     }
 }
@@ -174,7 +177,8 @@ pub fn reconciliation_goal(repo: &Path, files: &[AdrFile], hub: &[HubRecord]) ->
         files.len()
     );
     for f in files {
-        let _ = writeln!(goal, "- {} (ADR ID {}): \"{}\"", f.path, f.id, f.title);
+        let status = f.status.as_deref().unwrap_or("no status given");
+        let _ = writeln!(goal, "- {} (ADR ID {}, {status}): \"{}\"", f.path, f.id, f.title);
     }
     let _ = write!(
         goal,
@@ -199,9 +203,10 @@ pub fn reconciliation_goal(repo: &Path, files: &[AdrFile], hub: &[HubRecord]) ->
         "Decide every ADR file with exactly one of:\n\
          - import it as it is (import_adr_file);\n\
          - import it so it Supersedes the records it replaces (import_adr_file with their ADR IDs in supersedes);\n\
-         - leave it out, e.g. because a record in ADR Hub replaces it (skip_adr_file).\n\
-         Records are never edited, and files are never changed or deleted. Give a reason with every \
-         decision; it goes in the change log.\n\
+         - import it as Superseded by the record in ADR Hub that replaces it (import_adr_file with that record in superseded_by);\n\
+         - leave it out, e.g. because it duplicates a record (skip_adr_file).\n\
+         When importing, pass the status the file records (pending, accepted or rejected; pending if it gives none). \
+         Files are never changed or deleted. Give a reason with every decision; it goes in the change log.\n\
          Ask with AskUserQuestion only when you cannot decide. Put all your doubts in one batch, each with choices.\n\
          When every file is decided, reply with a short summary of what you did.",
     );

@@ -199,10 +199,14 @@ fn adr_files_are_read_from_the_repo_with_their_declared_ids() {
     write(repo.path(), "docs/adr/team/0002-db.md", "# Use Postgres\n\nWe use Postgres.\n");
     write(repo.path(), "docs/adr/notes.txt", "not an ADR");
     let files = adr_files(repo.path()).unwrap();
-    let seen: Vec<(&str, &str, &str)> = files.iter().map(|f| (f.path.as_str(), f.id.as_str(), f.title.as_str())).collect();
+    let seen: Vec<(&str, &str, &str, Option<&str>)> =
+        files.iter().map(|f| (f.path.as_str(), f.id.as_str(), f.title.as_str(), f.status.as_deref())).collect();
     assert_eq!(
         seen,
-        [("docs/adr/0001-api.md", "Sam-ADR-001", "Use REST"), ("docs/adr/team/0002-db.md", "0002-db", "Use Postgres")]
+        [
+            ("docs/adr/0001-api.md", "Sam-ADR-001", "Use REST", Some("accepted")),
+            ("docs/adr/team/0002-db.md", "0002-db", "Use Postgres", None)
+        ]
     );
     assert!(adr_files(tempfile::tempdir().unwrap().path()).unwrap().is_empty(), "no ADR folder, no files");
 }
@@ -222,20 +226,21 @@ fn the_goal_lists_the_files_and_the_same_id_conflicts() {
         vec![record("cd25a617_ADR_1_use-graphql", "Use GraphQL", "accepted"), record("x_ADR_2_logs", "Log as JSON", "pending")];
     let world = World::build(Options { hub, ..Default::default() }, |_| {});
     write(world.repo.path(), "docs/adr/0001-api.md", "id: cd25a617_ADR_1_use-graphql\ntitle: Use REST\n");
-    write(world.repo.path(), "docs/adr/0002-db.md", "id: Sam-ADR-002\ntitle: Use Postgres\n");
+    write(world.repo.path(), "docs/adr/0002-db.md", "Status: Accepted\nid: Sam-ADR-002\ntitle: Use Postgres\n");
     world.reconciliation.start(&world.project()).unwrap();
 
     let goal = world.opening_message();
     let repo = world.project().working_folder.display().to_string();
     assert!(goal.starts_with("Reconcile this Project's ADR files with the records already in ADR Hub"), "{goal}");
     assert!(goal.contains(&format!("Pass repo_path \"{repo}\" to every ADR Hub tool")), "{goal}");
-    assert!(goal.contains("- docs/adr/0002-db.md (ADR ID Sam-ADR-002): \"Use Postgres\""), "{goal}");
+    assert!(goal.contains("- docs/adr/0002-db.md (ADR ID Sam-ADR-002, accepted): \"Use Postgres\""), "{goal}");
+    assert!(goal.contains("- docs/adr/0001-api.md (ADR ID cd25a617_ADR_1_use-graphql, no status given)"), "{goal}");
     assert!(goal.contains("ADR Hub already holds 2 records"), "{goal}");
     assert!(
         goal.contains("- docs/adr/0001-api.md and record cd25a617_ADR_1_use-graphql (\"Use GraphQL\", accepted)"),
         "{goal}"
     );
-    for tool in ["import_adr_file", "skip_adr_file", "list_adrs"] {
+    for tool in ["import_adr_file", "skip_adr_file", "list_adrs", "superseded_by", "pass the status the file records"] {
         assert!(goal.contains(tool), "{tool} missing: {goal}");
     }
 }
@@ -509,9 +514,10 @@ fn adr_args(repo: &Path, name: &str, title: &str, extra: Value) -> Value {
     args
 }
 
-/// The ticket's demo: one ADR file sharing an ADR ID with a record, one contradicting a record
-/// on different Affects, and one with no Conflict, decided by a scripted Agent through the real
-/// ADR Hub tools.
+/// The ticket's demo, with every outcome: a file the hub's record replaces (same ADR ID), a
+/// file that replaces a record (a contradiction on different Affects, settled by a Question),
+/// a file with no Conflict, and a duplicate left out, decided by a scripted Agent through the
+/// real ADR Hub tools.
 #[test]
 fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
     let real = RealHub::start();
@@ -532,10 +538,11 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
         adr_args(&repo, "orders-in-mongo", "Store orders in MongoDB", json!({"affects": ["services/store"]})),
     ));
 
-    // The repo's ADR files.
-    write(&repo, "docs/adr/0001-public-api.md", &format!("id: {graphql}\ntitle: Use REST for the public API\n"));
-    write(&repo, "docs/adr/0002-orders-db.md", "id: Sam-ADR-002\ntitle: Store orders in Postgres\n");
-    write(&repo, "docs/adr/0003-styling.md", "id: Sam-ADR-003\ntitle: Style the web app with Tailwind\n");
+    // The repo's ADR files, from before ADR Hub: already accepted.
+    write(&repo, "docs/adr/0001-public-api.md", &format!("Status: accepted\nid: {graphql}\ntitle: Use REST for the public API\n"));
+    write(&repo, "docs/adr/0002-orders-db.md", "Status: accepted\nid: Sam-ADR-002\ntitle: Store orders in Postgres\n");
+    write(&repo, "docs/adr/0003-styling.md", "Status: accepted\nid: Sam-ADR-003\ntitle: Style the web app with Tailwind\n");
+    write(&repo, "docs/adr/0004-public-api-copy.md", "Status: accepted\nid: Sam-ADR-004\ntitle: Use GraphQL (copy)\n");
 
     let hub: Arc<dyn HubRecords> = Arc::new(LocalDbRecords::connect(&mongo_uri(), real.db.name()).unwrap());
     let options = Options {
@@ -550,21 +557,26 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
     };
     let world = World::build(options, |_| {});
 
-    // First run: the Agent leaves out the same-ID file (the hub's decision stands), imports the
-    // unconflicted one, and asks which database wins.
-    let (driver, r) = (world.driver.clone(), repo.clone());
+    // First run: the hub's GraphQL record replaces our REST file, the copy is left out, the
+    // styling file goes in as it is, and the Agent asks which database wins.
+    let (driver, r, g) = (world.driver.clone(), repo.clone(), graphql.clone());
     world.driver.push_script(FakeScript::new().on_user_message(fixture("task_deferred_question")).with_action(move || {
         let agent = McpClient::for_launch(&driver);
         agent.call("list_adrs", json!({"repo_path": r, "include_rejected": true, "include_superseded": true}));
         agent.call(
+            "import_adr_file",
+            adr_args(&r, "public-api-rest", "Use REST for the public API", json!({
+                "file": "docs/adr/0001-public-api.md", "status": "accepted", "superseded_by": g,
+                "reason": "Same ADR ID as the hub's GraphQL decision, which replaced it", "affects": ["src/api"]})),
+        );
+        agent.call(
             "skip_adr_file",
-            json!({"repo_path": r, "file": "docs/adr/0001-public-api.md",
-                   "reason": "Same ADR ID as the hub's GraphQL decision, which the team already follows"}),
+            json!({"repo_path": r, "file": "docs/adr/0004-public-api-copy.md", "reason": "A copy of the hub's GraphQL record"}),
         );
         agent.call(
             "import_adr_file",
-            adr_args(&r, "style-with-tailwind", "Style the web app with Tailwind",
-                json!({"file": "docs/adr/0003-styling.md", "reason": "No record covers styling", "affects": ["web"]})),
+            adr_args(&r, "style-with-tailwind", "Style the web app with Tailwind", json!({
+                "file": "docs/adr/0003-styling.md", "status": "accepted", "reason": "No record covers styling", "affects": ["web"]})),
         );
     }));
     // Second run, after the Answer: the Postgres file is imported and Supersedes the MongoDB record.
@@ -575,9 +587,9 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
         *out.lock().unwrap() = handoffs_in(&answers);
         McpClient::for_launch(&driver).call(
             "import_adr_file",
-            adr_args(&r, "orders-in-postgres", "Store orders in Postgres",
-                json!({"file": "docs/adr/0002-orders-db.md", "supersedes": [m],
-                       "reason": "The User chose Postgres; it replaces the MongoDB record", "affects": ["src/db"]})),
+            adr_args(&r, "orders-in-postgres", "Store orders in Postgres", json!({
+                "file": "docs/adr/0002-orders-db.md", "status": "accepted", "supersedes": [m],
+                "reason": "The User chose Postgres; it replaces the MongoDB record", "affects": ["src/db"]})),
         );
     }));
 
@@ -588,7 +600,7 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
     assert!(!world.gate.may_upload(&pid()), "held while waiting for Answers");
 
     // A teammate edits the undecided file while the Task waits.
-    write(&repo, "docs/adr/0002-orders-db.md", "id: Sam-ADR-002\ntitle: Store orders in Postgres\nWith read replicas.\n");
+    write(&repo, "docs/adr/0002-orders-db.md", "Status: accepted\nid: Sam-ADR-002\ntitle: Store orders in Postgres\nWith read replicas.\n");
 
     world.agent.answer(&task.id, &batch.questions[0].text, Answer::One("Postgres".into())).unwrap();
     until_state(&task.events, ConversationState::Done);
@@ -597,18 +609,23 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
     assert!(notice.contains("the file docs/adr/0002-orders-db.md was edited"), "{notice}");
     assert!(!notice.contains("0001") && !notice.contains("0003"), "only what changed: {notice}");
 
-    // Outcomes in ADR Hub.
+    // Outcomes in ADR Hub: imported records keep their status, and both chains link both ways.
     let local_db = real.local_db();
     let records = real.runtime.block_on(local_db.records(&repo)).unwrap();
     let by_title = |t: &str| records.iter().find(|r| r.title == t).unwrap_or_else(|| panic!("no record {t}")).clone();
+    let rest = by_title("Use REST for the public API");
     let postgres = by_title("Store orders in Postgres");
-    assert_eq!(records.len(), 4, "two records plus two imports: {records:?}");
-    assert_eq!(by_title("Use GraphQL for the public API").status, "pending", "the hub's decision stands");
+    assert_eq!(records.len(), 5, "two records plus three imports: {records:?}");
+    assert_eq!((rest.status.as_str(), rest.superseded_by.as_deref()), ("superseded", Some(graphql.as_str())));
+    assert_eq!(by_title("Use GraphQL for the public API").status, "pending", "the hub's record stays current");
+    let history = teammate.call("get_adr_history", json!({"repo_path": repo, "id": graphql}));
+    assert!(history.contains(&rest.adr_id), "our REST record is in the GraphQL chain: {history}");
+    assert_eq!(postgres.status, "accepted", "imported in its recorded status");
     assert_eq!(by_title("Store orders in MongoDB").status, "superseded");
     assert_eq!(by_title("Store orders in MongoDB").superseded_by, Some(postgres.adr_id.clone()));
-    assert_eq!(by_title("Style the web app with Tailwind").status, "pending");
-    assert!(records.iter().all(|r| r.title != "Use REST for the public API"), "the same-ID file was left out");
-    for file in ["0001-public-api.md", "0002-orders-db.md", "0003-styling.md"] {
+    assert_eq!(by_title("Style the web app with Tailwind").status, "accepted");
+    assert!(records.iter().all(|r| r.title != "Use GraphQL (copy)"), "the copy was left out");
+    for file in ["0001-public-api.md", "0002-orders-db.md", "0003-styling.md", "0004-public-api-copy.md"] {
         assert!(repo.join("docs/adr").join(file).exists(), "{file} is never touched");
     }
 
@@ -618,15 +635,21 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
     assert_eq!(
         explained,
         [
-            ("docs/adr/0001-public-api.md", "Same ADR ID as the hub's GraphQL decision, which the team already follows"),
+            ("docs/adr/0001-public-api.md", "Same ADR ID as the hub's GraphQL decision, which replaced it"),
+            ("docs/adr/0004-public-api-copy.md", "A copy of the hub's GraphQL record"),
             ("docs/adr/0003-styling.md", "No record covers styling"),
             ("docs/adr/0002-orders-db.md", "The User chose Postgres; it replaces the MongoDB record"),
         ]
     );
-    assert_eq!(log[0].outcome, adrhub_mcp::reconciliation::Outcome::NotImported);
+    use adrhub_mcp::reconciliation::Outcome;
     assert_eq!(
-        log[2].outcome,
-        adrhub_mcp::reconciliation::Outcome::Imported { adr_id: postgres.adr_id, supersedes: vec![mongo] }
+        log[0].outcome,
+        Outcome::Imported { adr_id: rest.adr_id, status: "superseded".into(), supersedes: vec![], superseded_by: Some(graphql) }
+    );
+    assert_eq!(log[1].outcome, Outcome::NotImported);
+    assert_eq!(
+        log[3].outcome,
+        Outcome::Imported { adr_id: postgres.adr_id, status: "accepted".into(), supersedes: vec![mongo], superseded_by: None }
     );
 
     eventually("upload released", || world.gate.may_upload(&pid()));

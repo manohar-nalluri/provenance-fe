@@ -556,7 +556,7 @@ fn a_real_task_imports_an_adr_file_and_its_change_log_names_the_task() {
         "Import the ADR file docs/adr/0001-use-postgres.md into ADR Hub with the adrhub import_adr_file tool: \
          repo_path \"{}\", file \"docs/adr/0001-use-postgres.md\", functional_name \"use-postgres\", title \"Use Postgres\", \
          problem_statement \"We need a database for orders.\", decisions_taken \"Store orders in Postgres.\", \
-         affects [\"src/db\"], concepts [\"Storage\"], reason \"contract test import\". Then reply done.",
+         affects [\"src/db\"], concepts [\"Storage\"], status \"accepted\", reason \"contract test import\". Then reply done.",
         ws.project().display()
     );
     let task = agent.start_task(project, &goal).unwrap();
@@ -577,5 +577,9 @@ fn a_real_task_imports_an_adr_file_and_its_change_log_names_the_task() {
     assert_eq!(log.len(), 1, "{log:?}");
     assert_eq!(log[0].file, "docs/adr/0001-use-postgres.md");
     assert_eq!(log[0].reason, "contract test import");
-    assert!(matches!(&log[0].outcome, adrhub_mcp::reconciliation::Outcome::Imported { adr_id, .. } if adr_id.ends_with("use-postgres")));
+    assert!(
+        matches!(&log[0].outcome, adrhub_mcp::reconciliation::Outcome::Imported { adr_id, status, .. }
+            if adr_id.ends_with("use-postgres") && status == "accepted"),
+        "{:?}", log[0].outcome
+    );
 }

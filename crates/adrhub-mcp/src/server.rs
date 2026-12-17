@@ -406,6 +406,13 @@ pub struct ImportAdrFileArgs {
     /// Why you import it this way, e.g. why it Supersedes a record. Recorded in the
     /// reconciliation change log.
     pub reason: String,
+    /// The status the file records: pending, accepted or rejected. The record keeps it
+    /// (records created outside reconciliation always start pending).
+    pub status: String,
+    /// ADR ID of a record already in ADR Hub that replaces this file's decision. The record is
+    /// then created Superseded by it, and that record lists it in its `supersedes`.
+    #[serde(default)]
+    pub superseded_by: Option<String>,
     /// The record to create from the file, as for create_adr. Put the ADR IDs of the
     /// records it replaces in `supersedes`.
     #[serde(flatten)]
@@ -599,11 +606,13 @@ impl AdrHub {
     }
 
     #[tool(
-        description = "Import one of the repo's ADR files into ADR Hub as a new pending record. \
-        Use during the ADR Hub app's reconciliation before a Project's Initial Upload. Give the file \
-        and the record's content as for create_adr; to have it replace records already in ADR \
-        Hub, list their ADR IDs in `supersedes`. The server mints the ADR ID. The file is left \
-        in place. Give a reason; it is recorded in the reconciliation change log."
+        description = "Import one of the repo's ADR files into ADR Hub as a new record, in the \
+        status the file records. Use during the ADR Hub app's reconciliation before a Project's \
+        Initial Upload. Give the file and the record's content as for create_adr. If it replaces \
+        records already in ADR Hub, list their ADR IDs in `supersedes`; if a record already in \
+        ADR Hub replaces it, name that record in `superseded_by` (it is then created Superseded \
+        and linked into that record's Supersede Chain). The server mints the ADR ID. The file is \
+        left in place. Give a reason; it is recorded in the reconciliation change log."
     )]
     async fn import_adr_file(
         &self,
@@ -756,6 +765,17 @@ impl AdrHub {
         task: Option<String>,
     ) -> Result<String, ToolError> {
         let repo_path = args.record.repo_path.clone();
+        let status = match Status::parse(&args.status) {
+            Some(s @ (Status::Pending | Status::Accepted | Status::Rejected)) => s,
+            _ => {
+                return Err(ToolError::Invalid(format!(
+                    "`status` must be the file's status: pending, accepted or rejected (got `{}`). \
+                     For a decision replaced by a record in ADR Hub, pass that record in `superseded_by`.",
+                    args.status.trim()
+                )));
+            }
+        };
+        let superseded_by = args.superseded_by.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         let new = args.record.validate()?;
         let ctx = self.resolve(repo_path.as_deref(), peer).await?;
         let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
@@ -763,9 +783,15 @@ impl AdrHub {
             .indexes
             .get_or_try_init(|| store::ensure_indexes(self.db()))
             .await?;
-        let adr = store::create_adr(self.db(), ctx.project_id, &ctx.repo.email, &new).await?;
+        let import = store::Import { status, superseded_by };
+        let adr = store::import_adr(self.db(), ctx.project_id, &ctx.repo.email, &new, &import).await?;
         if let Some(task) = task {
-            let outcome = Outcome::Imported { adr_id: adr.adr_id.clone(), supersedes: adr.supersedes.clone() };
+            let outcome = Outcome::Imported {
+                adr_id: adr.adr_id.clone(),
+                status: adr.status.as_str().to_owned(),
+                supersedes: adr.supersedes.clone(),
+                superseded_by: adr.superseded_by.clone(),
+            };
             reconciliation::record(self.db(), &LogEntry {
                 task,
                 project_id: ctx.project_id,
