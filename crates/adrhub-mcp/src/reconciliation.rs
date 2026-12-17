@@ -8,13 +8,14 @@
 use std::path::{Path, PathBuf};
 
 use futures_util::TryStreamExt;
-use mongodb::{
-    Database,
-    bson::{DateTime, doc, oid::ObjectId},
-};
+use mongodb::bson::{DateTime, doc, oid::ObjectId};
 use serde::{Deserialize, Serialize};
 
-use crate::{project, store};
+use crate::{
+    config::Backend,
+    db::{Db, DbError, FileError},
+    project, store,
+};
 
 /// The collection holding every Task's reconciliation decisions.
 pub const RECONCILIATION_LOG: &str = "reconciliation_log";
@@ -50,18 +51,37 @@ pub struct LogEntry {
     pub at: DateTime,
 }
 
-pub(crate) async fn record(db: &Database, entry: &LogEntry) -> Result<(), mongodb::error::Error> {
-    db.collection::<LogEntry>(RECONCILIATION_LOG).insert_one(entry).await.map(|_| ())
+pub(crate) async fn record(db: &Db, entry: &LogEntry) -> Result<(), DbError> {
+    match db {
+        Db::Mongo(db) => {
+            db.collection::<LogEntry>(RECONCILIATION_LOG).insert_one(entry).await?;
+        }
+        Db::File(f) => {
+            f.write(|d| d.insert(RECONCILIATION_LOG, entry))?;
+        }
+    }
+    Ok(())
 }
 
 /// A Task's change log, oldest first.
-pub(crate) async fn entries(db: &Database, task: &str) -> Result<Vec<LogEntry>, mongodb::error::Error> {
-    db.collection::<LogEntry>(RECONCILIATION_LOG)
-        .find(doc! { "task": task })
-        .sort(doc! { "at": 1, "_id": 1 })
-        .await?
-        .try_collect()
-        .await
+pub(crate) async fn entries(db: &Db, task: &str) -> Result<Vec<LogEntry>, DbError> {
+    Ok(match db {
+        Db::Mongo(db) => {
+            db.collection::<LogEntry>(RECONCILIATION_LOG)
+                .find(doc! { "task": task })
+                .sort(doc! { "at": 1, "_id": 1 })
+                .await?
+                .try_collect()
+                .await?
+        }
+        Db::File(f) => {
+            // Insert order breaks ties, as `_id` does in MongoDB.
+            let mut log: Vec<LogEntry> =
+                f.read(|d| d.find::<LogEntry>(RECONCILIATION_LOG, None, "task", task))?;
+            log.sort_by_key(|e| e.at);
+            log
+        }
+    })
 }
 
 /// A record already in the Local DB, as reconciliation needs to see it.
@@ -79,22 +99,31 @@ pub enum LocalDbError {
     Repo(String),
     #[error("Project `{0}` is not linked in ADR Hub yet")]
     NotLinked(String),
+    #[error("`{0}` is not a status (pending, accepted, rejected or superseded)")]
+    UnknownStatus(String),
     #[error("the Local DB could not be reached: {0}")]
-    Db(#[from] mongodb::error::Error),
+    Db(#[from] DbError),
 }
 
-/// Read access to the Local DB for the Mac app's reconciliation (never writes records).
-#[derive(Clone)]
+impl From<FileError> for LocalDbError {
+    fn from(e: FileError) -> Self {
+        LocalDbError::Db(e.into())
+    }
+}
+
+/// The Mac app's access to the Local DB: reconciliation reads records here (never writes
+/// them), and the app links Projects and sets statuses.
+#[derive(Clone, Debug)]
 pub struct LocalDb {
-    db: Database,
+    db: Db,
     git_global_config: Option<PathBuf>,
 }
 
 impl LocalDb {
-    /// Connects lazily, like the server: nothing is contacted until the first call.
-    pub async fn connect(mongo_uri: &str, mongo_db: &str) -> Result<Self, mongodb::error::Error> {
-        let client = mongodb::Client::with_uri_str(mongo_uri).await?;
-        Ok(Self { db: client.database(mongo_db), git_global_config: None })
+    /// Opens the Local DB. The file is created, with every collection of the hub's schema, if it
+    /// doesn't exist yet; a MongoDB server is contacted lazily, on the first call.
+    pub async fn open(backend: &Backend) -> Result<Self, DbError> {
+        Ok(Self { db: Db::open(backend).await?, git_global_config: None })
     }
 
     /// Read git settings from `path` instead of the User's global git config (for tests).
@@ -111,14 +140,7 @@ impl LocalDb {
         let project = store::find_project(&self.db, &repo.identifier)
             .await?
             .ok_or_else(|| LocalDbError::NotLinked(repo.identifier.clone()))?;
-        let docs: Vec<store::AdrDoc> = self
-            .db
-            .collection::<store::AdrDoc>(store::ADRS)
-            .find(doc! { "project_id": project.id })
-            .sort(doc! { "adr_id": 1 })
-            .await?
-            .try_collect()
-            .await?;
+        let docs = store::all_adrs(&self.db, project.id).await?;
         Ok(docs
             .into_iter()
             .map(|d| Record {
@@ -128,6 +150,21 @@ impl LocalDb {
                 superseded_by: d.superseded_by,
             })
             .collect())
+    }
+
+    /// Links the Project `identifier` (normalized git remote), unless it already is.
+    pub async fn link_project(&self, identifier: &str) -> Result<(), LocalDbError> {
+        Ok(store::link_project(&self.db, identifier).await?)
+    }
+
+    /// Sets the status of record `adr_id` of the linked Project `identifier`, as the app does
+    /// once a decision is accepted or rejected. Returns whether the record exists.
+    pub async fn set_status(&self, identifier: &str, adr_id: &str, status: &str) -> Result<bool, LocalDbError> {
+        let status = store::Status::parse(status).ok_or_else(|| LocalDbError::UnknownStatus(status.to_owned()))?;
+        let project = store::find_project(&self.db, identifier)
+            .await?
+            .ok_or_else(|| LocalDbError::NotLinked(identifier.to_owned()))?;
+        Ok(store::set_status(&self.db, project.id, adr_id, status).await?)
     }
 
     /// A Task's change log, oldest first.

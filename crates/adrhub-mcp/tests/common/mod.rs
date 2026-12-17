@@ -1,6 +1,7 @@
 //! Test harness: the real server in-process on an ephemeral localhost port, reached over
-//! Streamable HTTP with the `rmcp` client. Each test gets a uniquely named MongoDB database
-//! (dropped afterwards) and temporary git repos. The only seam is the MCP tool interface;
+//! Streamable HTTP with the `rmcp` client. Each test gets its own Local DB: a temporary file,
+//! or, when `TEST_MONGO_URI` is set, a uniquely named MongoDB database (dropped afterwards);
+//! and temporary git repos. The only seam is the MCP tool interface;
 //! the harness writes to the database only to set up what the Mac app would (linking a Project).
 
 #![allow(dead_code)] // each test binary uses a different subset of the helpers
@@ -11,8 +12,7 @@ use std::{
     process::Command,
 };
 
-use adrhub_mcp::{Config, RunningServer};
-use mongodb::bson::{DateTime, doc};
+use adrhub_mcp::{Backend, Config, RunningServer};
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
     model::{
@@ -25,26 +25,33 @@ use rmcp::{
 use serde_json::Value;
 use tempfile::TempDir;
 
-pub const MONGO_URI: &str = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true";
-
-fn mongo_uri() -> String {
-    std::env::var("TEST_MONGO_URI").unwrap_or_else(|_| MONGO_URI.to_owned())
+/// MongoDB to test against instead of a file, if any.
+fn mongo_uri() -> Option<String> {
+    std::env::var("TEST_MONGO_URI").ok().filter(|v| !v.trim().is_empty())
 }
 
 pub struct TestEnv {
     pub url: String,
-    db_name: String,
-    db: mongodb::Database,
+    backend: Backend,
+    db: adrhub_mcp::LocalDb,
+    /// Projects linked so far, to find a record's Project by.
+    linked: std::sync::Mutex<Vec<String>>,
     server: Option<RunningServer>,
     dirs: Vec<TempDir>,
 }
 
 impl TestEnv {
     pub async fn new() -> Self {
-        let db_name = format!("adrhub_mcp_test_{}", uuid::Uuid::new_v4().simple());
+        let db_dir = TempDir::new().expect("temp dir");
+        let backend = match mongo_uri() {
+            Some(uri) => Backend::Mongo {
+                uri,
+                db: format!("adrhub_mcp_test_{}", uuid::Uuid::new_v4().simple()),
+            },
+            None => Backend::File(db_dir.path().join("local.db")),
+        };
         let config = Config {
-            mongo_uri: mongo_uri(),
-            mongo_db: db_name.clone(),
+            backend: backend.clone(),
             port: 0,
             // Keep the developer's own ~/.gitconfig (and its user.email) out of the tests.
             git_global_config: Some(PathBuf::from("/dev/null")),
@@ -55,15 +62,17 @@ impl TestEnv {
         let server = adrhub_mcp::start(config, listener)
             .await
             .expect("server starts");
-        let client = mongodb::Client::with_uri_str(mongo_uri())
+        let db = adrhub_mcp::LocalDb::open(&backend)
             .await
-            .expect("connect to test Mongo");
+            .expect("open the test Local DB")
+            .with_git_global_config("/dev/null");
         Self {
             url: format!("http://{}/mcp", server.addr()),
-            db: client.database(&db_name),
-            db_name,
+            backend,
+            db,
+            linked: Default::default(),
             server: Some(server),
-            dirs: Vec::new(),
+            dirs: vec![db_dir],
         }
     }
 
@@ -90,29 +99,19 @@ impl TestEnv {
 
     /// Links a Project in the Local DB, as the Mac app does. Setup only.
     pub async fn link_project(&self, identifier: &str) {
-        self.db
-            .collection::<mongodb::bson::Document>("projects")
-            .insert_one(doc! { "identifier": identifier, "created_at": DateTime::now() })
-            .await
-            .expect("link project");
+        self.db.link_project(identifier).await.expect("link project");
+        self.linked.lock().unwrap().push(identifier.to_owned());
     }
 
     /// Sets a Decision Record's status (`accepted` or `rejected`), as the Mac app does after a
     /// merge. Setup only: never use it to verify a result.
     pub async fn set_status(&self, adr_id: &str, status: &str) {
-        let result = self
-            .db
-            .collection::<mongodb::bson::Document>("adrs")
-            .update_one(
-                doc! { "adr_id": adr_id },
-                doc! { "$set": { "status": status, "updated_at": DateTime::now() } },
-            )
-            .await
-            .expect("set status");
-        assert_eq!(
-            result.matched_count, 1,
-            "no record {adr_id} to set status on"
-        );
+        let linked = self.linked.lock().unwrap().clone();
+        let mut found = false;
+        for identifier in &linked {
+            found |= self.db.set_status(identifier, adr_id, status).await.expect("set status");
+        }
+        assert!(found, "no record {adr_id} to set status on");
     }
 
     /// An Agent connection that advertises no MCP roots.
@@ -136,10 +135,7 @@ impl TestEnv {
 
     /// The Mac app's read access to this test's Local DB.
     pub async fn local_db(&self) -> adrhub_mcp::LocalDb {
-        adrhub_mcp::LocalDb::connect(&mongo_uri(), &self.db_name)
-            .await
-            .expect("local db")
-            .with_git_global_config("/dev/null")
+        self.db.clone()
     }
 
     /// An Agent connection whose client advertises these MCP roots (None = no roots capability).
@@ -160,13 +156,14 @@ impl Drop for TestEnv {
         if let Some(server) = self.server.take() {
             server.shutdown();
         }
-        let db_name = self.db_name.clone();
-        // Drop the test database on a separate runtime; Drop can't await.
+        // A file goes with its temp dir; a MongoDB test database is dropped.
+        let Backend::Mongo { uri, db } = self.backend.clone() else { return };
+        // On a separate runtime; Drop can't await.
         let _ = std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("runtime");
             rt.block_on(async {
-                if let Ok(client) = mongodb::Client::with_uri_str(mongo_uri()).await {
-                    let _ = client.database(&db_name).drop().await;
+                if let Ok(client) = mongodb::Client::with_uri_str(&uri).await {
+                    let _ = client.database(&db).drop().await;
                 }
             });
         })

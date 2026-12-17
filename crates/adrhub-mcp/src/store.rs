@@ -1,5 +1,8 @@
 //! Local DB access. Collections and fields follow the hub's schema (provenance-be); `glossary`
 //! uses the shape proposed to the backend developer.
+//!
+//! Every function works on either Local DB (see [`Db`]): a MongoDB server, queried as before,
+//! or the Local DB file, where the same documents are picked by Project and filtered in Rust.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -9,13 +12,16 @@ use std::{
 use futures_util::TryStreamExt;
 use mongodb::{
     ClientSession, Database, IndexModel,
-    bson::{DateTime, Document, doc, oid::ObjectId},
+    bson::{Bson, DateTime, Document, doc, oid::ObjectId},
     error::{ErrorKind, TRANSIENT_TRANSACTION_ERROR, WriteFailure},
     options::{Collation, CollationStrength, IndexOptions},
 };
 use serde::{Deserialize, Serialize};
 
-use crate::ids;
+use crate::{
+    db::{Db, DbError, FileError, file::Docs},
+    ids,
+};
 
 pub const PROJECTS: &str = "projects";
 pub const GLOSSARY: &str = "glossary";
@@ -39,26 +45,51 @@ pub struct ConceptDoc {
     pub updated_at: DateTime,
 }
 
-pub async fn find_project(
-    db: &Database,
-    identifier: &str,
-) -> Result<Option<ProjectDoc>, mongodb::error::Error> {
-    db.collection::<ProjectDoc>(PROJECTS)
-        .find_one(doc! { "identifier": identifier })
-        .await
+pub async fn find_project(db: &Db, identifier: &str) -> Result<Option<ProjectDoc>, DbError> {
+    Ok(match db {
+        Db::Mongo(db) => {
+            db.collection::<ProjectDoc>(PROJECTS)
+                .find_one(doc! { "identifier": identifier })
+                .await?
+        }
+        Db::File(f) => f.read(|d| d.find_one(PROJECTS, None, "identifier", identifier))?,
+    })
+}
+
+/// Links the Project `identifier` in the Local DB (as the Mac app does), unless it already is.
+pub async fn link_project(db: &Db, identifier: &str) -> Result<(), DbError> {
+    match db {
+        Db::Mongo(db) => {
+            db.collection::<Document>(PROJECTS)
+                .update_one(
+                    doc! { "identifier": identifier },
+                    doc! { "$setOnInsert": { "created_at": DateTime::now() } },
+                )
+                .upsert(true)
+                .await?;
+        }
+        Db::File(f) => f.write(|d| {
+            if d.find_one::<Document>(PROJECTS, None, "identifier", identifier)?.is_none() {
+                d.insert(PROJECTS, &doc! { "identifier": identifier, "created_at": DateTime::now() })?;
+            }
+            Ok::<_, FileError>(())
+        })?,
+    }
+    Ok(())
 }
 
 /// The Project's Concepts, sorted by name.
-pub async fn concepts(
-    db: &Database,
-    project_id: ObjectId,
-) -> Result<Vec<ConceptDoc>, mongodb::error::Error> {
-    let mut concepts: Vec<ConceptDoc> = db
-        .collection::<ConceptDoc>(GLOSSARY)
-        .find(doc! { "project_id": project_id })
-        .await?
-        .try_collect()
-        .await?;
+pub async fn concepts(db: &Db, project_id: ObjectId) -> Result<Vec<ConceptDoc>, DbError> {
+    let mut concepts: Vec<ConceptDoc> = match db {
+        Db::Mongo(db) => {
+            db.collection::<ConceptDoc>(GLOSSARY)
+                .find(doc! { "project_id": project_id })
+                .await?
+                .try_collect()
+                .await?
+        }
+        Db::File(f) => f.read(|d| d.all(GLOSSARY, Some(project_id)))?,
+    };
     concepts.sort_by_key(|c| c.concept.to_lowercase());
     Ok(concepts)
 }
@@ -126,8 +157,9 @@ pub struct AdrDoc {
 }
 
 /// Creates the indexes the server relies on. Idempotent. An index the backend already made
-/// with other options is left as it is.
-pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
+/// with other options is left as it is. The Local DB file has them from the moment it exists.
+pub async fn ensure_indexes(db: &Db) -> Result<(), DbError> {
+    let Db::Mongo(db) = db else { return Ok(()) };
     let unique = || IndexOptions::builder().unique(true);
     let indexes = [
         (
@@ -171,20 +203,71 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> 
             Err(e) if matches!(command_code(&e), Some(85 | 86)) => {
                 tracing::warn!("keeping the existing index on {collection}: {e}");
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(())
 }
 
 pub async fn find_adr(
-    db: &Database,
+    db: &Db,
     project_id: ObjectId,
     adr_id: &str,
-) -> Result<Option<AdrDoc>, mongodb::error::Error> {
-    db.collection::<AdrDoc>(ADRS)
-        .find_one(doc! { "project_id": project_id, "adr_id": adr_id })
-        .await
+) -> Result<Option<AdrDoc>, DbError> {
+    Ok(match db {
+        Db::Mongo(db) => {
+            db.collection::<AdrDoc>(ADRS)
+                .find_one(doc! { "project_id": project_id, "adr_id": adr_id })
+                .await?
+        }
+        Db::File(f) => f.read(|d| d.find_one(ADRS, Some(project_id), "adr_id", adr_id))?,
+    })
+}
+
+/// Sets a Decision Record's status, as the Mac app does once a decision is accepted or
+/// rejected. Returns whether the record exists.
+pub async fn set_status(
+    db: &Db,
+    project_id: ObjectId,
+    adr_id: &str,
+    status: Status,
+) -> Result<bool, DbError> {
+    let now = DateTime::now();
+    Ok(match db {
+        Db::Mongo(db) => {
+            db.collection::<Document>(ADRS)
+                .update_one(
+                    doc! { "project_id": project_id, "adr_id": adr_id },
+                    doc! { "$set": { "status": status.as_str(), "updated_at": now } },
+                )
+                .await?
+                .matched_count
+                == 1
+        }
+        Db::File(f) => f.write(|d| {
+            d.update(ADRS, Some(project_id), "adr_id", adr_id, |doc| {
+                doc.insert("status", status.as_str());
+                doc.insert("updated_at", now);
+            })
+        })?,
+    })
+}
+
+/// Every Decision Record of the Project, any status, ordered by ADR ID.
+pub async fn all_adrs(db: &Db, project_id: ObjectId) -> Result<Vec<AdrDoc>, DbError> {
+    let mut adrs: Vec<AdrDoc> = match db {
+        Db::Mongo(db) => {
+            db.collection::<AdrDoc>(ADRS)
+                .find(doc! { "project_id": project_id })
+                .sort(doc! { "adr_id": 1 })
+                .await?
+                .try_collect()
+                .await?
+        }
+        Db::File(f) => f.read(|d| d.all(ADRS, Some(project_id)))?,
+    };
+    adrs.sort_by(|a, b| a.adr_id.cmp(&b.adr_id));
+    Ok(adrs)
 }
 
 /// The statuses a lookup returns: Default Results (Pending, Accepted), widened by the flags.
@@ -199,23 +282,41 @@ pub fn result_statuses(include_rejected: bool, include_superseded: bool) -> Vec<
     statuses
 }
 
+/// The Project's Decision Records with one of `statuses`, oldest first.
+async fn adrs_with_status(
+    db: &Db,
+    project_id: ObjectId,
+    statuses: &[Status],
+) -> Result<Vec<AdrDoc>, DbError> {
+    Ok(match db {
+        Db::Mongo(db) => {
+            let statuses: Vec<&str> = statuses.iter().map(|s| s.as_str()).collect();
+            db.collection::<AdrDoc>(ADRS)
+                .find(doc! { "project_id": project_id, "status": { "$in": statuses } })
+                .sort(doc! { "created_at": 1, "adr_id": 1 })
+                .await?
+                .try_collect()
+                .await?
+        }
+        Db::File(f) => {
+            let mut adrs: Vec<AdrDoc> = f.read(|d| d.all(ADRS, Some(project_id)))?;
+            adrs.retain(|a| statuses.contains(&a.status));
+            adrs.sort_by(|a, b| (a.created_at, &a.adr_id).cmp(&(b.created_at, &b.adr_id)));
+            adrs
+        }
+    })
+}
+
 /// The Project's Decision Records with one of `statuses`, tagged with `concept` (compared as
 /// `concept_key`), oldest first.
 pub async fn adrs_by_concept(
-    db: &Database,
+    db: &Db,
     project_id: ObjectId,
     concept: &str,
     statuses: &[Status],
-) -> Result<Vec<AdrDoc>, mongodb::error::Error> {
+) -> Result<Vec<AdrDoc>, DbError> {
     let key = concept_key(concept);
-    let statuses: Vec<&str> = statuses.iter().map(|s| s.as_str()).collect();
-    let all: Vec<AdrDoc> = db
-        .collection::<AdrDoc>(ADRS)
-        .find(doc! { "project_id": project_id, "status": { "$in": statuses } })
-        .sort(doc! { "created_at": 1, "adr_id": 1 })
-        .await?
-        .try_collect()
-        .await?;
+    let all = adrs_with_status(db, project_id, statuses).await?;
     Ok(all
         .into_iter()
         .filter(|a| a.concepts.iter().any(|c| concept_key(c) == key))
@@ -225,19 +326,12 @@ pub async fn adrs_by_concept(
 /// The Project's Decision Records with one of `statuses` whose Affects cover any of `paths`
 /// (repo-relative), each once, oldest first.
 pub async fn adrs_for_files(
-    db: &Database,
+    db: &Db,
     project_id: ObjectId,
     paths: &[String],
     statuses: &[Status],
-) -> Result<Vec<AdrDoc>, mongodb::error::Error> {
-    let statuses: Vec<&str> = statuses.iter().map(|s| s.as_str()).collect();
-    let all: Vec<AdrDoc> = db
-        .collection::<AdrDoc>(ADRS)
-        .find(doc! { "project_id": project_id, "status": { "$in": statuses } })
-        .sort(doc! { "created_at": 1, "adr_id": 1 })
-        .await?
-        .try_collect()
-        .await?;
+) -> Result<Vec<AdrDoc>, DbError> {
+    let all = adrs_with_status(db, project_id, statuses).await?;
     Ok(all
         .into_iter()
         .filter(|a| {
@@ -264,10 +358,35 @@ pub struct ListFilter {
 /// The Project's Decision Records matching `filter`, newest first, at most `filter.limit` of
 /// them, and how many matched in total.
 pub async fn list_adrs(
-    db: &Database,
+    db: &Db,
     project_id: ObjectId,
     filter: &ListFilter,
-) -> Result<(Vec<AdrDoc>, usize), mongodb::error::Error> {
+) -> Result<(Vec<AdrDoc>, usize), DbError> {
+    let db = match db {
+        Db::Mongo(db) => db,
+        Db::File(f) => {
+            let mut adrs: Vec<AdrDoc> = f.read(|d| d.all(ADRS, Some(project_id)))?;
+            let author = filter.author.as_deref().map(|e| e.trim().to_lowercase());
+            let query = filter.query.as_deref().map(str::to_lowercase);
+            let concept = filter.concept.as_deref().map(concept_key);
+            adrs.retain(|a| {
+                filter.statuses.contains(&a.status)
+                    && author.as_ref().is_none_or(|e| a.created_by.to_lowercase() == *e)
+                    && query.as_ref().is_none_or(|q| {
+                        [&a.title, &a.problem_statement, &a.decisions_taken]
+                            .iter()
+                            .any(|field| field.to_lowercase().contains(q.as_str()))
+                    })
+                    && concept
+                        .as_ref()
+                        .is_none_or(|k| a.concepts.iter().any(|c| concept_key(c) == *k))
+            });
+            adrs.sort_by(|a, b| (b.created_at, &b.adr_id).cmp(&(a.created_at, &a.adr_id)));
+            let total = adrs.len();
+            adrs.truncate(filter.limit);
+            return Ok((adrs, total));
+        }
+    };
     let statuses: Vec<&str> = filter.statuses.iter().map(|s| s.as_str()).collect();
     let mut query = doc! { "project_id": project_id, "status": { "$in": statuses } };
     if let Some(email) = &filter.author {
@@ -338,7 +457,7 @@ pub struct NewAdr {
 #[derive(Debug, thiserror::Error)]
 pub enum CreateError {
     #[error(transparent)]
-    Db(#[from] mongodb::error::Error),
+    Db(#[from] DbError),
     #[error("gave up after {0} attempts")]
     Contention(u32),
     /// A record named in `supersedes` does not exist in the Project.
@@ -367,10 +486,22 @@ impl From<TxError> for CreateError {
     }
 }
 
+impl From<mongodb::error::Error> for CreateError {
+    fn from(e: mongodb::error::Error) -> Self {
+        CreateError::Db(e.into())
+    }
+}
+
+impl From<FileError> for CreateError {
+    fn from(e: FileError) -> Self {
+        CreateError::Db(e.into())
+    }
+}
+
 /// What can go wrong inside the create transaction; anything aborts it.
 #[derive(Debug)]
 enum TxError {
-    Db(mongodb::error::Error),
+    Db(DbError),
     TargetMissing(String),
     TargetSuperseded { id: String, by: String },
     SpecMissing(String),
@@ -379,7 +510,13 @@ enum TxError {
 
 impl From<mongodb::error::Error> for TxError {
     fn from(e: mongodb::error::Error) -> Self {
-        TxError::Db(e)
+        TxError::Db(e.into())
+    }
+}
+
+impl From<FileError> for TxError {
+    fn from(e: FileError) -> Self {
+        TxError::Db(e.into())
     }
 }
 
@@ -391,7 +528,7 @@ const CREATE_ATTEMPTS: u32 = 10;
 /// failure leaves the Local DB unchanged. A transaction that collides with a concurrent create
 /// (same ADR ID, Concept or target) is retried with a recomputed ID.
 pub async fn create_adr(
-    db: &Database,
+    db: &Db,
     project_id: ObjectId,
     email: &str,
     new: &NewAdr,
@@ -414,7 +551,7 @@ pub struct Import {
 /// is created Superseded by it and that record lists it in `supersedes`, so the Supersede
 /// Chain links both ways (the reconciliation exception to ADR 0004: only that link is added).
 pub async fn import_adr(
-    db: &Database,
+    db: &Db,
     project_id: ObjectId,
     email: &str,
     new: &NewAdr,
@@ -424,12 +561,19 @@ pub async fn import_adr(
 }
 
 async fn create_in_transaction(
-    db: &Database,
+    db: &Db,
     project_id: ObjectId,
     email: &str,
     new: &NewAdr,
     import: Option<&Import>,
 ) -> Result<AdrDoc, CreateError> {
+    let db = match db {
+        Db::Mongo(db) => db,
+        // Writers to the file take turns, so nothing can collide: one attempt is enough.
+        Db::File(f) => {
+            return Ok(f.write(|d| file_insert_adr(d, project_id, email, new, import))?);
+        }
+    };
     for attempt in 0..CREATE_ATTEMPTS {
         let mut session = db.client().start_session().await?;
         session.start_transaction().await?;
@@ -446,7 +590,7 @@ async fn create_in_transaction(
         };
         match outcome {
             Ok(adr) => return Ok(adr),
-            Err(TxError::Db(e)) if is_collision(&e) => {
+            Err(TxError::Db(DbError::Mongo(e))) if is_collision(&e) => {
                 tracing::debug!(attempt, "create_adr collided, retrying: {e}");
                 tokio::time::sleep(Duration::from_millis(5 * u64::from(attempt + 1))).await;
             }
@@ -479,14 +623,7 @@ async fn insert_adr(
             .session(&mut *session)
             .await?
             .ok_or_else(|| TxError::TargetMissing(target.clone()))?;
-        if found.status == Status::Superseded || found.superseded_by.is_some() {
-            return Err(TxError::TargetSuperseded {
-                id: target.clone(),
-                by: found
-                    .superseded_by
-                    .unwrap_or_else(|| "an unknown record".to_owned()),
-            });
-        }
+        check_target(target, found)?;
     }
 
     let replacer = import.and_then(|i| i.superseded_by.clone());
@@ -509,39 +646,11 @@ async fn insert_adr(
         .stream(&mut *session)
         .try_collect()
         .await?;
-    let number = mine
-        .iter()
-        .filter_map(|a| ids::number(&a.adr_id, &prefix))
-        .max()
-        .unwrap_or(0)
-        + 1;
+    let number = next_number(mine.iter().map(|a| a.adr_id.as_str()), &prefix);
 
     let concepts = ensure_concepts(db, session, project_id, email, &new.concepts).await?;
     let now = DateTime::now();
-    let adr = AdrDoc {
-        project_id,
-        adr_id: ids::mint(&prefix, number, &new.functional_name),
-        status: match import {
-            None => Status::Pending,
-            Some(_) if replacer.is_some() => Status::Superseded,
-            Some(i) => i.status,
-        },
-        title: new.title.clone(),
-        problem_statement: new.problem_statement.clone(),
-        decisions_taken: new.decisions_taken.clone(),
-        alternate_decisions: new.alternate_decisions.clone(),
-        consequences: new.consequences.clone(),
-        affects: new.affects.clone(),
-        concepts,
-        rules: new.rules.clone(),
-        spec: new.spec.clone(),
-        supersedes: new.supersedes.clone(),
-        superseded_by: replacer.clone(),
-        created_by: email.to_owned(),
-        updated_by: email.to_owned(),
-        created_at: now,
-        updated_at: now,
-    };
+    let adr = new_adr_doc(project_id, email, new, import, ids::mint(&prefix, number, &new.functional_name), concepts, now);
     adrs.insert_one(&adr).session(&mut *session).await?;
 
     if let Some(replacer) = &replacer {
@@ -581,6 +690,130 @@ async fn insert_adr(
     Ok(adr)
 }
 
+/// [`insert_adr`] against the Local DB file, inside one write transaction.
+fn file_insert_adr(
+    d: &Docs<'_>,
+    project_id: ObjectId,
+    email: &str,
+    new: &NewAdr,
+    import: Option<&Import>,
+) -> Result<AdrDoc, TxError> {
+    // Check the cited Spec and every target before writing anything.
+    if let Some(spec) = &new.spec {
+        d.find_one::<Document>(SPECS, Some(project_id), "spec_id", spec)?
+            .ok_or_else(|| TxError::SpecMissing(spec.clone()))?;
+    }
+    for target in &new.supersedes {
+        let found = d
+            .find_one::<AdrDoc>(ADRS, Some(project_id), "adr_id", target)?
+            .ok_or_else(|| TxError::TargetMissing(target.clone()))?;
+        check_target(target, found)?;
+    }
+
+    let replacer = import.and_then(|i| i.superseded_by.clone());
+    if let Some(replacer) = &replacer {
+        d.find_one::<Document>(ADRS, Some(project_id), "adr_id", replacer)?
+            .ok_or_else(|| TxError::ReplacerMissing(replacer.clone()))?;
+    }
+
+    let prefix = ids::prefix(&ids::author_hash(email), ids::Kind::Adr);
+    let all: Vec<AdrDoc> = d.all(ADRS, Some(project_id))?;
+    let number = next_number(all.iter().map(|a| a.adr_id.as_str()), &prefix);
+
+    let mut known: Vec<ConceptDoc> = d.all(GLOSSARY, Some(project_id))?;
+    let (concepts, added) = resolve_concepts(&mut known, project_id, email, &new.concepts);
+    for concept in &added {
+        d.insert(GLOSSARY, concept)?;
+    }
+    let now = DateTime::now();
+    let adr = new_adr_doc(project_id, email, new, import, ids::mint(&prefix, number, &new.functional_name), concepts, now);
+    d.insert(ADRS, &adr)?;
+
+    if let Some(replacer) = &replacer {
+        d.update(ADRS, Some(project_id), "adr_id", replacer, |doc| {
+            push(doc, "supersedes", &adr.adr_id);
+            doc.insert("updated_by", email);
+            doc.insert("updated_at", now);
+        })?;
+    }
+    for target in &new.supersedes {
+        let updated = d.update(ADRS, Some(project_id), "adr_id", target, |doc| {
+            doc.insert("status", Status::Superseded.as_str());
+            doc.insert("superseded_by", &adr.adr_id);
+            doc.insert("updated_by", email);
+            doc.insert("updated_at", now);
+        })?;
+        if !updated {
+            return Err(TxError::TargetMissing(target.clone()));
+        }
+    }
+    Ok(adr)
+}
+
+/// A Supersede target must not already be Superseded.
+fn check_target(target: &str, found: AdrDoc) -> Result<(), TxError> {
+    if found.status == Status::Superseded || found.superseded_by.is_some() {
+        return Err(TxError::TargetSuperseded {
+            id: target.to_owned(),
+            by: found
+                .superseded_by
+                .unwrap_or_else(|| "an unknown record".to_owned()),
+        });
+    }
+    Ok(())
+}
+
+/// The Number after the highest one among `ids` that start with `prefix`.
+fn next_number<'a>(ids: impl Iterator<Item = &'a str>, prefix: &str) -> u32 {
+    ids.filter_map(|id| ids::number(id, prefix)).max().unwrap_or(0) + 1
+}
+
+fn new_adr_doc(
+    project_id: ObjectId,
+    email: &str,
+    new: &NewAdr,
+    import: Option<&Import>,
+    adr_id: String,
+    concepts: Vec<String>,
+    now: DateTime,
+) -> AdrDoc {
+    let replacer = import.and_then(|i| i.superseded_by.clone());
+    AdrDoc {
+        project_id,
+        adr_id,
+        status: match import {
+            None => Status::Pending,
+            Some(_) if replacer.is_some() => Status::Superseded,
+            Some(i) => i.status,
+        },
+        title: new.title.clone(),
+        problem_statement: new.problem_statement.clone(),
+        decisions_taken: new.decisions_taken.clone(),
+        alternate_decisions: new.alternate_decisions.clone(),
+        consequences: new.consequences.clone(),
+        affects: new.affects.clone(),
+        concepts,
+        rules: new.rules.clone(),
+        spec: new.spec.clone(),
+        supersedes: new.supersedes.clone(),
+        superseded_by: replacer,
+        created_by: email.to_owned(),
+        updated_by: email.to_owned(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// Appends `value` to the array `field` of `doc`, creating it if needed (Mongo's `$push`).
+fn push(doc: &mut Document, field: &str, value: &str) {
+    match doc.get_array_mut(field) {
+        Ok(array) => array.push(Bson::String(value.to_owned())),
+        Err(_) => {
+            doc.insert(field, vec![value.to_owned()]);
+        }
+    }
+}
+
 pub const SPECS: &str = "specs";
 
 /// A Spec as stored in `specs` (the shape proposed to the backend developer).
@@ -605,23 +838,43 @@ pub struct NewSpec {
 }
 
 pub async fn find_spec(
-    db: &Database,
+    db: &Db,
     project_id: ObjectId,
     spec_id: &str,
-) -> Result<Option<SpecDoc>, mongodb::error::Error> {
-    db.collection::<SpecDoc>(SPECS)
-        .find_one(doc! { "project_id": project_id, "spec_id": spec_id })
-        .await
+) -> Result<Option<SpecDoc>, DbError> {
+    Ok(match db {
+        Db::Mongo(db) => {
+            db.collection::<SpecDoc>(SPECS)
+                .find_one(doc! { "project_id": project_id, "spec_id": spec_id })
+                .await?
+        }
+        Db::File(f) => f.read(|d| d.find_one(SPECS, Some(project_id), "spec_id", spec_id))?,
+    })
 }
 
 /// The Project's Specs whose title or content contains `query` (literally, ignoring case),
 /// newest first, at most `limit` of them, and how many matched in total.
 pub async fn list_specs(
-    db: &Database,
+    db: &Db,
     project_id: ObjectId,
     query: Option<&str>,
     limit: usize,
-) -> Result<(Vec<SpecDoc>, usize), mongodb::error::Error> {
+) -> Result<(Vec<SpecDoc>, usize), DbError> {
+    let db = match db {
+        Db::Mongo(db) => db,
+        Db::File(f) => {
+            let mut specs: Vec<SpecDoc> = f.read(|d| d.all(SPECS, Some(project_id)))?;
+            if let Some(q) = query.map(str::to_lowercase) {
+                specs.retain(|s| {
+                    s.title.to_lowercase().contains(&q) || s.content.to_lowercase().contains(&q)
+                });
+            }
+            specs.sort_by(|a, b| (b.created_at, &b.spec_id).cmp(&(a.created_at, &a.spec_id)));
+            let total = specs.len();
+            specs.truncate(limit);
+            return Ok((specs, total));
+        }
+    };
     let mut filter = doc! { "project_id": project_id };
     if let Some(text) = query {
         let pattern = doc! { "$regex": regex_escape(text), "$options": "i" };
@@ -648,27 +901,15 @@ pub async fn list_specs(
 /// Mints the next Spec ID for `email` (a counter separate from ADRs) and inserts the Spec. The
 /// unique index on (Project, Spec ID) catches a concurrent create; the ID is then recomputed.
 pub async fn create_spec(
-    db: &Database,
+    db: &Db,
     project_id: ObjectId,
     email: &str,
     new: &NewSpec,
 ) -> Result<SpecDoc, CreateError> {
-    let specs = db.collection::<SpecDoc>(SPECS);
     let prefix = ids::prefix(&ids::author_hash(email), ids::Kind::Spec);
-    for attempt in 0..CREATE_ATTEMPTS {
-        let filter = doc! {
-            "project_id": project_id,
-            "spec_id": { "$regex": format!("^{}", regex_escape(&prefix)) },
-        };
-        let mine: Vec<SpecDoc> = specs.find(filter).await?.try_collect().await?;
-        let number = mine
-            .iter()
-            .filter_map(|s| ids::number(&s.spec_id, &prefix))
-            .max()
-            .unwrap_or(0)
-            + 1;
+    let spec_with = |number: u32| {
         let now = DateTime::now();
-        let spec = SpecDoc {
+        SpecDoc {
             project_id,
             spec_id: ids::mint(&prefix, number, &new.functional_name),
             title: new.title.clone(),
@@ -676,7 +917,28 @@ pub async fn create_spec(
             created_by: email.to_owned(),
             created_at: now,
             updated_at: now,
+        }
+    };
+    let db = match db {
+        Db::Mongo(db) => db,
+        // Writers to the file take turns, so the minted number can't be taken meanwhile.
+        Db::File(f) => {
+            return f.write(|d| {
+                let all: Vec<SpecDoc> = d.all(SPECS, Some(project_id))?;
+                let spec = spec_with(next_number(all.iter().map(|s| s.spec_id.as_str()), &prefix));
+                d.insert(SPECS, &spec)?;
+                Ok(spec)
+            });
+        }
+    };
+    let specs = db.collection::<SpecDoc>(SPECS);
+    for attempt in 0..CREATE_ATTEMPTS {
+        let filter = doc! {
+            "project_id": project_id,
+            "spec_id": { "$regex": format!("^{}", regex_escape(&prefix)) },
         };
+        let mine: Vec<SpecDoc> = specs.find(filter).await?.try_collect().await?;
+        let spec = spec_with(next_number(mine.iter().map(|s| s.spec_id.as_str()), &prefix));
         match specs.insert_one(&spec).await {
             Ok(_) => return Ok(spec),
             Err(e) if is_collision(&e) => {
@@ -694,10 +956,10 @@ const MAX_CHAIN: usize = 1000;
 
 /// Follows `superseded_by` from `start` to the last record that exists, stopping at a cycle.
 pub async fn latest_in_chain(
-    db: &Database,
+    db: &Db,
     project_id: ObjectId,
     start: AdrDoc,
-) -> Result<AdrDoc, mongodb::error::Error> {
+) -> Result<AdrDoc, DbError> {
     let mut seen = HashSet::from([start.adr_id.clone()]);
     let mut current = start;
     while let Some(next_id) = current.superseded_by.clone() {
@@ -724,10 +986,10 @@ pub struct ChainNode {
 
 /// The tree of everything `tip` Supersedes, directly or not. Each record appears once.
 pub async fn supersede_tree(
-    db: &Database,
+    db: &Db,
     project_id: ObjectId,
     tip: AdrDoc,
-) -> Result<ChainNode, mongodb::error::Error> {
+) -> Result<ChainNode, DbError> {
     // Fetch every record reachable through `supersedes`, breadth first.
     let tip_id = tip.adr_id.clone();
     let mut fetched: HashMap<String, Option<AdrDoc>> = HashMap::new();
@@ -789,10 +1051,25 @@ async fn ensure_concepts(
         .stream(&mut *session)
         .try_collect()
         .await?;
+    let (resolved, added) = resolve_concepts(&mut known, project_id, email, requested);
+    for concept in &added {
+        glossary.insert_one(concept).session(&mut *session).await?;
+    }
+    Ok(resolved)
+}
 
+/// The glossary names `requested` resolve to against `known` (deduplicated), and the Concepts
+/// to add for names that resolve to nothing (also added to `known`).
+fn resolve_concepts(
+    known: &mut Vec<ConceptDoc>,
+    project_id: ObjectId,
+    email: &str,
+    requested: &[String],
+) -> (Vec<String>, Vec<ConceptDoc>) {
     let mut resolved: Vec<String> = Vec::new();
+    let mut added: Vec<ConceptDoc> = Vec::new();
     for name in requested {
-        let canonical = match find_concept(&known, name) {
+        let canonical = match find_concept(known, name) {
             Some(c) => c.concept.clone(),
             None => {
                 let now = DateTime::now();
@@ -804,9 +1081,9 @@ async fn ensure_concepts(
                     created_at: now,
                     updated_at: now,
                 };
-                glossary.insert_one(&concept).session(&mut *session).await?;
                 let name = concept.concept.clone();
-                known.push(concept);
+                known.push(concept.clone());
+                added.push(concept);
                 name
             }
         };
@@ -814,26 +1091,40 @@ async fn ensure_concepts(
             resolved.push(canonical);
         }
     }
-    Ok(resolved)
+    (resolved, added)
 }
 
 /// Appends `aliases` (tidied) to the Concept named exactly `concept`.
 pub async fn add_aliases(
-    db: &Database,
+    db: &Db,
     project_id: ObjectId,
     concept: &str,
     aliases: &[String],
-) -> Result<(), mongodb::error::Error> {
+) -> Result<(), DbError> {
     let aliases: Vec<String> = aliases.iter().map(|a| tidy_concept(a)).collect();
-    db.collection::<ConceptDoc>(GLOSSARY)
-        .update_one(
-            doc! { "project_id": project_id, "concept": concept },
-            doc! {
-                "$push": { "aliases": { "$each": aliases } },
-                "$set": { "updated_at": DateTime::now() },
-            },
-        )
-        .await?;
+    match db {
+        Db::Mongo(db) => {
+            db.collection::<ConceptDoc>(GLOSSARY)
+                .update_one(
+                    doc! { "project_id": project_id, "concept": concept },
+                    doc! {
+                        "$push": { "aliases": { "$each": aliases } },
+                        "$set": { "updated_at": DateTime::now() },
+                    },
+                )
+                .await?;
+        }
+        Db::File(f) => {
+            f.write(|d| {
+                d.update(GLOSSARY, Some(project_id), "concept", concept, |doc| {
+                    for alias in &aliases {
+                        push(doc, "aliases", alias);
+                    }
+                    doc.insert("updated_at", DateTime::now());
+                })
+            })?;
+        }
+    }
     Ok(())
 }
 

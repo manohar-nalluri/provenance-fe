@@ -2,7 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use mongodb::{Database, bson::oid::ObjectId};
+use mongodb::bson::oid::ObjectId;
 use rmcp::{
     ErrorData, Peer, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -18,6 +18,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::{
+    db::Db,
     error::{ToolError, respond},
     guidance::{INSTRUCTIONS, Topic},
     ids,
@@ -29,7 +30,7 @@ use crate::{
 
 /// Shared by every connection.
 pub(crate) struct Shared {
-    pub db: Database,
+    pub db: Db,
     pub git_global_config: Option<PathBuf>,
     /// Set once the indexes writes rely on exist; retried on the next write if creating them failed.
     pub indexes: tokio::sync::OnceCell<()>,
@@ -65,7 +66,7 @@ impl AdrHub {
         }
     }
 
-    fn db(&self) -> &Database {
+    fn db(&self) -> &Db {
         &self.shared.db
     }
 

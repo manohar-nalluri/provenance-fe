@@ -15,10 +15,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, config.port))).await?;
-    let db = config.mongo_db.clone();
+    let db = config.backend.to_string();
     let server = adrhub_mcp::start(config, listener).await?;
     tracing::info!(
-        "ADR Hub MCP server on http://{}/mcp (db {db})",
+        "ADR Hub MCP server on http://{}/mcp (Local DB: {db})",
         server.addr()
     );
 
