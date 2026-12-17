@@ -6,7 +6,12 @@ use mongodb::{Database, bson::oid::ObjectId};
 use rmcp::{
     ErrorData, Peer, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolResult, ServerCapabilities, ServerConfig},
+    model::{
+        CallToolResult, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+        ListPromptsResult, PaginatedRequestParams, Prompt, PromptMessage, Role, ServerCapabilities,
+        ServerConfig,
+    },
+    service::RequestContext,
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
@@ -14,11 +19,11 @@ use serde::Deserialize;
 
 use crate::{
     error::{ToolError, respond},
-    guidance::INSTRUCTIONS,
+    guidance::{INSTRUCTIONS, Topic},
     ids,
     project::{self, RepoInfo},
     render,
-    store::{self, NewAdr, Status},
+    store::{self, NewAdr, NewSpec, Status},
 };
 
 /// Shared by every connection.
@@ -238,21 +243,8 @@ pub struct CreateAdrArgs {
 impl CreateAdrArgs {
     /// Checks and tidies the input; errors name the field to fix.
     fn validate(self) -> Result<NewAdr, ToolError> {
-        let functional_name = ids::functional_name(&self.functional_name).ok_or_else(|| {
-            ToolError::Invalid(
-                "`functional_name` has no letters or digits. Give a short name for what the \
-                 decision is about, e.g. \"round-tax-per-line\"."
-                    .to_owned(),
-            )
-        })?;
-        let required = |field: &str, value: String| {
-            let value = value.trim().to_owned();
-            if value.is_empty() {
-                Err(ToolError::Invalid(format!("`{field}` must not be blank.")))
-            } else {
-                Ok(value)
-            }
-        };
+        let functional_name =
+            functional_name(&self.functional_name, "decision", "round-tax-per-line")?;
         let non_empty = |field: &str, what: &str, values: Vec<String>| {
             let values = tidy_list(values);
             if values.is_empty() {
@@ -286,6 +278,86 @@ impl CreateAdrArgs {
             supersedes: tidy_list(self.supersedes),
         })
     }
+}
+
+/// The normalised Functional Name, or an error with an example for this kind of record.
+fn functional_name(raw: &str, what: &str, example: &str) -> Result<String, ToolError> {
+    ids::functional_name(raw).ok_or_else(|| {
+        ToolError::Invalid(format!(
+            "`functional_name` has no letters or digits. Give a short name for what the {what} \
+             is about, e.g. \"{example}\"."
+        ))
+    })
+}
+
+/// The trimmed value, or an error naming the blank field.
+fn required(field: &str, value: String) -> Result<String, ToolError> {
+    let value = value.trim().to_owned();
+    if value.is_empty() {
+        Err(ToolError::Invalid(format!("`{field}` must not be blank.")))
+    } else {
+        Ok(value)
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateSpecArgs {
+    /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
+    /// your client advertises MCP roots.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// What the Spec is about, e.g. "invoice-tax". The only part of the Spec ID you choose;
+    /// the server turns it into lowercase kebab-case (max 50 characters) and adds the author
+    /// hash and number.
+    pub functional_name: String,
+    pub title: String,
+    /// Markdown: the agreed behaviour of the feature.
+    pub content: String,
+}
+
+impl CreateSpecArgs {
+    fn validate(self) -> Result<NewSpec, ToolError> {
+        Ok(NewSpec {
+            functional_name: functional_name(&self.functional_name, "Spec", "invoice-tax")?,
+            title: required("title", self.title)?,
+            content: required("content", self.content)?,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetSpecArgs {
+    /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
+    /// your client advertises MCP roots.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// The Spec ID: `<hash>_Spec_<number>_<name>`.
+    pub id: String,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct ListSpecsArgs {
+    /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
+    /// your client advertises MCP roots.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// A keyword or phrase, matched ignoring case in each Spec's title and content.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// How many Specs to show, newest first: 20 if omitted, at most 50. The reply says how
+    /// many matched in total; narrow the search rather than raising the limit.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetGuideArgs {
+    /// Accepted for consistency with the other tools; guidance is the same for every Project.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub repo_path: Option<String>,
+    /// `interview`, `authoring` or `review`.
+    pub topic: String,
 }
 
 /// The glossary entry `name` refers to among `known`, or an error naming the known Concepts.
@@ -425,8 +497,9 @@ impl AdrHub {
 
     #[tool(
         description = "Add Aliases to an existing Concept, so teammates' other names for it find \
-        the same Decision Records. An Alias can belong to only one Concept; adding one the \
-        Concept already has is a no-op, so retries are safe."
+        the same Decision Records. Use when the developer or the code calls a known Concept by \
+        another name. An Alias can belong to only one Concept; adding one the Concept already \
+        has is a no-op, so retries are safe."
     )]
     async fn add_aliases(
         &self,
@@ -435,6 +508,75 @@ impl AdrHub {
     ) -> Result<CallToolResult, ErrorData> {
         Ok(respond(self.aliases(args, &peer).await))
     }
+
+    #[tool(
+        description = "Store a Spec (the agreed behaviour of a feature, as markdown) in ADR Hub, \
+        never as a file in the repo. Use when an interview settles what a feature must do, \
+        before creating the Decision Records that came out of it; cite the returned Spec ID in \
+        their `spec` field. Give a Functional Name; the server mints the Spec ID. Specs are \
+        never edited or Superseded."
+    )]
+    async fn create_spec(
+        &self,
+        Parameters(args): Parameters<CreateSpecArgs>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(self.new_spec(args, &peer).await))
+    }
+
+    #[tool(
+        description = "Fetch a Spec by its Spec ID, as markdown. Use when a Decision Record cites \
+        a Spec, or to build or review a feature against its agreed behaviour."
+    )]
+    async fn get_spec(
+        &self,
+        Parameters(args): Parameters<GetSpecArgs>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(self.spec(args, &peer).await))
+    }
+
+    #[tool(
+        description = "List the Project's Specs as one line each (Spec ID · title), newest \
+        first, optionally narrowed by a keyword in the title or content. Use to find the Spec \
+        behind a feature before building, reviewing or interviewing about it, then get_spec for \
+        the one that matters. Shows 20 by default and says how many matched in total."
+    )]
+    async fn list_specs(
+        &self,
+        Parameters(args): Parameters<ListSpecsArgs>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(self.specs(args, &peer).await))
+    }
+
+    #[tool(
+        description = "Fetch longer ADR Hub process guidance by topic: `interview` (question \
+        the developer about a change, grounded in existing decisions), `authoring` (record the \
+        resulting Spec and Decision Records) or `review` (check code or a plan against the \
+        decisions that govern it). Use in the middle of a task when you start one of these \
+        workflows and want the steps."
+    )]
+    async fn get_guide(
+        &self,
+        Parameters(args): Parameters<GetGuideArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(guide(&args.topic)))
+    }
+}
+
+/// The guide text for `topic`, or an error listing the topics.
+fn guide(topic: &str) -> Result<String, ToolError> {
+    Topic::parse(topic)
+        .map(Topic::text)
+        .ok_or_else(|| ToolError::UnknownTopic {
+            topic: topic.trim().to_owned(),
+            known: Topic::ALL
+                .iter()
+                .map(|t| format!("`{}`", t.name()))
+                .collect::<Vec<_>>()
+                .join(", "),
+        })
 }
 
 impl AdrHub {
@@ -641,16 +783,7 @@ impl AdrHub {
 
 impl AdrHub {
     async fn list(&self, args: ListAdrsArgs, peer: &Peer<RoleServer>) -> Result<String, ToolError> {
-        let limit = match args.limit {
-            None => DEFAULT_LIST_LIMIT,
-            Some(0) => {
-                return Err(ToolError::Invalid(format!(
-                    "`limit` must be at least 1 (at most {MAX_LIST_LIMIT}); omit it for \
-                     {DEFAULT_LIST_LIMIT}."
-                )));
-            }
-            Some(n) => usize::try_from(n).map_or(MAX_LIST_LIMIT, |n| n.min(MAX_LIST_LIMIT)),
-        };
+        let limit = list_limit(args.limit)?;
         let status = match args.status.as_deref().map(str::trim) {
             Some(name) if !name.is_empty() => Some(Status::parse(name).ok_or_else(|| {
                 ToolError::Invalid(format!(
@@ -702,15 +835,133 @@ impl AdrHub {
     }
 }
 
-/// How many records `list_adrs` shows when no `limit` is given.
+impl AdrHub {
+    async fn new_spec(
+        &self,
+        args: CreateSpecArgs,
+        peer: &Peer<RoleServer>,
+    ) -> Result<String, ToolError> {
+        let repo_path = args.repo_path.clone();
+        let new = args.validate()?;
+        let ctx = self.resolve(repo_path.as_deref(), peer).await?;
+        self.shared
+            .indexes
+            .get_or_try_init(|| store::ensure_indexes(self.db()))
+            .await?;
+        let spec = store::create_spec(self.db(), ctx.project_id, &ctx.repo.email, &new).await?;
+        Ok(render::spec(&spec, &ctx.repo.identifier))
+    }
+
+    async fn spec(&self, args: GetSpecArgs, peer: &Peer<RoleServer>) -> Result<String, ToolError> {
+        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let id = args.id.trim();
+        let spec = store::find_spec(self.db(), ctx.project_id, id)
+            .await?
+            .ok_or_else(|| ToolError::SpecNotFound {
+                id: id.to_owned(),
+                project: ctx.repo.identifier.clone(),
+            })?;
+        Ok(render::spec(&spec, &ctx.repo.identifier))
+    }
+
+    async fn specs(
+        &self,
+        args: ListSpecsArgs,
+        peer: &Peer<RoleServer>,
+    ) -> Result<String, ToolError> {
+        let limit = list_limit(args.limit)?;
+        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let query = args
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty());
+        let (specs, total) = store::list_specs(self.db(), ctx.project_id, query, limit).await?;
+        let project = &ctx.repo.identifier;
+        if specs.is_empty() {
+            return Ok(format!("No matching Specs in {project}."));
+        }
+        let shown = specs.len();
+        let narrow = if shown < total {
+            " More matched than shown: narrow with query."
+        } else {
+            ""
+        };
+        Ok(format!(
+            "Specs in {project}, newest first (showing {shown} of {total}; get_spec shows each \
+             in full).{narrow}\n\n{}",
+            render::spec_lines(&specs)
+        ))
+    }
+}
+
+/// How many records a list tool shows when no `limit` is given.
 const DEFAULT_LIST_LIMIT: usize = 20;
-/// The most records `list_adrs` shows, whatever `limit` asks for.
+/// The most records a list tool shows, whatever `limit` asks for.
 const MAX_LIST_LIMIT: usize = 50;
+
+/// A list tool's `limit`: the default when omitted, capped at the maximum, never zero.
+fn list_limit(limit: Option<u32>) -> Result<usize, ToolError> {
+    match limit {
+        None => Ok(DEFAULT_LIST_LIMIT),
+        Some(0) => Err(ToolError::Invalid(format!(
+            "`limit` must be at least 1 (at most {MAX_LIST_LIMIT}); omit it for \
+             {DEFAULT_LIST_LIMIT}."
+        ))),
+        Some(n) => Ok(usize::try_from(n).map_or(MAX_LIST_LIMIT, |n| n.min(MAX_LIST_LIMIT))),
+    }
+}
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for AdrHub {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions(INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_prompts()
+                .build(),
+        )
+        .with_instructions(INSTRUCTIONS)
+    }
+
+    /// One prompt per guide topic, so a developer can start the workflow themselves.
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        Ok(ListPromptsResult::with_all_items(
+            Topic::ALL
+                .iter()
+                .map(|t| Prompt::new(t.prompt_name(), Some(t.summary()), None))
+                .collect(),
+        ))
+    }
+
+    /// The prompt's text is the guide topic's text, word for word.
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        let topic = Topic::ALL
+            .into_iter()
+            .find(|t| t.prompt_name() == request.name)
+            .ok_or_else(|| {
+                let known: Vec<&str> = Topic::ALL.iter().map(|t| t.prompt_name()).collect();
+                ErrorData::invalid_params(
+                    format!(
+                        "There is no prompt `{}`. Use one of: {}.",
+                        request.name,
+                        known.join(", ")
+                    ),
+                    None,
+                )
+            })?;
+        Ok(
+            GetPromptResult::new(vec![PromptMessage::new_text(Role::User, topic.text())])
+                .with_description(topic.summary())
+                .into(),
+        )
     }
 }

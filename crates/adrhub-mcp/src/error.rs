@@ -54,6 +54,11 @@ pub enum ToolError {
     )]
     AdrNotFound { id: String, project: String },
     #[error(
+        "Spec `{id}` not found in {project}. Check the Spec ID \
+         (`<hash>_Spec_<number>_<name>`); list_specs shows the Project's Specs."
+    )]
+    SpecNotFound { id: String, project: String },
+    #[error(
         "No Concept or Alias named `{concept}` in {project}. Known Concepts: {known}. Retry \
          with one of these (get_concepts also lists their Aliases)."
     )]
@@ -78,6 +83,13 @@ pub enum ToolError {
          created. Supersede the current record instead (get_adr `{id}` returns the latest one)."
     )]
     SupersedeTargetSuperseded { id: String, by: String },
+    #[error(
+        "Spec `{0}` in `spec` was not found in this Project, so nothing was created. Check the \
+         Spec ID (list_specs), create the Spec first with create_spec, or leave `spec` out."
+    )]
+    CitedSpecMissing(String),
+    #[error("There is no guide topic `{topic}`. Use one of: {known}.")]
+    UnknownTopic { topic: String, known: String },
     #[error(
         "Could not mint a unique ID because other records were being created at the same moment. \
          Try again."
@@ -107,6 +119,7 @@ impl From<crate::store::CreateError> for ToolError {
             crate::store::CreateError::TargetSuperseded { id, by } => {
                 ToolError::SupersedeTargetSuperseded { id, by }
             }
+            crate::store::CreateError::SpecMissing(id) => ToolError::CitedSpecMissing(id),
         }
     }
 }

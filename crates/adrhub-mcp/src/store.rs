@@ -138,6 +138,13 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> 
                 .build(),
         ),
         (
+            SPECS,
+            IndexModel::builder()
+                .keys(doc! { "project_id": 1, "spec_id": 1 })
+                .options(unique().build())
+                .build(),
+        ),
+        (
             GLOSSARY,
             IndexModel::builder()
                 .keys(doc! { "project_id": 1, "concept": 1 })
@@ -340,6 +347,9 @@ pub enum CreateError {
     /// A record named in `supersedes` is already Superseded by `by`.
     #[error("{id} already superseded by {by}")]
     TargetSuperseded { id: String, by: String },
+    /// The cited Spec ID does not exist in the Project.
+    #[error("spec {0} not found")]
+    SpecMissing(String),
 }
 
 impl From<TxError> for CreateError {
@@ -348,6 +358,7 @@ impl From<TxError> for CreateError {
             TxError::Db(e) => CreateError::Db(e),
             TxError::TargetMissing(id) => CreateError::TargetMissing(id),
             TxError::TargetSuperseded { id, by } => CreateError::TargetSuperseded { id, by },
+            TxError::SpecMissing(id) => CreateError::SpecMissing(id),
         }
     }
 }
@@ -358,6 +369,7 @@ enum TxError {
     Db(mongodb::error::Error),
     TargetMissing(String),
     TargetSuperseded { id: String, by: String },
+    SpecMissing(String),
 }
 
 impl From<mongodb::error::Error> for TxError {
@@ -413,7 +425,14 @@ async fn insert_adr(
     new: &NewAdr,
 ) -> Result<AdrDoc, TxError> {
     let adrs = db.collection::<AdrDoc>(ADRS);
-    // Check every target before writing anything.
+    // Check the cited Spec and every target before writing anything.
+    if let Some(spec) = &new.spec {
+        db.collection::<SpecDoc>(SPECS)
+            .find_one(doc! { "project_id": project_id, "spec_id": spec })
+            .session(&mut *session)
+            .await?
+            .ok_or_else(|| TxError::SpecMissing(spec.clone()))?;
+    }
     for target in &new.supersedes {
         let found = adrs
             .find_one(doc! { "project_id": project_id, "adr_id": target })
@@ -496,6 +515,114 @@ async fn insert_adr(
         }
     }
     Ok(adr)
+}
+
+pub const SPECS: &str = "specs";
+
+/// A Spec as stored in `specs` (the shape proposed to the backend developer).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecDoc {
+    pub project_id: ObjectId,
+    pub spec_id: String,
+    pub title: String,
+    /// Markdown.
+    pub content: String,
+    pub created_by: String,
+    pub created_at: DateTime,
+    pub updated_at: DateTime,
+}
+
+/// A Spec to create, already validated.
+#[derive(Debug, Clone)]
+pub struct NewSpec {
+    pub functional_name: String,
+    pub title: String,
+    pub content: String,
+}
+
+pub async fn find_spec(
+    db: &Database,
+    project_id: ObjectId,
+    spec_id: &str,
+) -> Result<Option<SpecDoc>, mongodb::error::Error> {
+    db.collection::<SpecDoc>(SPECS)
+        .find_one(doc! { "project_id": project_id, "spec_id": spec_id })
+        .await
+}
+
+/// The Project's Specs whose title or content contains `query` (literally, ignoring case),
+/// newest first, at most `limit` of them, and how many matched in total.
+pub async fn list_specs(
+    db: &Database,
+    project_id: ObjectId,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<SpecDoc>, usize), mongodb::error::Error> {
+    let mut filter = doc! { "project_id": project_id };
+    if let Some(text) = query {
+        let pattern = doc! { "$regex": regex_escape(text), "$options": "i" };
+        filter.insert(
+            "$or",
+            vec![
+                doc! { "title": pattern.clone() },
+                doc! { "content": pattern },
+            ],
+        );
+    }
+    let specs = db.collection::<SpecDoc>(SPECS);
+    let total = specs.count_documents(filter.clone()).await?;
+    let page: Vec<SpecDoc> = specs
+        .find(filter)
+        .sort(doc! { "created_at": -1, "spec_id": -1 })
+        .limit(i64::try_from(limit).unwrap_or(i64::MAX))
+        .await?
+        .try_collect()
+        .await?;
+    Ok((page, usize::try_from(total).unwrap_or(usize::MAX)))
+}
+
+/// Mints the next Spec ID for `email` (a counter separate from ADRs) and inserts the Spec. The
+/// unique index on (Project, Spec ID) catches a concurrent create; the ID is then recomputed.
+pub async fn create_spec(
+    db: &Database,
+    project_id: ObjectId,
+    email: &str,
+    new: &NewSpec,
+) -> Result<SpecDoc, CreateError> {
+    let specs = db.collection::<SpecDoc>(SPECS);
+    let prefix = ids::prefix(&ids::author_hash(email), ids::Kind::Spec);
+    for attempt in 0..CREATE_ATTEMPTS {
+        let filter = doc! {
+            "project_id": project_id,
+            "spec_id": { "$regex": format!("^{}", regex_escape(&prefix)) },
+        };
+        let mine: Vec<SpecDoc> = specs.find(filter).await?.try_collect().await?;
+        let number = mine
+            .iter()
+            .filter_map(|s| ids::number(&s.spec_id, &prefix))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let now = DateTime::now();
+        let spec = SpecDoc {
+            project_id,
+            spec_id: ids::mint(&prefix, number, &new.functional_name),
+            title: new.title.clone(),
+            content: new.content.clone(),
+            created_by: email.to_owned(),
+            created_at: now,
+            updated_at: now,
+        };
+        match specs.insert_one(&spec).await {
+            Ok(_) => return Ok(spec),
+            Err(e) if is_collision(&e) => {
+                tracing::debug!(attempt, "create_spec collided, retrying: {e}");
+                tokio::time::sleep(Duration::from_millis(5 * u64::from(attempt + 1))).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(CreateError::Contention(CREATE_ATTEMPTS))
 }
 
 /// Longest Supersede Chain walked before giving up; guards against bad data.

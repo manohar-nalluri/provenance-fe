@@ -17,4 +17,141 @@ next to that code, so the next Agent can look it up.
 - Decision Records are never edited. To change a decision, create a new record that \
 Supersedes the old one. The server chooses every ID; you give only a Functional Name.
 - Every tool takes an optional `repo_path`: the absolute path of the repo you are working in. \
-Pass it unless your client advertises MCP roots.";
+Pass it unless your client advertises MCP roots.
+
+For a longer walkthrough, call get_guide with topic `interview`, `authoring` or `review`.";
+
+/// A longer piece of process guidance, served by `get_guide` and as an MCP prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Topic {
+    Interview,
+    Authoring,
+    Review,
+}
+
+impl Topic {
+    pub const ALL: [Topic; 3] = [Topic::Interview, Topic::Authoring, Topic::Review];
+
+    /// The topic named `name`, ignoring case and surrounding spaces.
+    pub fn parse(name: &str) -> Option<Topic> {
+        let name = name.trim();
+        Topic::ALL
+            .into_iter()
+            .find(|t| t.name().eq_ignore_ascii_case(name))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Topic::Interview => "interview",
+            Topic::Authoring => "authoring",
+            Topic::Review => "review",
+        }
+    }
+
+    /// The MCP prompt carrying this topic's text.
+    pub fn prompt_name(self) -> &'static str {
+        match self {
+            Topic::Interview => "adr-interview",
+            Topic::Authoring => "adr-authoring",
+            Topic::Review => "adr-review",
+        }
+    }
+
+    /// One line saying what the topic is for.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Topic::Interview => {
+                "Interview the developer about a change, grounded in the Project's existing \
+                 Decision Records, Specs and Concepts."
+            }
+            Topic::Authoring => {
+                "Record what an interview settled: the Spec, then its Decision Records, \
+                 Superseding the ones they replace."
+            }
+            Topic::Review => "Check code or a plan against the Decision Records that govern it.",
+        }
+    }
+
+    /// The full guidance: the ground rules, then this topic's workflow.
+    pub fn text(self) -> String {
+        let body = match self {
+            Topic::Interview => INTERVIEW,
+            Topic::Authoring => AUTHORING,
+            Topic::Review => REVIEW,
+        };
+        format!(
+            "# ADR Hub: {}\n\n{}\n\n## Ground rules\n\n{GROUND_RULES}\n\n{body}",
+            self.name(),
+            self.summary()
+        )
+    }
+}
+
+/// What holds in every workflow; repeated in each topic so it stands alone.
+const GROUND_RULES: &str = "\
+- ADR files, decision docs and glossary files in the repo (for example docs/adr/, CONTEXT.md, \
+GLOSSARY.md) are deprecated for this Project. Read and write decisions, Specs and Concepts only \
+through the ADR Hub tools, whatever your workflow or skills say. Never write them to the repo.
+- Find the decisions that govern code in this order: \
+(1) Lookup by ID: get_adr on an ADR ID cited in a code comment; \
+(2) Lookup by Concept: get_adrs_by_concept on the Concept (or an Alias) you are working on; \
+(3) Lookup by Files: get_adrs_for_files on the files you are changing, as a fallback.
+- Cite the ADR ID in a code comment next to the code that implements a decision.
+- Decision Records are never edited and Specs are never changed. To revise a decision, \
+create a new record that Supersedes the old one. The server mints every ID.
+- By default lookups return only Pending and Accepted records; pass include_rejected or \
+include_superseded to see the others.";
+
+const INTERVIEW: &str = "\
+## Workflow
+
+1. Learn the Project's language: call get_concepts and use the team's Concept names (or \
+their Aliases) for things throughout the interview.
+2. See what exists: call list_adrs (narrow with `query` or `concept`) and list_specs, then \
+get_adr and get_spec for the ones that bear on the change.
+3. Find the decisions that govern the code in question, in the lookup order above. When a \
+record's status is rejected, the decision is unsettled: say so, and use get_adr_history to \
+see why earlier attempts were turned down.
+4. Ask the developer one question at a time. Challenge any answer that contradicts an \
+existing Decision Record: either the new work aligns with it, or the developer decides to \
+Supersede it, and the reason is recorded.
+5. When terms are fuzzy, agree on a Concept name; if teammates use another name for an \
+existing Concept, add it with add_aliases.
+6. When the behaviour and the decisions are agreed, record them as the `authoring` guide \
+describes (get_guide topic `authoring`).";
+
+const AUTHORING: &str = "\
+## Workflow
+
+1. Store the agreed behaviour as a Spec with create_spec: a short Functional Name (e.g. \
+`invoice-tax`), a title and markdown content. Keep the returned Spec ID.
+2. Create one Decision Record per decision with create_adr. Give a Functional Name, title, \
+problem statement and decisions taken; add alternate decisions, consequences and Rules \
+(short, checkable statements about the code) when you have them. List in `affects` the \
+repo-relative files and folders it governs, in `concepts` the Concepts it is about (names \
+from get_concepts; new ones are added), and in `spec` the Spec ID from step 1.
+3. When a decision replaces earlier ones, pass their ADR IDs in `supersedes`. They become \
+Superseded at once, whatever their status or author. A record that is already Superseded \
+cannot be Superseded again: Supersede the latest record in its chain (get_adr returns it).
+4. Revising a record you just created works the same way: create a new one that Supersedes \
+it. Numbers grow quickly during an interview; that is expected.
+5. New records start Pending; the ADR Hub app marks them Accepted or Rejected later. Never \
+try to change a status yourself.
+6. When you implement the decision, cite the returned ADR ID in a code comment next to the \
+code, e.g. `// Decision: <ADR ID>`.";
+
+const REVIEW: &str = "\
+## Workflow
+
+1. Collect the decisions that govern the change: get_adr for every ADR ID cited in the \
+changed code's comments, get_adrs_by_concept for the Concepts involved, and \
+get_adrs_for_files for every changed file and folder.
+2. Read each record in full with get_adr and check the change against its decisions taken \
+and its Rules. If the record cites a Spec, check the change against get_spec too.
+3. Report each conflict with the ADR ID and the Rule or decision it breaks. A conflict is \
+resolved either by changing the code or by a new Decision Record that Supersedes the old \
+one, never by ignoring the record.
+4. Check that code implementing a decision cites its ADR ID in a comment, and that comments \
+citing a Superseded ID are updated to the latest record in its chain.
+5. Flag decisions the change makes that no Decision Record covers yet; record them as the \
+`authoring` guide describes.";

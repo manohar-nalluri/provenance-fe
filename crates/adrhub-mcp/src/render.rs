@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use crate::store::{AdrDoc, ChainNode};
+use crate::store::{AdrDoc, ChainNode, SpecDoc};
 
 /// A Decision Record as markdown in the team's field order: status, ID, title, Affects,
 /// Concepts, problem statement, decisions taken, alternate decisions, consequences,
@@ -89,4 +89,23 @@ fn write_node(out: &mut String, node: &ChainNode, level: usize, asked: &str) {
         out.push_str(" ← asked");
     }
     out.push('\n');
+}
+
+/// A Spec as markdown: its ID, title, Project and author line, then its content as written.
+pub fn spec(spec: &SpecDoc, project: &str) -> String {
+    format!(
+        "**ID:** {}\n**Title:** {}\n**Project:** {project}\n**Created by:** {}\n\n---\n\n{}\n",
+        spec.spec_id,
+        spec.title,
+        spec.created_by,
+        spec.content.trim()
+    )
+}
+
+/// Specs as one `- \`ID\` · title` line each.
+pub fn spec_lines(specs: &[SpecDoc]) -> String {
+    specs
+        .iter()
+        .map(|s| format!("- `{}` · {}\n", s.spec_id, s.title))
+        .collect()
 }

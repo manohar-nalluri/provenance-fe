@@ -9,8 +9,6 @@ pub const MAX_FUNCTIONAL_NAME: usize = 50;
 #[derive(Debug, Clone, Copy)]
 pub enum Kind {
     Adr,
-    // Minted by `create_spec` (ticket 07).
-    #[allow(dead_code)]
     Spec,
 }
 

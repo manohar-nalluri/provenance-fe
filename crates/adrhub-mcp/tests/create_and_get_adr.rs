@@ -222,6 +222,18 @@ async fn required_fields_must_not_be_blank() {
 async fn get_adr_returns_markdown_in_the_teams_field_order() {
     let Setup { env, sam } = setup().await;
     let agent = env.connect().await;
+    call(
+        &agent,
+        "create_spec",
+        json!({
+            "repo_path": sam,
+            "functional_name": "billing",
+            "title": "Billing",
+            "content": "Bills are correct.",
+        }),
+    )
+    .await
+    .ok();
     let id = create(
         &agent,
         adr_args(
