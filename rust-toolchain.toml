@@ -1,0 +1,3 @@
+[toolchain]
+# gpui 0.3 does not compile on older compilers (1.93 fails, 1.100 works).
+channel = "1.100"
