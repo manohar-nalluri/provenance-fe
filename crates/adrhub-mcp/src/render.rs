@@ -57,15 +57,43 @@ pub fn adr_lines(adrs: &[AdrDoc]) -> String {
         .collect()
 }
 
-/// A Supersede Chain as an indented tree, oldest first: each record is listed after the
-/// records it Supersedes, which are indented one level deeper. The asked record is marked.
+/// The history of a Supersede Chain from its latest record (`tip`): an indented outline of
+/// it and every record it Supersedes, directly or not, oldest first (each record is listed
+/// after the records it Supersedes, which are indented one level deeper), with the `asked`
+/// record marked; then each of those records in full, in the same order.
 pub fn history(tip: &ChainNode, asked: &str, project: &str) -> String {
     let mut out = format!(
-        "Supersede Chain of `{asked}` in {project}, oldest → newest (indented records were \
-         Superseded by the record below them):\n\n"
+        "History of `{asked}` in {project}: the latest record in its Supersede Chain and every \
+         record that one replaced, oldest first (indented records were Superseded by the \
+         record below them):\n\n"
     );
     write_node(&mut out, tip, 0, asked);
+    if tip.adr_id != asked {
+        let _ = write!(
+            out,
+            "\n> `{asked}` was Superseded; the current decision is `{}`, the last record below.\n",
+            tip.adr_id
+        );
+    }
+    let mut records = Vec::new();
+    oldest_first(tip, &mut records);
+    let total = records.len();
+    for (i, node) in records.into_iter().enumerate() {
+        let _ = write!(out, "\n---\n\n### {} of {total}: `{}`\n\n", i + 1, node.adr_id);
+        match &node.adr {
+            Some(adr) => out.push_str(&self::adr(adr, project)),
+            None => out.push_str("_Missing from the Local DB._\n"),
+        }
+    }
     out
+}
+
+/// `node`'s older records first, then `node`: the order of the outline.
+fn oldest_first<'a>(node: &'a ChainNode, out: &mut Vec<&'a ChainNode>) {
+    for child in &node.children {
+        oldest_first(child, out);
+    }
+    out.push(node);
 }
 
 /// Writes `node`'s older records first, then `node` itself at `level` (0 = latest).

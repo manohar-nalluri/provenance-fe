@@ -980,6 +980,9 @@ pub enum CreateError {
         unknown: Vec<String>,
         close: Vec<String>,
     },
+    /// The new record would be identical to the one record it Supersedes.
+    #[error("{0} would not change")]
+    NothingChanged(String),
 }
 
 impl From<TxError> for CreateError {
@@ -993,6 +996,7 @@ impl From<TxError> for CreateError {
             TxError::UnknownConcepts { unknown, close } => {
                 CreateError::UnknownConcepts { unknown, close }
             }
+            TxError::NothingChanged(id) => CreateError::NothingChanged(id),
         }
     }
 }
@@ -1024,6 +1028,7 @@ enum TxError {
         unknown: Vec<String>,
         close: Vec<String>,
     },
+    NothingChanged(String),
 }
 
 impl From<mongodb::error::Error> for TxError {
@@ -1041,17 +1046,31 @@ impl From<FileError> for TxError {
 /// Attempts before a create that keeps colliding with concurrent creates gives up.
 const CREATE_ATTEMPTS: u32 = 10;
 
+/// What [`create_adr`] did.
+#[derive(Debug)]
+pub enum Created {
+    /// A new record was minted (Superseding its targets, if any).
+    New(AdrDoc),
+    /// The one record named in `supersedes` differed only in Affects, Concepts or Rules, so it was
+    /// updated in place instead (ADR 0009); this is that record, as updated.
+    UpdatedInPlace(AdrDoc),
+}
+
 /// Mints the next ADR ID for `email` and inserts the record as Pending, Superseding its
 /// targets, all in one transaction (ADR 0003): any failure leaves the Local DB unchanged. Every
 /// tag must already be a Concept or an Alias (MCP ADR 0007); otherwise the create is refused as
 /// [`CreateError::UnknownConcepts`]. A transaction that collides with a concurrent create
 /// (same ADR ID, Concept or target) is retried with a recomputed ID.
+///
+/// When `supersedes` names exactly one record and the new record repeats its decision (see
+/// [`same_decision`]), nothing is minted: the old record's Affects, Concepts and Rules are updated in
+/// place (ADR 0009), or the call is refused as [`CreateError::NothingChanged`] if they match too.
 pub async fn create_adr(
     db: &Db,
     project_id: ObjectId,
     email: &str,
     new: &NewAdr,
-) -> Result<AdrDoc, CreateError> {
+) -> Result<Created, CreateError> {
     create_in_transaction(db, project_id, email, new, None).await
 }
 
@@ -1077,7 +1096,9 @@ pub async fn import_adr(
     new: &NewAdr,
     import: &Import,
 ) -> Result<AdrDoc, CreateError> {
-    create_in_transaction(db, project_id, email, new, Some(import)).await
+    match create_in_transaction(db, project_id, email, new, Some(import)).await? {
+        Created::New(adr) | Created::UpdatedInPlace(adr) => Ok(adr),
+    }
 }
 
 async fn create_in_transaction(
@@ -1086,7 +1107,7 @@ async fn create_in_transaction(
     email: &str,
     new: &NewAdr,
     import: Option<&Import>,
-) -> Result<AdrDoc, CreateError> {
+) -> Result<Created, CreateError> {
     let db = match db {
         Db::Mongo(db) => db,
         // Writers to the file take turns, so nothing can collide: one attempt is enough.
@@ -1127,7 +1148,7 @@ async fn insert_adr(
     email: &str,
     new: &NewAdr,
     import: Option<&Import>,
-) -> Result<AdrDoc, TxError> {
+) -> Result<Created, TxError> {
     let adrs = db.collection::<AdrDoc>(ADRS);
     // Check the cited Spec and every target before writing anything.
     if let Some(spec) = &new.spec {
@@ -1137,13 +1158,41 @@ async fn insert_adr(
             .await?
             .ok_or_else(|| TxError::SpecMissing(spec.clone()))?;
     }
+    let mut targets = Vec::new();
     for target in &new.supersedes {
         let found = adrs
             .find_one(doc! { "project_id": project_id, "adr_id": target })
             .session(&mut *session)
             .await?
             .ok_or_else(|| TxError::TargetMissing(target.clone()))?;
-        check_target(target, found)?;
+        targets.push(check_target(target, found)?);
+    }
+    if let Some(old) = same_decision_target(&targets, new, import) {
+        let concepts = resolve_concepts(db, session, project_id, email, &new.concepts, false).await?;
+        let updated = retag(old, new, concepts, email)?;
+        let set = doc! {
+            "affects": &updated.affects,
+            "concepts": &updated.concepts,
+            "rules": &updated.rules,
+            "updated_by": email,
+            "updated_at": updated.updated_at,
+            "pushed_at": Bson::Null,
+        };
+        let result = adrs
+            .update_one(
+                doc! {
+                    "project_id": project_id,
+                    "adr_id": &updated.adr_id,
+                    "status": { "$ne": Status::Superseded.as_str() },
+                },
+                doc! { "$set": set },
+            )
+            .session(&mut *session)
+            .await?;
+        if result.matched_count != 1 {
+            return Err(TxError::TargetMissing(updated.adr_id));
+        }
+        return Ok(Created::UpdatedInPlace(updated));
     }
 
     let replacer = import.and_then(|i| i.superseded_by.clone());
@@ -1216,7 +1265,7 @@ async fn insert_adr(
             return Err(TxError::TargetMissing(target.clone()));
         }
     }
-    Ok(adr)
+    Ok(Created::New(adr))
 }
 
 /// [`insert_adr`] against the Local DB file, inside one write transaction.
@@ -1226,17 +1275,32 @@ fn file_insert_adr(
     email: &str,
     new: &NewAdr,
     import: Option<&Import>,
-) -> Result<AdrDoc, TxError> {
+) -> Result<Created, TxError> {
     // Check the cited Spec and every target before writing anything.
     if let Some(spec) = &new.spec {
         d.find_one::<Document>(SPECS, Some(project_id), "spec_id", spec)?
             .ok_or_else(|| TxError::SpecMissing(spec.clone()))?;
     }
+    let mut targets = Vec::new();
     for target in &new.supersedes {
         let found = d
             .find_one::<AdrDoc>(ADRS, Some(project_id), "adr_id", target)?
             .ok_or_else(|| TxError::TargetMissing(target.clone()))?;
-        check_target(target, found)?;
+        targets.push(check_target(target, found)?);
+    }
+    if let Some(old) = same_decision_target(&targets, new, import) {
+        let known: Vec<ConceptDoc> = d.all(CONCEPTS, Some(project_id))?;
+        let (concepts, _) = plan_concepts(known, project_id, email, &new.concepts, false)?;
+        let updated = retag(old, new, concepts, email)?;
+        d.update(ADRS, Some(project_id), "adr_id", &updated.adr_id, |doc| {
+            doc.insert("affects", updated.affects.clone());
+            doc.insert("concepts", updated.concepts.clone());
+            doc.insert("rules", updated.rules.clone());
+            doc.insert("updated_by", email);
+            doc.insert("updated_at", updated.updated_at);
+            doc.insert("pushed_at", Bson::Null);
+        })?;
+        return Ok(Created::UpdatedInPlace(updated));
     }
 
     let replacer = import.and_then(|i| i.superseded_by.clone());
@@ -1278,11 +1342,11 @@ fn file_insert_adr(
             return Err(TxError::TargetMissing(target.clone()));
         }
     }
-    Ok(adr)
+    Ok(Created::New(adr))
 }
 
-/// A Supersede target must not already be Superseded.
-fn check_target(target: &str, found: AdrDoc) -> Result<(), TxError> {
+/// A Supersede target must not already be Superseded. Returns it when it may be.
+fn check_target(target: &str, found: AdrDoc) -> Result<AdrDoc, TxError> {
     if found.status == Status::Superseded || found.superseded_by.is_some() {
         return Err(TxError::TargetSuperseded {
             id: target.to_owned(),
@@ -1291,7 +1355,56 @@ fn check_target(target: &str, found: AdrDoc) -> Result<(), TxError> {
                 .unwrap_or_else(|| "an unknown record".to_owned()),
         });
     }
-    Ok(())
+    Ok(found)
+}
+
+/// The record `create_adr` should update in place rather than Supersede (ADR 0009): the one
+/// and only target, when `new` repeats its decision. Never for imports or merges.
+fn same_decision_target<'a>(
+    targets: &'a [AdrDoc],
+    new: &NewAdr,
+    import: Option<&Import>,
+) -> Option<&'a AdrDoc> {
+    match (import, targets) {
+        (None, [old]) if same_decision(old, new) => Some(old),
+        _ => None,
+    }
+}
+
+/// Whether `new` records the same decision as `old`: title, problem statement, decisions
+/// taken, alternate decisions and consequences all equal (ignoring surrounding whitespace),
+/// and the same Spec (an omitted Spec keeps the old one). Affects, Concepts, Rules and the
+/// Functional Name are not compared.
+fn same_decision(old: &AdrDoc, new: &NewAdr) -> bool {
+    let same = |a: &str, b: &str| a.trim() == b.trim();
+    same(&old.title, &new.title)
+        && same(&old.problem_statement, &new.problem_statement)
+        && same(&old.decisions_taken, &new.decisions_taken)
+        && same(&old.alternate_decisions, &new.alternate_decisions)
+        && same(&old.consequences, &new.consequences)
+        && (new.spec.is_none() || new.spec == old.spec)
+}
+
+/// `old` with `new`'s Affects and Rules and the resolved `concepts`, or
+/// [`TxError::NothingChanged`] when all three already match (Affects and Concepts in any
+/// order; Rules in order, ignoring surrounding whitespace).
+fn retag(old: &AdrDoc, new: &NewAdr, concepts: Vec<String>, email: &str) -> Result<AdrDoc, TxError> {
+    let same_set = |a: &[String], b: &[String]| {
+        a.iter().collect::<HashSet<_>>() == b.iter().collect::<HashSet<_>>()
+    };
+    let same_rules = old.rules.len() == new.rules.len()
+        && old.rules.iter().zip(&new.rules).all(|(a, b)| a.trim() == b.trim());
+    if same_set(&old.affects, &new.affects) && same_set(&old.concepts, &concepts) && same_rules {
+        return Err(TxError::NothingChanged(old.adr_id.clone()));
+    }
+    let mut updated = old.clone();
+    updated.affects = new.affects.clone();
+    updated.concepts = concepts;
+    updated.rules = new.rules.clone();
+    updated.updated_by = email.to_owned();
+    updated.updated_at = DateTime::now();
+    updated.pushed_at = None;
+    Ok(updated)
 }
 
 /// The Number after the highest one among `ids` that start with `prefix`.

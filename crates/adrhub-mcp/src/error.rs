@@ -120,6 +120,12 @@ pub enum ToolError {
          created. Check the ADR ID (get_adr or list_adrs) and try again."
     )]
     ReplacerMissing(String),
+    #[error(
+        "This would change nothing in `{0}`: its content, Affects, Concepts and Rules are \
+         already these, so nothing was created or updated. To revise the decision, change its \
+         content; to update it in place, change only `affects`, `concepts` or `rules`."
+    )]
+    NothingChanged(String),
     #[error("There is no guide topic `{topic}`. Use one of: {known}.")]
     UnknownTopic { topic: String, known: String },
     #[error(
@@ -159,6 +165,7 @@ impl From<crate::store::CreateError> for ToolError {
             }
             crate::store::CreateError::SpecMissing(id) => ToolError::CitedSpecMissing(id),
             crate::store::CreateError::ReplacerMissing(id) => ToolError::ReplacerMissing(id),
+            crate::store::CreateError::NothingChanged(id) => ToolError::NothingChanged(id),
             crate::store::CreateError::UnknownConcepts { unknown, close } => {
                 ToolError::UnknownTags {
                     unknown: backticked(&unknown),

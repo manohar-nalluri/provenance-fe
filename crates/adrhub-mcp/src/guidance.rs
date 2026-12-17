@@ -18,8 +18,9 @@ next to that code, so the next Agent can look it up.
 new Decision Record must cite its Spec ID.
 - Tag Decision Records only with existing Concepts or their Aliases (get_concepts). Add a \
 genuinely new idea with create_concept before tagging a record with it.
-- Decision Records are never edited. To change a decision, create a new record that \
-Supersedes the old one. The server chooses every ID; you give only a Functional Name.
+- A Decision Record's content is never edited. To change a decision, create a new record \
+that Supersedes the old one; if you change only its Affects, Concepts or Rules, the server updates \
+it in place and it keeps its ADR ID. The server chooses every ID; you give only a Functional Name.
 - Every tool takes an optional `repo_path`: the absolute path of the repo you are working in. \
 Pass it unless your client advertises MCP roots.
 
@@ -107,8 +108,10 @@ refuses a new record that does not cite a Spec ID.
 use a Concept's name or one of its Aliases. If a record is about a genuinely new idea, add it \
 on purpose with create_concept first; create_adr refuses unknown tags and names the closest \
 existing Concepts.
-- Decision Records are never edited and Specs are never changed. To revise a decision, \
-create a new record that Supersedes the old one. The server mints every ID.
+- A Decision Record's content is never edited and Specs are never changed. To revise a \
+decision, create a new record that Supersedes the old one; changing only its Affects, \
+Concepts or Rules updates it in place instead. Use get_adr_history to read the earlier records \
+before revising. The server mints every ID.
 - By default lookups return only Pending and Accepted records; pass include_rejected or \
 include_superseded to see the others.";
 
