@@ -1,7 +1,22 @@
 //! Runs the User's installed Claude Code (the Agent) headless, for Chats and Tasks.
 //!
-//! GPUI-free. See Manohar-ADR-001 for why the Agent is driven in stream-json mode.
+//! GPUI-free. Features use [`Agent`]'s operations and one [`Events`] stream per
+//! Conversation; how the Agent is launched stays behind the [`driver`] seam
+//! (Manohar-ADR-001).
 
+mod agent;
+mod conversation;
 pub mod driver;
+mod error;
+pub mod fake;
 pub mod hook;
+pub mod installation;
 pub mod launch;
+mod protocol;
+
+pub use agent::{Agent, AgentConfig, Events, McpServerCommand, Started};
+pub use conversation::{
+    Choice, ConversationEvent, ConversationId, ConversationKind, ConversationState, PermissionRequest, Project,
+    Question, QuestionBatch,
+};
+pub use error::AgentError;
