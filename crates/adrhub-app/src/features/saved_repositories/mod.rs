@@ -209,6 +209,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut repo = sample("/r/a", "git@bitbucket.org:team/a.git");
         repo.guardrails = Some(Installed {
+            command: PathBuf::from("/Applications/Provenance.app/Contents/MacOS/provenance-fe"),
             exclude: Appended {
                 path: PathBuf::from("/r/a/.git/info/exclude"),
                 text: "/.provenance/guardrails.md\n".into(),

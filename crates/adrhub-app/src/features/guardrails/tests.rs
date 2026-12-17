@@ -215,3 +215,21 @@ fn a_hook_that_was_not_executable_is_not_executable_again_after_remove() {
 
     assert_eq!(snapshot(repo.path()), before);
 }
+
+#[test]
+fn the_guardrails_file_names_the_apps_check_command_and_the_review_steps() {
+    let repo = repo();
+    let installed = add(repo.path(), &with_hook()).unwrap();
+    let guide = std::fs::read_to_string(repo.path().join(GUARDRAILS_FILE)).unwrap();
+
+    assert!(guide.contains(&format!("'{COMMAND}' check --base")), "{guide}");
+    assert!(guide.contains("--json"), "{guide}");
+    assert!(guide.contains("governed"), "{guide}");
+    assert!(guide.contains("review"), "{guide}");
+
+    // A refresh keeps naming the same command.
+    std::fs::write(repo.path().join(GUARDRAILS_FILE), "<!-- provenance-guardrails v0 -->\n").unwrap();
+    refresh(repo.path(), &installed).unwrap();
+    let guide = std::fs::read_to_string(repo.path().join(GUARDRAILS_FILE)).unwrap();
+    assert!(guide.contains(&format!("'{COMMAND}' check --base")), "{guide}");
+}

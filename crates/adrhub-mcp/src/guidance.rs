@@ -171,6 +171,11 @@ warns, until it is Accepted.";
 const REVIEW: &str = "\
 ## Workflow
 
+0. If the repository has Provenance Guardrails (`.provenance/guardrails.md`), first run the \
+check command that file names, as `check --base <merge-base> --json`, over the whole branch. \
+Report every failure (each must be fixed before anything else) and every warning. Its \
+`governed` list names the only Decision Records the change touches: if it is empty, stop here, \
+nothing more to review; otherwise read only those records in step 1.
 1. Collect the decisions that govern the change: get_adr for every ADR ID cited in the \
 changed code's comments, get_adrs_by_concept for the Concepts involved, and \
 get_adrs_for_files for every changed file and folder.

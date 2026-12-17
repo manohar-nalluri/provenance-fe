@@ -46,6 +46,10 @@ pub struct Finding {
 pub struct Report {
     pub failures: Vec<Finding>,
     pub warnings: Vec<Finding>,
+    /// The Pending and Accepted records that govern the change: the latest record of every
+    /// chain that Affects a changed file or is cited on a changed line. Decision Review loads
+    /// only these; none means there is nothing for it to read.
+    pub governed: Vec<String>,
 }
 
 impl Report {
@@ -94,6 +98,7 @@ pub async fn run(dir: &Path, options: &Options) -> Result<Report, CheckError> {
     let diff = git_diff(&root, options.base.as_deref(), git_config).await?;
     let changes = parse_diff(&diff);
     let mut report = citation_check(&changes, &records);
+    report.governed = governed(&changes, &records);
     for (file, lines) in &changes.added_lines {
         let source = match &options.base {
             // Since a base: the working tree, as `git diff <base>` compares it.
@@ -223,6 +228,8 @@ struct Changes {
     added: Vec<CitedLine>,
     /// Every line the change adds, by file (new line numbers), for Rule Checks.
     added_lines: BTreeMap<String, BTreeSet<usize>>,
+    /// Every file the change touches, by its old and its new path.
+    files: BTreeSet<String>,
 }
 
 /// Reads the Citations a `git diff -U0 --no-renames` removes and adds, and the lines it adds.
@@ -241,8 +248,10 @@ fn parse_diff(diff: &str) -> Changes {
         if in_header {
             if let Some(path) = line.strip_prefix("--- ") {
                 old_file = diff_path(path);
+                changes.files.insert(old_file.clone());
             } else if let Some(path) = line.strip_prefix("+++ ") {
                 new_file = diff_path(path);
+                changes.files.insert(new_file.clone());
             } else if let Some(hunk) = line.strip_prefix("@@ ") {
                 in_header = false;
                 (old_line, new_line) = hunk_starts(hunk);
@@ -374,6 +383,28 @@ fn citation_check(changes: &Changes, records: &BTreeMap<String, AdrDoc>) -> Repo
     report
 }
 
+/// See [`Report::governed`].
+fn governed(changes: &Changes, records: &BTreeMap<String, AdrDoc>) -> Vec<String> {
+    let live = |r: &AdrDoc| matches!(r.status, Status::Pending | Status::Accepted);
+    let affecting = changes.files.iter().flat_map(|file| {
+        records
+            .values()
+            .filter(move |r| r.superseded_by.is_none() && affects(r, file))
+    });
+    let cited = changes
+        .removed
+        .iter()
+        .chain(&changes.added)
+        .filter_map(|c| latest_in_chain(records, &c.adr_id));
+    affecting
+        .chain(cited)
+        .filter(|r| live(r))
+        .map(|r| r.adr_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// The latest record in the Supersede Chain of `adr_id`, following `superseded_by` and
 /// stopping at a missing record or a cycle.
 fn latest_in_chain<'a>(records: &'a BTreeMap<String, AdrDoc>, adr_id: &str) -> Option<&'a AdrDoc> {
@@ -393,13 +424,14 @@ fn affects(record: &AdrDoc, file: &str) -> bool {
     record.affects.iter().any(|entry| store::covers(entry, file))
 }
 
-/// The report as JSON: `{ "passed": bool, "failures": [Finding], "warnings": [Finding] }`,
-/// each Finding `{ file, line, adr_id, message }`.
+/// The report as JSON: `{ "passed": bool, "failures": [Finding], "warnings": [Finding],
+/// "governed": [ADR ID] }`, each Finding `{ file, line, adr_id, message }`.
 pub fn render_json(report: &Report) -> String {
     let value = serde_json::json!({
         "passed": report.passed(),
         "failures": report.failures,
         "warnings": report.warnings,
+        "governed": report.governed,
     });
     format!("{value}\n")
 }
@@ -415,6 +447,11 @@ pub fn render(report: &Report) -> String {
             "WARN {}:{} {}: {} (Pending Rule Check: warns until Accepted)\n",
             w.file, w.line, w.adr_id, w.message
         ));
+    }
+    if report.governed.is_empty() {
+        out.push_str("No Decision Record governs this change.\n");
+    } else {
+        out.push_str(&format!("Governed by: {}\n", report.governed.join(", ")));
     }
     if report.passed() {
         out.push_str("Citation Check passed.\n");

@@ -326,3 +326,56 @@ async fn a_removed_sql_comment_line_is_not_mistaken_for_a_file_header() {
     assert_eq!(out.code, 1, "{out:?}");
     assert!(out.stdout.contains("db/q.sql:3"), "{out:?}");
 }
+
+// --- What governs the change, for Decision Review (ticket 07) ---
+
+#[tokio::test]
+async fn json_output_lists_the_records_that_govern_the_change() {
+    let (env, repo, agent) = setup().await;
+    let tax = create(&agent, &repo, "line-rounding", &["src/tax"]).await;
+    let billing = create(&agent, &repo, "billing-cycle", &["src/billing"]).await;
+    let _unrelated = create(&agent, &repo, "ui-colours", &["ui"]).await;
+    // Cited from a file it does not Affect: cited records govern too.
+    write_file(&repo, "src/tax/total.rs", "fn total() {}\n");
+    write_file(&repo, "docs/notes.md", &format!("<!-- see {billing} -->\n"));
+    stage_all(&repo);
+
+    let out = env.adrhub(&repo, &["check", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&out.stdout).expect("JSON report");
+    let mut governed: Vec<String> = report["governed"]
+        .as_array()
+        .expect("governed")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    governed.sort();
+    let mut expected = vec![tax, billing];
+    expected.sort();
+    assert_eq!(governed, expected, "{report}");
+}
+
+#[tokio::test]
+async fn a_change_no_record_governs_reports_none() {
+    let (env, repo, agent) = setup().await;
+    create(&agent, &repo, "line-rounding", &["src/tax"]).await;
+    write_file(&repo, "docs/notes.md", "nothing to see\n");
+    stage_all(&repo);
+
+    let out = env.adrhub(&repo, &["check", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&out.stdout).expect("JSON report");
+    assert_eq!(report["governed"], serde_json::json!([]), "{report}");
+    assert!(env.adrhub(&repo, &["check"]).stdout.contains("No Decision Record governs"));
+}
+
+#[tokio::test]
+async fn a_superseded_citation_governs_through_its_latest_record() {
+    let (env, repo, agent) = setup().await;
+    let old = create(&agent, &repo, "line-rounding", &["src/tax"]).await;
+    let new = revise(&agent, &repo, "line-rounding", &["src/tax"], &[&old], "Round in cents.").await;
+    write_file(&repo, "docs/notes.md", &format!("<!-- see {old} -->\n"));
+    stage_all(&repo);
+
+    let out = env.adrhub(&repo, &["check", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&out.stdout).expect("JSON report");
+    assert_eq!(report["governed"], serde_json::json!([new]), "{report}");
+}

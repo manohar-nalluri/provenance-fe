@@ -56,6 +56,9 @@ pub struct Appended {
 /// What Add Guardrails installed, saved with the Imported repository so Remove can undo it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Installed {
+    /// The app command the Guardrails file and hook run (`<command> check`).
+    #[serde(default)]
+    pub command: PathBuf,
     pub exclude: Appended,
     #[serde(default)]
     pub hook: Option<Appended>,
@@ -104,6 +107,7 @@ pub fn add(repo: &Path, choice: &Choice) -> Result<Installed, GuardrailsError> {
     }
 
     let mut installed = Installed {
+        command: choice.command.clone(),
         exclude: Appended {
             path: exclude_path.clone(),
             text: String::new(),
@@ -115,7 +119,7 @@ pub fn add(repo: &Path, choice: &Choice) -> Result<Installed, GuardrailsError> {
         folders: Vec::new(),
     };
     let result = (|| {
-        write_new(&guide, &guardrails_file(), &mut installed)?;
+        write_new(&guide, &guardrails_file(&choice.command), &mut installed)?;
         let mut excluded = vec![format!("/{GUARDRAILS_FILE}")];
         match choice.skill {
             SkillChoice::None => {
@@ -175,8 +179,8 @@ pub fn remove(_repo: &Path, installed: &Installed) -> Result<(), GuardrailsError
 }
 
 /// Rewrites the Guardrails file with this app's version.
-pub fn refresh(repo: &Path, _installed: &Installed) -> Result<(), GuardrailsError> {
-    fs::write(repo.join(GUARDRAILS_FILE), guardrails_file())?;
+pub fn refresh(repo: &Path, installed: &Installed) -> Result<(), GuardrailsError> {
+    fs::write(repo.join(GUARDRAILS_FILE), guardrails_file(&installed.command))?;
     Ok(())
 }
 
@@ -210,26 +214,42 @@ fn file_version(text: &str) -> Option<u32> {
     rest.split_whitespace().next()?.parse().ok()
 }
 
-/// The Guardrails file as this app writes it.
-fn guardrails_file() -> String {
-    format!("{VERSION_PREFIX}{VERSION} -->\n{GUARDRAILS_BODY}")
-}
-
-const GUARDRAILS_BODY: &str = "\
+/// The Guardrails file as this app writes it, naming the app's `check` command.
+fn guardrails_file(command: &Path) -> String {
+    let check = format!("{} check", shell_quote(command));
+    format!(
+        "{VERSION_PREFIX}{VERSION} -->
 # Provenance Guardrails
 
 This repository's code must keep following its Decision Records. Provenance (the Mac app)
-wrote this file; it is not committed and is rewritten when the app updates.
+wrote this file; it is not committed, and the app rewrites it when it updates.
 
 ## Decision Review
 
-When you review a change in this repository:
+Whenever you review a change in this repository (a branch, a pull request, or work before a
+commit), also do this, keeping it cheap:
 
-1. Run `adrhub check --base <merge-base>` (the Provenance app's `check` command) over the
-   whole branch. Fix every FAIL before anything else; mention every WARN.
-2. Follow the ADR Hub MCP `review` guide (get_guide topic `review`) for the Decision Records
-   that govern the change.
-";
+1. Run the Citation Check over the whole branch, which also catches commits made with
+   `--no-verify`. `<base>` is the merge base with the branch the change will merge into
+   (`git merge-base HEAD origin/main`, say):
+
+   ```sh
+   {check} --base <base> --json
+   ```
+
+   Every entry in `failures` must be fixed: restore a removed Citation next to its code, or
+   move it with that code into a file the record Affects. Report every entry in `warnings`
+   (Pending Rule Checks); they do not block.
+2. If `governed` is empty, no Decision Record covers this change: stop here.
+3. Otherwise follow the ADR Hub MCP `review` guide (get_guide, topic `review`), reading only
+   the Decision Records listed in `governed`. Report each decision the change breaks without
+   Superseding it, with its ADR ID and the Rule it breaks.
+
+Never remove or rewrite a Citation of a Superseded record: the ADR Hub tools resolve it to the
+latest record in its chain.
+"
+    )
+}
 
 const LOCAL_SKILL: &str = "\
 ---

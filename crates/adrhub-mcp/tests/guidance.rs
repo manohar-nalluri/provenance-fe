@@ -203,3 +203,18 @@ async fn review_keeps_citations_of_superseded_records() {
         "{workflow}"
     );
 }
+
+/// Decision Review starts deterministic and cheap: `check --base`, then only the governed records.
+#[tokio::test]
+async fn review_runs_the_citation_check_first_and_skips_the_model_when_nothing_is_governed() {
+    let env = TestEnv::new().await;
+    let agent = env.connect().await;
+
+    let review = call(&agent, "get_guide", json!({ "topic": "review" }))
+        .await
+        .ok();
+    let workflow = review.split("## Workflow").nth(1).unwrap();
+    assert!(workflow.contains("check --base"), "{workflow}");
+    assert!(workflow.contains("governed"), "{workflow}");
+    assert!(workflow.to_lowercase().contains("stop"), "{workflow}");
+}
