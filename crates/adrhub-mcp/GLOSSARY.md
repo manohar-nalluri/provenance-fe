@@ -39,15 +39,15 @@ _Avoid_: effects, scope
 ### Concepts
 
 **Concept**:
-A named idea of the **Project**'s domain that **Decision Records** are tagged with, such as tax rounding.
+A named idea of the **Project**'s domain that **Decision Records** are tagged with, such as tax rounding. Its name is unique within the **Project**, ignoring case, and is never renamed. An **Agent** creates a **Concept** on purpose; tagging a **Decision Record** with an unknown name is refused.
 _Avoid_: tag, topic, keyword
 
 **Alias**:
-Another name an **Agent** may use for a **Concept**.
+Another name an **Agent** may use for a **Concept**. Within a **Project**, no **Alias** may equal another **Alias** or any **Concept**'s name, ignoring case.
 _Avoid_: synonym
 
 **Concept Glossary**:
-The **Project**'s list of **Concepts** and their **Aliases**, kept in the **Local DB**.
+The **Project**'s list of **Concepts** and their **Aliases**, kept in the **Local DB** and shared with the rest of the team through the global hub.
 _Avoid_: glossary (ambiguous with this file)
 
 ### Lifecycle
