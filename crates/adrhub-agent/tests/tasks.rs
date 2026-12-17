@@ -111,13 +111,13 @@ fn a_task_runs_with_read_only_tools_the_adr_tools_and_explicit_settings() {
     let launch = &setup.driver.launches()[0];
     assert_eq!(launch.flag_value("--session-id"), Some(task.id.as_str()));
     assert_eq!(launch.flag_value("--tools"), Some("Read,Grep,Glob,AskUserQuestion"));
-    assert_eq!(launch.flag_value("--allowedTools"), Some("Read,Grep,Glob,mcp__provenance"));
+    assert_eq!(launch.flag_value("--allowedTools"), Some("Read,Grep,Glob,mcp__adrhub"));
     for forbidden in ["Edit", "Write", "Bash"] {
         assert!(!launch.flag_value("--tools").unwrap().split(',').any(|t| t == forbidden));
     }
     assert_eq!(launch.flag_value("--setting-sources"), Some(""), "the Project's own settings and hooks are ignored");
     assert!(launch.has_flag("--strict-mcp-config"), "the Project's .mcp.json is ignored");
-    assert_eq!(launch.flag_value("--permission-prompt-tool"), Some("mcp__provenance__permission_prompt"));
+    assert_eq!(launch.flag_value("--permission-prompt-tool"), Some("mcp__adrhub__permission_prompt"));
 
     let settings: Value = serde_json::from_str(launch.flag_value("--settings").unwrap()).unwrap();
     let hook = &settings["hooks"]["PreToolUse"][0];
@@ -127,8 +127,12 @@ fn a_task_runs_with_read_only_tools_the_adr_tools_and_explicit_settings() {
     assert!(command.contains(setup.answers.path().to_str().unwrap()), "{command}");
 
     let mcp: Value = serde_json::from_str(launch.flag_value("--mcp-config").unwrap()).unwrap();
-    let args = &mcp["mcpServers"]["provenance"]["args"];
-    assert_eq!(args, &json!(["agent-tools", "--project", project("shop").id, "--task", task.id.as_str()]));
+    assert_eq!(
+        mcp,
+        json!({"mcpServers": {"adrhub": {"type": "http", "url": "http://127.0.0.1:7419/mcp",
+            "headers": {"x-adrhub-task": task.id.as_str()}}}}),
+        "only the ADR Hub server, told which Task is calling"
+    );
 
     let goal: Value = serde_json::from_str(&setup.driver.written(0)[0]).unwrap();
     assert_eq!(goal["message"]["content"], GOAL);

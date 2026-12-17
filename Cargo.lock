@@ -70,25 +70,16 @@ name = "adrhub-agent"
 version = "0.1.0"
 dependencies = [
  "adrhub-agent",
- "adrhub-agent-tools",
  "adrhub-domain",
+ "adrhub-mcp",
  "async-channel",
+ "mongodb",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
  "uuid",
-]
-
-[[package]]
-name = "adrhub-agent-tools"
-version = "0.1.0"
-dependencies = [
- "adrhub-domain",
- "adrhub-store",
- "serde",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -96,21 +87,22 @@ name = "adrhub-app"
 version = "0.1.0"
 dependencies = [
  "adrhub-agent",
- "adrhub-agent-tools",
  "adrhub-domain",
- "adrhub-store",
+ "adrhub-mcp",
  "adrhub-sync-client",
  "async-channel",
  "base64 0.22.1",
  "gpui",
  "gpui_platform",
  "keyring",
+ "mongodb",
  "rand 0.9.5",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
+ "tokio",
  "ureq",
  "url",
 ]
@@ -128,6 +120,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
+ "http",
  "mongodb",
  "reqwest",
  "rmcp",
@@ -143,17 +136,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "adrhub-store"
-version = "0.1.0"
-dependencies = [
- "adrhub-domain",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
 ]
 
 [[package]]
@@ -4407,7 +4389,6 @@ name = "provenance-fe"
 version = "0.1.0"
 dependencies = [
  "adrhub-agent",
- "adrhub-agent-tools",
  "adrhub-app",
 ]
 

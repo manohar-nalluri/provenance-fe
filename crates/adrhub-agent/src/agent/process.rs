@@ -118,6 +118,9 @@ impl Shared {
                         c.record.answers.clear();
                         c.record.waiting_since = Some(now);
                         c.record.expiry_warned = false;
+                        if let Some(notice) = &self.config.resume_notice {
+                            notice.waiting(&c.record.id, &c.record.project);
+                        }
                         c.emit(ConversationEvent::QuestionsAsked(batch));
                         c.set_state(ConversationState::WaitingForAnswers);
                     }

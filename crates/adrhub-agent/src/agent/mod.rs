@@ -30,12 +30,15 @@ use crate::{
 /// One Conversation's event stream.
 pub type Events = async_channel::Receiver<ConversationEvent>;
 
-/// How the Agent starts the app's MCP server (the ADR tools).
+/// The ADR Hub MCP server the Agent uses, reached over Streamable HTTP. One server serves
+/// every Conversation; each call names its Project by repo path.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpServerCommand {
-    pub program: PathBuf,
-    /// Arguments before the per-Conversation ones (`--project …`, `--task …`).
-    pub args: Vec<String>,
+pub struct McpServer {
+    pub url: String,
+    /// The header a Task's calls carry with its Conversation id, for its change log.
+    pub task_header: String,
+    /// The server's permission prompt tool (its tool name, e.g. `permission_prompt`).
+    pub permission_prompt_tool: String,
 }
 
 /// How Claude Code runs the question-deferring hook (see [`crate::hook`]);
@@ -49,6 +52,8 @@ pub struct HookCommand {
 /// Supplies a note for the Agent when a Task resumes after waiting for Answers, e.g.
 /// which ADRs it had looked at changed in the meantime. Handed over with the Answers.
 pub trait ResumeNotice: Send + Sync {
+    /// The Task has just started waiting for Answers (e.g. to remember what it saw).
+    fn waiting(&self, _task: &ConversationId, _project: &Project) {}
     fn notice(&self, task: &ConversationId, project: &Project) -> Option<String>;
 }
 
@@ -69,7 +74,7 @@ pub struct AgentConfig {
     pub driver: Arc<dyn ProcessDriver>,
     /// The `claude` executable.
     pub program: PathBuf,
-    pub mcp_server: McpServerCommand,
+    pub mcp_server: McpServer,
     pub hook: HookCommand,
     /// Where Answers are handed to the hook, one file per deferred question call.
     pub answers_dir: PathBuf,
@@ -87,14 +92,13 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// Defaults: the app's own binary serves the Agent's tools (`agent-tools`) and runs the
-    /// hook (`agent-hook`).
-    pub fn new(driver: Arc<dyn ProcessDriver>) -> Self {
+    /// Defaults: the app's own binary runs the hook (`agent-hook`).
+    pub fn new(driver: Arc<dyn ProcessDriver>, mcp_server: McpServer) -> Self {
         let app = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("provenance"));
         Self {
             driver,
             program: installation::default_program(),
-            mcp_server: McpServerCommand { program: app.clone(), args: vec!["agent-tools".into()] },
+            mcp_server,
             hook: HookCommand { program: app, args: vec!["agent-hook".into()] },
             answers_dir: std::env::temp_dir().join("provenance-answers"),
             extra_args: vec![],
@@ -254,7 +258,7 @@ impl Agent {
     pub fn start_chat(&self, project: Project) -> Result<Started, AgentError> {
         self.check_installation()?;
         let id = ConversationId::new();
-        let setup = self.chat_setup(&project);
+        let setup = self.chat_setup();
         let mut conversations = self.shared.conversations.lock().unwrap();
         self.start(&mut conversations, id, ConversationKind::Chat, project, setup, None)
     }
@@ -263,7 +267,7 @@ impl Agent {
     pub fn start_task(&self, project: Project, goal: &str) -> Result<Started, AgentError> {
         self.check_installation()?;
         let id = ConversationId::new();
-        let setup = self.task_setup(&project, &id);
+        let setup = self.task_setup(&id);
         let mut conversations = self.shared.conversations.lock().unwrap();
         // Two Tasks in one Project could overwrite each other's ADR changes.
         if conversations.values().any(|c| c.is_task() && c.record.project.id == project.id && !c.record.state.is_final()) {
@@ -324,7 +328,7 @@ impl Agent {
                 ref s if !s.is_final() => return Err(AgentError::TaskInProgress),
                 _ => {
                     conversation.record.kind = ConversationKind::Chat;
-                    conversation.record.setup = self.chat_setup(&conversation.record.project);
+                    conversation.record.setup = self.chat_setup();
                     conversation.set_state(ConversationState::Idle);
                     conversation.save();
                 }

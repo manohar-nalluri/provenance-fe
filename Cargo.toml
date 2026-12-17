@@ -4,10 +4,8 @@ members = [
     "crates/adrhub-sync-client",
     "crates/adrhub-app",
     "crates/adrhub-domain",
-    "crates/adrhub-store",
     "crates/adrhub-mcp",
     "crates/adrhub-agent",
-    "crates/adrhub-agent-tools",
 ]
 resolver = "3"
 
@@ -19,4 +17,3 @@ edition = "2024"
 [dependencies]
 adrhub-agent = { path = "crates/adrhub-agent" }
 adrhub-app = { path = "crates/adrhub-app" }
-adrhub-agent-tools = { path = "crates/adrhub-agent-tools" }

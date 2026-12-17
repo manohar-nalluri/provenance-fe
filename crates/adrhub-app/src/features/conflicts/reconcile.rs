@@ -1,20 +1,108 @@
-//! The reconciliation Task: settle every Conflict between a Project's local ADRs and
-//! its hub ADRs before the Initial Upload (Manohar-ADR-002).
+//! The reconciliation Task: before a Project's Initial Upload, decide for each ADR file still in
+//! the repo whether it is imported into ADR Hub (as it is, or Superseding a record already
+//! there) or left out. Records live in the Local DB, not the repo (adrhub-mcp ADR 0001), and
+//! are never edited (ADR 0004): importing only creates new records. Files are never touched.
 
-use std::{fmt::Write as _, sync::Arc, thread};
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+};
 
 use adrhub_agent::{Agent, AgentError, ConversationEvent, ConversationId, Events, Project, ResumeNotice, Started};
-use adrhub_domain::{Adr, Origin, ProjectId};
-use adrhub_store::{AdrStore, StoreError, TaskJournal};
+use adrhub_domain::ProjectId;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::gate::InitialUploadGate;
+
+/// Where a Project keeps its ADR files, relative to the repo root.
+pub const ADR_FOLDER: &str = "docs/adr";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReconcileError {
     #[error(transparent)]
     Agent(#[from] AgentError),
-    #[error(transparent)]
-    Store(#[from] StoreError),
+    #[error("could not read the records already in ADR Hub: {0}")]
+    Hub(String),
+    #[error("could not read the Project's ADR files: {0}")]
+    Files(String),
+}
+
+/// One ADR file in the repo, not yet in ADR Hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdrFile {
+    /// Relative to the repo root.
+    pub path: String,
+    /// The ADR ID the file declares (`id:` line), or its file name.
+    pub id: String,
+    pub title: String,
+    /// SHA-256 of the contents, to notice edits.
+    pub hash: String,
+}
+
+/// A record already in ADR Hub for the Project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubRecord {
+    pub adr_id: String,
+    pub status: String,
+    pub title: String,
+    pub superseded_by: Option<String>,
+}
+
+/// Reads the records already in ADR Hub (the Local DB) for a Project.
+pub trait HubRecords: Send + Sync {
+    fn records(&self, project: &Project) -> Result<Vec<HubRecord>, String>;
+}
+
+/// The repo's ADR files, sorted by path. A missing ADR folder means none.
+pub fn adr_files(repo: &Path) -> Result<Vec<AdrFile>, String> {
+    let mut files = vec![];
+    collect(repo, &repo.join(ADR_FOLDER), &mut files).map_err(|e| e.to_string())?;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+fn collect(repo: &Path, dir: &Path, out: &mut Vec<AdrFile>) -> std::io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect(repo, &path, out)?;
+        } else if path.extension().is_some_and(|e| e == "md") {
+            let text = fs::read_to_string(&path)?;
+            out.push(parse_file(repo, &path, &text));
+        }
+    }
+    Ok(())
+}
+
+fn parse_file(repo: &Path, path: &Path, text: &str) -> AdrFile {
+    let field = |name: &str| {
+        text.lines().find_map(|l| {
+            let (key, value) = l.split_once(':')?;
+            (key.trim().eq_ignore_ascii_case(name) && !value.trim().is_empty()).then(|| value.trim().to_owned())
+        })
+    };
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let heading = text.lines().find_map(|l| l.strip_prefix("# ").map(|t| t.trim().to_owned()));
+    AdrFile {
+        path: path.strip_prefix(repo).unwrap_or(path).display().to_string(),
+        id: field("id").unwrap_or_else(|| stem.clone()),
+        title: field("title").or(heading).unwrap_or(stem),
+        hash: hex(&Sha256::digest(text.as_bytes())),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Starts reconciliation Tasks and keeps the Initial Upload gate in step with them.
@@ -22,21 +110,22 @@ pub enum ReconcileError {
 /// never spent without them.
 pub struct Reconciliation {
     agent: Agent,
-    store: Arc<dyn AdrStore>,
+    hub: Arc<dyn HubRecords>,
     gate: Arc<InitialUploadGate>,
 }
 
 impl Reconciliation {
-    pub fn new(agent: Agent, store: Arc<dyn AdrStore>, gate: Arc<InitialUploadGate>) -> Self {
-        Self { agent, store, gate }
+    pub fn new(agent: Agent, hub: Arc<dyn HubRecords>, gate: Arc<InitialUploadGate>) -> Self {
+        Self { agent, hub, gate }
     }
 
     /// Start reconciling `project` (an explicit User action). The returned stream
     /// carries every event of the Task (Questions, state changes, …).
     pub fn start(&self, project: &Project) -> Result<Started, ReconcileError> {
-        let local: Vec<Adr> = self.store.list(&project.id, Origin::Local)?.into_iter().map(|s| s.adr).collect();
-        let hub: Vec<Adr> = self.store.list(&project.id, Origin::Hub)?.into_iter().map(|s| s.adr).collect();
-        let started = self.agent.start_task(project.clone(), &reconciliation_goal(&project.id, &local, &hub))?;
+        let files = adr_files(&project.working_folder).map_err(ReconcileError::Files)?;
+        let hub = self.hub.records(project).map_err(ReconcileError::Hub)?;
+        let goal = reconciliation_goal(&project.working_folder, &files, &hub);
+        let started = self.agent.start_task(project.clone(), &goal)?;
         self.gate.hold(&project.id, started.id.clone());
         let events = self.follow(project.id.clone(), started.id.clone(), started.events);
         Ok(Started { id: started.id, events })
@@ -70,76 +159,130 @@ impl Reconciliation {
     }
 }
 
-/// Local and hub ADRs that share an ADR ID: Conflicts that must always be settled.
-pub fn same_id_conflicts<'a>(local: &'a [Adr], hub: &'a [Adr]) -> Vec<(&'a Adr, &'a Adr)> {
-    local.iter().filter_map(|l| hub.iter().find(|h| h.id == l.id).map(|h| (l, h))).collect()
+/// ADR files whose declared ADR ID is already a record in ADR Hub: Conflicts that must be settled.
+pub fn same_id_conflicts<'a>(files: &'a [AdrFile], hub: &'a [HubRecord]) -> Vec<(&'a AdrFile, &'a HubRecord)> {
+    files.iter().filter_map(|f| hub.iter().find(|h| h.adr_id == f.id).map(|h| (f, h))).collect()
 }
 
 /// The Task's goal: what to do, where to look, and the Conflicts known up front.
-pub fn reconciliation_goal(project: &ProjectId, local: &[Adr], hub: &[Adr]) -> String {
-    let mut prompt = format!(
-        "Reconcile the local ADRs of the Project {project} with its ADRs on the hub, before the Initial Upload.\n\n\
-         There are {} local ADRs and {} hub ADRs. Use the provenance tools: list_local_adrs and list_hub_adrs \
-         list every ADR, and read_adr reads one in full.\n\n\
-         A Conflict is a local ADR and a hub ADR that cannot both stand as they are: they share an ADR ID, or \
-         their decisions contradict each other, even when their Affects paths differ. Judge every pair yourself.\n\n",
-        local.len(),
+pub fn reconciliation_goal(repo: &Path, files: &[AdrFile], hub: &[HubRecord]) -> String {
+    let repo = repo.display();
+    let mut goal = format!(
+        "Reconcile this Project's ADR files with the records already in ADR Hub, before the Project's \
+         Initial Upload. Pass repo_path \"{repo}\" to every ADR Hub tool.\n\n\
+         ADR files in the repo ({}), which are not in ADR Hub yet:\n",
+        files.len()
+    );
+    for f in files {
+        let _ = writeln!(goal, "- {} (ADR ID {}): \"{}\"", f.path, f.id, f.title);
+    }
+    let _ = write!(
+        goal,
+        "\nADR Hub already holds {} records for this Project. List them with list_adrs \
+         (include_rejected and include_superseded to see all) and read them with get_adr.\n\n\
+         A Conflict is an ADR file and a record that cannot both stand as they are: they share an \
+         ADR ID, or their decisions contradict each other, even when their Affects differ. Judge \
+         every pair yourself; read each file with Read.\n\n",
         hub.len()
     );
-    let conflicts = same_id_conflicts(local, hub);
+    let conflicts = same_id_conflicts(files, hub);
     if conflicts.is_empty() {
-        prompt.push_str("No local ADR shares an ADR ID with a hub ADR.\n\n");
+        goal.push_str("No ADR file shares an ADR ID with a record in ADR Hub.\n\n");
     } else {
-        prompt.push_str("These local and hub ADRs share an ADR ID. Each is a Conflict you must settle:\n");
-        for (l, h) in conflicts {
-            let _ = writeln!(prompt, "- {}: local \"{}\" / hub \"{}\"", l.id, l.title, h.title);
+        goal.push_str("These ADR files share an ADR ID with a record in ADR Hub. Each is a Conflict you must settle:\n");
+        for (f, h) in conflicts {
+            let _ = writeln!(goal, "- {} and record {} (\"{}\", {})", f.path, h.adr_id, h.title, h.status);
         }
-        prompt.push('\n');
+        goal.push('\n');
     }
-    prompt.push_str(
-        "Settle each Conflict with one of these outcomes:\n\
-         - both stand: change nothing;\n\
-         - the local ADR Supersedes the hub ADR (supersede_adrs, newer = the local ADR);\n\
-         - the hub ADR Supersedes the local ADR (supersede_adrs, newer = the hub ADR);\n\
-         - the local ADR is Rejected (reject_local_adr). It is left out of the upload and its file stays.\n\
-         Give a reason with every change; it goes in the change log. Do not edit files.\n\
+    goal.push_str(
+        "Decide every ADR file with exactly one of:\n\
+         - import it as it is (import_adr_file);\n\
+         - import it so it Supersedes the records it replaces (import_adr_file with their ADR IDs in supersedes);\n\
+         - leave it out, e.g. because a record in ADR Hub replaces it (skip_adr_file).\n\
+         Records are never edited, and files are never changed or deleted. Give a reason with every \
+         decision; it goes in the change log.\n\
          Ask with AskUserQuestion only when you cannot decide. Put all your doubts in one batch, each with choices.\n\
-         When every Conflict is settled, reply with a short summary of what you did.",
+         When every file is decided, reply with a short summary of what you did.",
     );
-    prompt
+    goal
 }
 
-/// Tells a resumed Task which ADRs it had read or changed have changed while it
-/// waited for Answers, so it re-reads them instead of acting on stale copies.
+/// What a waiting Task had seen: its Project's ADR files and records.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Snapshot {
+    files: BTreeMap<String, String>,
+    records: BTreeMap<String, (String, Option<String>)>,
+}
+
+/// Tells a resumed Task which ADR files and ADR Hub records changed while it waited for
+/// Answers, so it re-reads them instead of acting on stale copies. What it saw is kept in
+/// `dir` (one file per Task), so a wait survives the app quitting.
 pub struct ChangedAdrsNotice {
-    pub store: Arc<dyn AdrStore>,
-    pub journal: Arc<dyn TaskJournal>,
+    pub dir: PathBuf,
+    pub hub: Arc<dyn HubRecords>,
 }
 
 impl ChangedAdrsNotice {
-    /// The ADRs the Task saw whose stored copy has moved on since.
+    fn snapshot(&self, project: &Project) -> Snapshot {
+        let files = adr_files(&project.working_folder).unwrap_or_default();
+        let records = self.hub.records(project).unwrap_or_default();
+        Snapshot {
+            files: files.into_iter().map(|f| (f.path, f.hash)).collect(),
+            records: records.into_iter().map(|r| (r.adr_id, (r.status, r.superseded_by))).collect(),
+        }
+    }
+
+    fn path(&self, task: &ConversationId) -> PathBuf {
+        self.dir.join(format!("{task}.json"))
+    }
+
+    /// What changed since the Task started waiting, in plain words.
     pub fn changed(&self, task: &ConversationId, project: &Project) -> Vec<String> {
-        let seen = self.journal.seen(task.as_str()).unwrap_or_default();
-        seen.into_iter()
-            .filter(|(adr, revision)| match self.store.get(&project.id, adr) {
-                Ok(Some(now)) => now.revision != *revision,
-                Ok(None) => true,
-                Err(_) => false,
-            })
-            .map(|(adr, _)| adr.to_string())
-            .collect()
+        let Some(before) = fs::read(self.path(task)).ok().and_then(|b| serde_json::from_slice::<Snapshot>(&b).ok())
+        else {
+            return vec![];
+        };
+        let now = self.snapshot(project);
+        let mut changed = vec![];
+        for (path, hash) in &before.files {
+            match now.files.get(path) {
+                Some(h) if h == hash => {}
+                Some(_) => changed.push(format!("the file {path} was edited")),
+                None => changed.push(format!("the file {path} was removed")),
+            }
+        }
+        for path in now.files.keys().filter(|p| !before.files.contains_key(*p)) {
+            changed.push(format!("the file {path} was added"));
+        }
+        for (id, (status, by)) in &now.records {
+            match before.records.get(id) {
+                Some((s, b)) if s == status && b == by => {}
+                Some(_) => changed.push(format!("record {id} is now {status}")),
+                None => changed.push(format!("record {id} was added ({status})")),
+            }
+        }
+        changed
     }
 }
 
 impl ResumeNotice for ChangedAdrsNotice {
+    fn waiting(&self, task: &ConversationId, project: &Project) {
+        let snapshot = self.snapshot(project);
+        let result = fs::create_dir_all(&self.dir)
+            .and_then(|_| fs::write(self.path(task), serde_json::to_vec(&snapshot).unwrap_or_default()));
+        if let Err(e) = result {
+            eprintln!("provenance: could not remember what the waiting Task saw: {e}");
+        }
+    }
+
     fn notice(&self, task: &ConversationId, project: &Project) -> Option<String> {
         let changed = self.changed(task, project);
-        if changed.is_empty() {
-            return None;
-        }
-        Some(format!(
-            "While you waited for Answers, these ADRs you had looked at changed: {}. Re-read them before acting on them.",
-            changed.join(", ")
-        ))
+        (!changed.is_empty()).then(|| {
+            format!(
+                "While you waited for Answers: {}. Re-read them before deciding anything that depends on them.",
+                changed.join("; ")
+            )
+        })
     }
 }

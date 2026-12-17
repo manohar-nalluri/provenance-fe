@@ -54,35 +54,63 @@ fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Build the app's MCP server binary and return its path.
-fn mcp_binary() -> PathBuf {
-    let status = Command::new(env!("CARGO"))
-        .args(["build", "-q", "-p", "adrhub-agent-tools", "--bin", "adrhub-agent-tools"])
-        .status()
-        .expect("cargo build adrhub-agent-tools");
-    assert!(status.success());
-    let target =
-        std::env::var("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|_| manifest_dir().join("../../target"));
-    target.join("debug/adrhub-agent-tools")
+/// The ADR Hub MCP server for contract runs: the real server in-process on an ephemeral
+/// localhost port, against the local MongoDB replica set (`TEST_MONGO_URI` overrides), in a
+/// database reset at the start of each run, with the contract Project linked.
+struct Hub {
+    url: String,
+}
+
+const CONTRACT_PROJECT: &str = "github.com/acme/contract-test";
+const CONTRACT_DB: &str = "adrhub_contract_test";
+
+fn hub() -> &'static Hub {
+    static HUB: std::sync::OnceLock<Hub> = std::sync::OnceLock::new();
+    HUB.get_or_init(|| {
+        let runtime: &'static tokio::runtime::Runtime =
+            Box::leak(Box::new(tokio::runtime::Runtime::new().expect("tokio runtime")));
+        let uri = std::env::var("TEST_MONGO_URI").unwrap_or_else(|_| adrhub_mcp::DEFAULT_MONGO_URI.to_owned());
+        runtime.block_on(async {
+            let db = mongodb::Client::with_uri_str(&uri).await.expect("MongoDB").database(CONTRACT_DB);
+            db.drop().await.expect("reset contract database");
+            db.collection::<mongodb::bson::Document>("projects")
+                .insert_one(mongodb::bson::doc! { "identifier": CONTRACT_PROJECT, "created_at": mongodb::bson::DateTime::now() })
+                .await
+                .expect("link the contract Project");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let config = adrhub_mcp::Config {
+                mongo_uri: uri.clone(),
+                mongo_db: CONTRACT_DB.into(),
+                port: 0,
+                git_global_config: Some(PathBuf::from("/dev/null")),
+            };
+            let server = adrhub_mcp::start(config, listener).await.expect("ADR Hub server starts");
+            let url = format!("http://{}/mcp", server.addr());
+            std::mem::forget(server);
+            Hub { url }
+        })
+    })
 }
 
 fn quote(p: &Path) -> String {
     format!("'{}'", p.display().to_string().replace('\'', r"'\''"))
 }
 
-fn mcp_config(caller_args: &[&str]) -> String {
-    let mut args = vec!["--data-dir".to_string(), contract_store(), "--project".into(), "contract-test".into()];
-    args.extend(caller_args.iter().map(|s| s.to_string()));
-    json!({"mcpServers": {"provenance": {"type": "stdio", "command": mcp_binary(), "args": args}}}).to_string()
+fn mcp_config(task: Option<&str>) -> String {
+    let mut entry = json!({"type": "http", "url": hub().url});
+    if let Some(task) = task {
+        entry["headers"] = json!({ adrhub_mcp::TASK_HEADER: task });
+    }
+    json!({"mcpServers": {"adrhub": entry}}).to_string()
 }
 
 fn chat_setup() -> PermissionSetup {
     PermissionSetup {
         tools: None,
-        allowed_tools: ["Read", "Grep", "Glob", "mcp__provenance"].map(String::from).to_vec(),
+        allowed_tools: ["Read", "Grep", "Glob", "mcp__adrhub"].map(String::from).to_vec(),
         permission_mode: "default".into(),
         settings: "{}".into(),
-        mcp_config: mcp_config(&[]),
+        mcp_config: mcp_config(None),
         permission_prompt: PermissionPrompt::Live,
     }
 }
@@ -91,18 +119,18 @@ fn task_setup(id: &str, answers_dir: &Path) -> PermissionSetup {
     let hook_command = format!("{} --answers-dir {}", quote(Path::new(env!("CARGO_BIN_EXE_adrhub-agent-hook"))), quote(answers_dir));
     PermissionSetup {
         tools: Some(["Read", "Grep", "Glob", "AskUserQuestion"].map(String::from).to_vec()),
-        allowed_tools: ["Read", "Grep", "Glob", "mcp__provenance"].map(String::from).to_vec(),
+        allowed_tools: ["Read", "Grep", "Glob", "mcp__adrhub"].map(String::from).to_vec(),
         permission_mode: "default".into(),
         settings: json!({"hooks": {"PreToolUse": [{"matcher": hook::QUESTION_TOOL, "hooks": [{"type": "command", "command": hook_command}]}]}})
             .to_string(),
-        mcp_config: mcp_config(&["--task", id]),
-        permission_prompt: PermissionPrompt::McpTool(adrhub_agent_tools::PERMISSION_PROMPT_TOOL.into()),
+        mcp_config: mcp_config(Some(id)),
+        permission_prompt: PermissionPrompt::McpTool(format!("mcp__adrhub__{}", adrhub_mcp::PERMISSION_PROMPT_TOOL)),
     }
 }
 
-/// The MCP server's data folder for contract runs.
-fn contract_store() -> String {
-    std::env::temp_dir().join("provenance-contract-store").display().to_string()
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git").args(args).current_dir(dir).status().expect("git").success();
+    assert!(ok, "git {args:?} failed");
 }
 
 struct Workspace {
@@ -114,8 +142,13 @@ impl Workspace {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        std::fs::create_dir(root.join("project")).unwrap();
-        std::fs::write(root.join("project/notes.txt"), "hello world\n").unwrap();
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("notes.txt"), "hello world\n").unwrap();
+        // A clone of the contract Project, so the ADR Hub server can tell which Project it is.
+        git(&project, &["init", "-q"]);
+        git(&project, &["remote", "add", "origin", "git@github.com:acme/contract-test.git"]);
+        git(&project, &["config", "user.email", "contract@example.com"]);
         Self { _dir: dir, root }
     }
     fn project(&self) -> PathBuf {
@@ -407,7 +440,7 @@ fn a_task_question_is_deferred_and_resumed_with_answers() {
     let init = init_of(&turn);
     assert_eq!(init["session_id"], id.as_str());
     assert_eq!(builtin_tools(&init), ["AskUserQuestion", "Glob", "Grep", "Read"], "re-sent tool rules honoured");
-    assert!(init["tools"].as_array().unwrap().contains(&json!("mcp__provenance__supersede_adrs")), "ADR tools offered");
+    assert!(init["tools"].as_array().unwrap().contains(&json!("mcp__adrhub__import_adr_file")), "ADR Hub tools offered");
     assert_eq!(init["permissionMode"], "default");
     let joined = turn.join("\n");
     assert!(joined.contains(r#"\"Which database should we use?\"=\"Postgres\""#) || joined.contains("Postgres"), "answers accepted");
@@ -447,19 +480,23 @@ fn resume_does_not_restore_the_permission_setup_by_itself() {
 #[test]
 #[ignore = "runs the real claude; see the module docs"]
 fn the_agent_runs_a_task_through_questions_end_to_end() {
-    use adrhub_agent::{Agent, AgentConfig, ConversationEvent, ConversationState, HookCommand, McpServerCommand, Project};
+    use adrhub_agent::{Agent, AgentConfig, ConversationEvent, ConversationState, HookCommand, McpServer, Project};
     use std::sync::Arc;
 
     if !enabled() {
         return;
     }
     let ws = Workspace::new();
-    let mut config = AgentConfig::new(Arc::new(SystemDriver));
+    let server = McpServer {
+        url: hub().url.clone(),
+        task_header: adrhub_mcp::TASK_HEADER.into(),
+        permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
+    };
+    let mut config = AgentConfig::new(Arc::new(SystemDriver), server);
     config.program = program();
     config.extra_args = extra_args();
     config.answers_dir = ws.answers();
     config.hook = HookCommand { program: env!("CARGO_BIN_EXE_adrhub-agent-hook").into(), args: vec![] };
-    config.mcp_server = McpServerCommand { program: mcp_binary(), args: vec!["--data-dir".into(), contract_store()] };
     let agent = Agent::new(config).unwrap();
     agent.check_installation().expect("claude installed, signed in and new enough");
 
@@ -487,4 +524,58 @@ fn the_agent_runs_a_task_through_questions_end_to_end() {
         }
     }
     assert!(text.contains("Postgres"), "{text}");
+}
+
+#[test]
+#[ignore = "runs the real claude; see the module docs"]
+fn a_real_task_imports_an_adr_file_and_its_change_log_names_the_task() {
+    use adrhub_agent::{Agent, AgentConfig, ConversationEvent, ConversationState, McpServer, Project};
+    use std::sync::Arc;
+
+    if !enabled() {
+        return;
+    }
+    let ws = Workspace::new();
+    std::fs::create_dir_all(ws.project().join("docs/adr")).unwrap();
+    std::fs::write(ws.project().join("docs/adr/0001-use-postgres.md"), "id: Sam-ADR-001\ntitle: Use Postgres\n\nWe store orders in Postgres.\n").unwrap();
+    let server = McpServer {
+        url: hub().url.clone(),
+        task_header: adrhub_mcp::TASK_HEADER.into(),
+        permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
+    };
+    let mut config = AgentConfig::new(Arc::new(SystemDriver), server);
+    config.program = program();
+    config.extra_args = extra_args();
+    config.answers_dir = ws.answers();
+    config.hook.program = env!("CARGO_BIN_EXE_adrhub-agent-hook").into();
+    config.hook.args = vec![];
+    let agent = Agent::new(config).unwrap();
+
+    let project = Project { id: adrhub_agent::ProjectId("contract-test".into()), working_folder: ws.project() };
+    let goal = format!(
+        "Import the ADR file docs/adr/0001-use-postgres.md into ADR Hub with the adrhub import_adr_file tool: \
+         repo_path \"{}\", file \"docs/adr/0001-use-postgres.md\", functional_name \"use-postgres\", title \"Use Postgres\", \
+         problem_statement \"We need a database for orders.\", decisions_taken \"Store orders in Postgres.\", \
+         affects [\"src/db\"], concepts [\"Storage\"], reason \"contract test import\". Then reply done.",
+        ws.project().display()
+    );
+    let task = agent.start_task(project, &goal).unwrap();
+    loop {
+        match task.events.recv_blocking().expect("events") {
+            ConversationEvent::StateChanged(ConversationState::Done) => break,
+            ConversationEvent::StateChanged(s) if s.is_final() => panic!("Task ended as {s:?}"),
+            _ => {}
+        }
+    }
+
+    let uri = std::env::var("TEST_MONGO_URI").unwrap_or_else(|_| adrhub_mcp::DEFAULT_MONGO_URI.to_owned());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let log = runtime.block_on(async {
+        let db = adrhub_mcp::LocalDb::connect(&uri, CONTRACT_DB).await.unwrap();
+        db.change_log(task.id.as_str()).await.unwrap()
+    });
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0].file, "docs/adr/0001-use-postgres.md");
+    assert_eq!(log[0].reason, "contract test import");
+    assert!(matches!(&log[0].outcome, adrhub_mcp::reconciliation::Outcome::Imported { adr_id, .. } if adr_id.ends_with("use-postgres")));
 }

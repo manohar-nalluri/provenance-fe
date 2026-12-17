@@ -120,6 +120,28 @@ impl TestEnv {
         self.connect_with_roots(None).await
     }
 
+    /// A connection made for one of the Mac app's Tasks (sends the Task header).
+    pub async fn connect_as_task(&self, task: &str) -> RunningService<RoleClient, Agent> {
+        use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+        let headers = std::collections::HashMap::from([(
+            http::HeaderName::from_static(adrhub_mcp::TASK_HEADER),
+            http::HeaderValue::from_str(task).expect("header value"),
+        )]);
+        let config = StreamableHttpClientTransportConfig::with_uri(self.url.as_str()).custom_headers(headers);
+        Agent { roots: None }
+            .serve(StreamableHttpClientTransport::from_config(config))
+            .await
+            .expect("task connects")
+    }
+
+    /// The Mac app's read access to this test's Local DB.
+    pub async fn local_db(&self) -> adrhub_mcp::LocalDb {
+        adrhub_mcp::LocalDb::connect(&mongo_uri(), &self.db_name)
+            .await
+            .expect("local db")
+            .with_git_global_config("/dev/null")
+    }
+
     /// An Agent connection whose client advertises these MCP roots (None = no roots capability).
     pub async fn connect_with_roots(
         &self,

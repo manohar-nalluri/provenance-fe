@@ -16,7 +16,7 @@ pub mod launch;
 mod protocol;
 pub mod records;
 
-pub use agent::{Agent, AgentConfig, Clock, Events, HookCommand, McpServerCommand, ResumeNotice, Started, SystemClock};
+pub use agent::{Agent, AgentConfig, Clock, Events, HookCommand, McpServer, ResumeNotice, Started, SystemClock};
 pub use conversation::{
     Choice, ConversationEvent, ConversationId, ConversationKind, ConversationState, PermissionRequest, Project,
     ProjectId, Question, QuestionBatch,

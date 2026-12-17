@@ -1,8 +1,11 @@
-//! The reconciliation Task end to end: the Agent crate with its fake driver, the
-//! Agent's ADR tools (MCP server) and the in-memory store, all through public interfaces.
+//! The reconciliation Task end to end: the Agent crate with its fake driver, the repo's ADR
+//! files, and the records already in ADR Hub. Most tests use a fake [`HubRecords`]; the demo
+//! runs the real ADR Hub server against the local MongoDB, and the scripted Agent calls its
+//! tools over HTTP the way Claude Code does.
 
 use std::{
     path::{Path, PathBuf},
+    process::Command,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -10,23 +13,34 @@ use std::{
 use adrhub_agent::{
     fake::{lines, FakeDriver, FakeScript},
     hook::{self, Answer},
-    Agent, AgentConfig, ConversationEvent, ConversationState, Events, HookCommand, McpServerCommand, Project,
+    records::InMemoryRecordStore,
+    Agent, AgentConfig, ConversationEvent, ConversationState, Events, HookCommand, McpServer, Project, ProjectId,
 };
-use adrhub_domain::{Adr, AdrId, AdrRef, Origin, ProjectId, Status};
-use adrhub_agent_tools::{AdrToolServer, Caller};
-use adrhub_store::{upload_set, AdrStore, InMemoryAdrStore, InMemoryTaskJournal, TaskJournal};
 use serde_json::{json, Value};
 
 use super::*;
 
-const PROJECT: &str = "git@github.com:acme/shop.git";
+const IDENTIFIER: &str = "github.com/acme/shop";
+const ORIGIN: &str = "git@github.com:acme/shop.git";
 
-fn pid() -> ProjectId {
-    ProjectId(PROJECT.into())
+fn fixture(name: &str) -> Vec<String> {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../adrhub-agent/tests/fixtures").join(format!("{name}.jsonl"));
+    lines(&std::fs::read_to_string(path).unwrap())
 }
 
-fn project() -> Project {
-    Project { id: pid(), working_folder: PathBuf::from("/work/shop") }
+fn pid() -> ProjectId {
+    ProjectId(ORIGIN.into())
+}
+
+fn write(repo: &Path, rel: &str, text: &str) {
+    let path = repo.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    assert!(Command::new("git").args(args).current_dir(dir).status().unwrap().success());
 }
 
 /// Every Answers hand-over currently in `dir`, as the hook would read them.
@@ -41,103 +55,102 @@ fn handoffs_in(dir: &Path) -> Vec<hook::Handoff> {
         .unwrap_or_default()
 }
 
-fn fixture(name: &str) -> Vec<String> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../adrhub-agent/tests/fixtures").join(format!("{name}.jsonl"));
-    lines(&std::fs::read_to_string(path).unwrap())
+#[derive(Default)]
+struct FakeHub(Mutex<Vec<HubRecord>>);
+
+impl HubRecords for FakeHub {
+    fn records(&self, _: &Project) -> Result<Vec<HubRecord>, String> {
+        Ok(self.0.lock().unwrap().clone())
+    }
 }
 
-fn adr(origin: Origin, id: &str, title: &str, affects: &str) -> Adr {
-    Adr {
-        project: ProjectId(PROJECT.into()),
-        origin,
-        id: AdrId(id.into()),
-        title: title.into(),
-        status: Status::Accepted,
-        affects: vec![affects.into()],
-        supersedes: vec![],
-        superseded_by: vec![],
-        body: format!("We decided: {title}."),
-        file: (origin == Origin::Local).then(|| PathBuf::from(format!("/work/shop/docs/adr/{id}.md"))),
-    }
+fn record(id: &str, title: &str, status: &str) -> HubRecord {
+    HubRecord { adr_id: id.into(), status: status.into(), title: title.into(), superseded_by: None }
 }
 
 struct World {
     driver: Arc<FakeDriver>,
-    store: Arc<InMemoryAdrStore>,
-    journal: Arc<InMemoryTaskJournal>,
+    repo: tempfile::TempDir,
     answers: tempfile::TempDir,
+    waiting: tempfile::TempDir,
     uploads: Arc<Mutex<Vec<String>>>,
     gate: Arc<InitialUploadGate>,
     agent: Agent,
     reconciliation: Reconciliation,
 }
 
+struct Options {
+    hub: Arc<dyn HubRecords>,
+    mcp: McpServer,
+    repo: Option<tempfile::TempDir>,
+    records: Option<Arc<InMemoryRecordStore>>,
+    gate_file: Option<PathBuf>,
+    waiting: Option<tempfile::TempDir>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            hub: Arc::new(FakeHub::default()),
+            mcp: McpServer {
+                url: "http://127.0.0.1:7419/mcp".into(),
+                task_header: adrhub_mcp::TASK_HEADER.into(),
+                permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
+            },
+            repo: None,
+            records: None,
+            gate_file: None,
+            waiting: None,
+        }
+    }
+}
+
 impl World {
     fn new() -> Self {
-        Self::with(|_| {})
+        Self::build(Options::default(), |_| {})
     }
 
-    fn with(tweak: impl FnOnce(&mut AgentConfig)) -> Self {
-        Self::build(tweak, None)
-    }
-
-    fn build(tweak: impl FnOnce(&mut AgentConfig), gate_file: Option<PathBuf>) -> Self {
+    fn build(options: Options, tweak: impl FnOnce(&mut AgentConfig)) -> Self {
         let driver = Arc::new(FakeDriver::new());
-        let store = Arc::new(InMemoryAdrStore::new());
-        let journal = Arc::new(InMemoryTaskJournal::new());
         let answers = tempfile::tempdir().unwrap();
-        let mut config = AgentConfig::new(driver.clone());
+        let waiting = options.waiting.unwrap_or_else(|| tempfile::tempdir().unwrap());
+        let repo = options.repo.unwrap_or_else(|| tempfile::tempdir().unwrap());
+        let mut config = AgentConfig::new(driver.clone(), options.mcp);
         config.program = "claude".into();
-        config.mcp_server = McpServerCommand { program: "/app/provenance".into(), args: vec!["agent-tools".into()] };
         config.hook = HookCommand { program: "/app/provenance".into(), args: vec!["agent-hook".into()] };
         config.answers_dir = answers.path().to_owned();
-        config.resume_notice = Some(Arc::new(ChangedAdrsNotice { store: store.clone(), journal: journal.clone() }));
+        config.resume_notice =
+            Some(Arc::new(ChangedAdrsNotice { dir: waiting.path().to_owned(), hub: options.hub.clone() }));
+        if let Some(records) = options.records {
+            config.records = records;
+        }
         tweak(&mut config);
         let agent = Agent::new(config).unwrap();
         let uploads = Arc::new(Mutex::new(vec![]));
         let gate = {
             let uploads = uploads.clone();
             let release = move |p: &ProjectId| uploads.lock().unwrap().push(p.0.clone());
-            Arc::new(match gate_file {
+            Arc::new(match options.gate_file {
                 Some(file) => InitialUploadGate::with_file(file, release),
                 None => InitialUploadGate::new(release),
             })
         };
-        let reconciliation = Reconciliation::new(agent.clone(), store.clone(), gate.clone());
-        Self { driver, store, journal, answers, uploads, gate, agent, reconciliation }
+        let reconciliation = Reconciliation::new(agent.clone(), options.hub, gate.clone());
+        Self { driver, repo, answers, waiting, uploads, gate, agent, reconciliation }
     }
 
-    fn seed(&self, adrs: Vec<Adr>) {
-        for a in adrs {
-            self.store.put(a).unwrap();
-        }
+    fn project(&self) -> Project {
+        Project { id: pid(), working_folder: self.repo.path().canonicalize().unwrap() }
     }
 
-    fn stored(&self, r: AdrRef) -> Adr {
-        self.store.get(&pid(), &r).unwrap().unwrap().adr
+    fn opening_message(&self) -> String {
+        let goal: Value = serde_json::from_str(&self.driver.written(0)[0]).unwrap();
+        goal["message"]["content"].as_str().unwrap().to_owned()
     }
-}
-
-/// Acts as Claude Code would: starts the app's MCP server from the latest launch's
-/// `--mcp-config` and calls a tool on it.
-fn call_tool(driver: &FakeDriver, store: &Arc<InMemoryAdrStore>, journal: &Arc<InMemoryTaskJournal>, tool: &str, args: Value) {
-    let launch = driver.launches().pop().unwrap();
-    let config: Value = serde_json::from_str(launch.flag_value("--mcp-config").unwrap()).unwrap();
-    let argv: Vec<String> =
-        config["mcpServers"]["provenance"]["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().into()).collect();
-    let after = |flag: &str| argv.iter().position(|a| a == flag).map(|i| argv[i + 1].clone());
-    let caller = match after("--task") {
-        Some(id) => Caller::Task { conversation_id: id },
-        None => Caller::Chat,
-    };
-    let server = AdrToolServer::new(store.clone(), journal.clone(), ProjectId(after("--project").unwrap()), caller);
-    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}});
-    let reply: Value = serde_json::from_str(&server.handle(&request.to_string()).unwrap()).unwrap();
-    assert_ne!(reply["result"]["isError"], true, "{tool} failed: {reply}");
 }
 
 fn next(events: &Events) -> ConversationEvent {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Ok(e) = events.try_recv() {
             return e;
@@ -159,99 +172,122 @@ fn until_state(events: &Events, state: ConversationState) -> Vec<ConversationEve
     }
 }
 
+fn questions(events: &[ConversationEvent]) -> adrhub_agent::QuestionBatch {
+    events
+        .iter()
+        .find_map(|e| match e {
+            ConversationEvent::QuestionsAsked(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("Questions asked")
+}
+
 fn eventually(what: &str, check: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while !check() {
         assert!(Instant::now() < deadline, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
 
-fn opening_message(world: &World) -> String {
-    let goal: Value = serde_json::from_str(&world.driver.written(0)[0]).unwrap();
-    goal["message"]["content"].as_str().unwrap().to_owned()
+// ---- files and goal ---------------------------------------------------------------------
+
+#[test]
+fn adr_files_are_read_from_the_repo_with_their_declared_ids() {
+    let repo = tempfile::tempdir().unwrap();
+    write(repo.path(), "docs/adr/0001-api.md", "Status: accepted\n\nid: Sam-ADR-001\n\ntitle: Use REST\n");
+    write(repo.path(), "docs/adr/team/0002-db.md", "# Use Postgres\n\nWe use Postgres.\n");
+    write(repo.path(), "docs/adr/notes.txt", "not an ADR");
+    let files = adr_files(repo.path()).unwrap();
+    let seen: Vec<(&str, &str, &str)> = files.iter().map(|f| (f.path.as_str(), f.id.as_str(), f.title.as_str())).collect();
+    assert_eq!(
+        seen,
+        [("docs/adr/0001-api.md", "Sam-ADR-001", "Use REST"), ("docs/adr/team/0002-db.md", "0002-db", "Use Postgres")]
+    );
+    assert!(adr_files(tempfile::tempdir().unwrap().path()).unwrap().is_empty(), "no ADR folder, no files");
 }
 
 #[test]
 fn nothing_starts_reconciling_without_the_user() {
     let world = World::new();
-    world.seed(vec![adr(Origin::Local, "Sam_ADR_001", "Use REST", "src/api/")]);
     assert!(world.driver.launches().is_empty());
     assert_eq!(world.gate.status(&pid()), GateStatus::NotStarted);
     assert!(!world.gate.may_upload(&pid()));
 }
 
 #[test]
-fn the_opening_prompt_states_the_goal_and_the_same_id_conflicts() {
-    let world = World::new();
-    world.seed(vec![
-        adr(Origin::Local, "Sam_ADR_001", "Use REST", "src/api/"),
-        adr(Origin::Hub, "Sam_ADR_001", "Use GraphQL", "src/api/"),
-        adr(Origin::Local, "Sam_ADR_002", "Use Postgres", "src/db/"),
-        adr(Origin::Hub, "Ana_ADR_005", "Use MongoDB", "services/store/"),
-    ]);
-    world.reconciliation.start(&project()).unwrap();
+fn the_goal_lists_the_files_and_the_same_id_conflicts() {
+    let hub = Arc::new(FakeHub::default());
+    *hub.0.lock().unwrap() =
+        vec![record("cd25a617_ADR_1_use-graphql", "Use GraphQL", "accepted"), record("x_ADR_2_logs", "Log as JSON", "pending")];
+    let world = World::build(Options { hub, ..Default::default() }, |_| {});
+    write(world.repo.path(), "docs/adr/0001-api.md", "id: cd25a617_ADR_1_use-graphql\ntitle: Use REST\n");
+    write(world.repo.path(), "docs/adr/0002-db.md", "id: Sam-ADR-002\ntitle: Use Postgres\n");
+    world.reconciliation.start(&world.project()).unwrap();
 
-    let prompt = opening_message(&world);
-    assert!(prompt.starts_with(&format!("Reconcile the local ADRs of the Project {PROJECT}")), "{prompt}");
-    assert!(prompt.contains("- Sam_ADR_001: local \"Use REST\" / hub \"Use GraphQL\""), "{prompt}");
-    assert!(!prompt.contains("- Sam_ADR_002"), "different IDs are for the Agent to judge: {prompt}");
-    assert!(prompt.contains("list_local_adrs") && prompt.contains("list_hub_adrs"), "{prompt}");
-    assert!(prompt.contains("2 local ADRs and 2 hub ADRs"), "{prompt}");
+    let goal = world.opening_message();
+    let repo = world.project().working_folder.display().to_string();
+    assert!(goal.starts_with("Reconcile this Project's ADR files with the records already in ADR Hub"), "{goal}");
+    assert!(goal.contains(&format!("Pass repo_path \"{repo}\" to every ADR Hub tool")), "{goal}");
+    assert!(goal.contains("- docs/adr/0002-db.md (ADR ID Sam-ADR-002): \"Use Postgres\""), "{goal}");
+    assert!(goal.contains("ADR Hub already holds 2 records"), "{goal}");
+    assert!(
+        goal.contains("- docs/adr/0001-api.md and record cd25a617_ADR_1_use-graphql (\"Use GraphQL\", accepted)"),
+        "{goal}"
+    );
+    for tool in ["import_adr_file", "skip_adr_file", "list_adrs"] {
+        assert!(goal.contains(tool), "{tool} missing: {goal}");
+    }
 }
 
 #[test]
-fn the_prompt_says_so_when_no_ids_are_shared() {
-    let prompt = reconciliation_goal(&pid(), &[adr(Origin::Local, "Sam_ADR_002", "a", "x")], &[adr(Origin::Hub, "Ana_ADR_005", "b", "y")]);
-    assert!(prompt.contains("No local ADR shares an ADR ID with a hub ADR."), "{prompt}");
+fn the_goal_says_so_when_no_ids_are_shared() {
+    let goal = reconciliation_goal(Path::new("/r"), &[], &[record("a_ADR_1_x", "X", "pending")]);
+    assert!(goal.contains("No ADR file shares an ADR ID with a record in ADR Hub."), "{goal}");
 }
+
+// ---- the Initial Upload gate ------------------------------------------------------------
 
 #[test]
 fn the_gate_is_held_until_done_and_then_the_upload_runs() {
     let world = World::new();
-    let (before, result) = {
-        let all = fixture("chat_permission_allowed");
-        let i = all.iter().position(|l| l.contains("\"result\"")).unwrap();
-        (all[..i].to_vec(), all[i..].to_vec())
-    };
-    world.driver.push_script(FakeScript::new().on_user_message(before).on_stdin_closed(result));
-    let task = world.reconciliation.start(&project()).unwrap();
+    let all = fixture("chat_permission_allowed");
+    let i = all.iter().position(|l| l.contains("\"result\"")).unwrap();
+    world.driver.push_script(FakeScript::new().on_user_message(all[..i].to_vec()).on_stdin_closed(all[i..].to_vec()));
+    let task = world.reconciliation.start(&world.project()).unwrap();
     assert_eq!(world.gate.status(&pid()), GateStatus::Held { task: task.id.clone() });
-    assert!(world.uploads.lock().unwrap().is_empty());
 
-    // The run has no result yet: the Task is still Running and the upload waits.
     std::thread::sleep(Duration::from_millis(20));
-    assert!(!world.gate.may_upload(&pid()));
+    assert!(!world.gate.may_upload(&pid()), "still Running");
     world.agent.cancel(&task.id).unwrap();
     until_state(&task.events, ConversationState::Cancelled);
     assert!(!world.gate.may_upload(&pid()), "Cancelled keeps the upload held");
 
     world.driver.push_script(FakeScript::new().on_user_message(fixture("chat_permission_allowed")));
-    let second = world.reconciliation.start(&project()).unwrap();
+    let second = world.reconciliation.start(&world.project()).unwrap();
     until_state(&second.events, ConversationState::Done);
     eventually("upload released", || world.gate.may_upload(&pid()));
-    assert_eq!(*world.uploads.lock().unwrap(), [PROJECT]);
+    assert_eq!(*world.uploads.lock().unwrap(), [ORIGIN]);
 }
 
 #[test]
 fn a_failed_task_keeps_the_upload_held() {
     let world = World::new();
     world.driver.push_script(FakeScript::new().on_user_message(vec![]).then_exit(1));
-    let task = world.reconciliation.start(&project()).unwrap();
-    let events = until_state(&task.events, ConversationState::Failed { reason: "the Agent stopped unexpectedly (exit code 1)".into() });
-    assert!(!events.is_empty());
+    let task = world.reconciliation.start(&world.project()).unwrap();
+    until_state(&task.events, ConversationState::Failed { reason: "the Agent stopped unexpectedly (exit code 1)".into() });
     assert_eq!(world.gate.status(&pid()), GateStatus::Held { task: task.id });
     assert!(world.uploads.lock().unwrap().is_empty());
 }
 
 #[test]
 fn an_expired_task_keeps_the_upload_held() {
-    let world = World::with(|c| {
+    let world = World::build(Options::default(), |c| {
         c.history_kept_for = Duration::ZERO;
         c.expiry_warning = Duration::ZERO;
     });
     world.driver.push_script(FakeScript::new().on_user_message(fixture("task_deferred_question")));
-    let task = world.reconciliation.start(&project()).unwrap();
+    let task = world.reconciliation.start(&world.project()).unwrap();
     until_state(&task.events, ConversationState::WaitingForAnswers);
     world.agent.tick();
     until_state(&task.events, ConversationState::Expired);
@@ -259,154 +295,27 @@ fn an_expired_task_keeps_the_upload_held() {
 }
 
 #[test]
-fn no_notice_is_sent_when_nothing_changed_during_the_wait() {
-    let world = World::new();
-    world.seed(vec![adr(Origin::Hub, "Ana_ADR_006", "Log in JSON", "src/log/")]);
-    let (driver, store, journal) = (world.driver.clone(), world.store.clone(), world.journal.clone());
-    world.driver.push_script(
-        FakeScript::new()
-            .on_user_message(fixture("task_deferred_question"))
-            .with_action(move || call_tool(&driver, &store, &journal, "list_hub_adrs", json!({}))),
-    );
-    let handed_over = Arc::new(Mutex::new(vec![]));
-    let (dir, out) = (world.answers.path().to_owned(), handed_over.clone());
-    world.driver.push_script(
-        FakeScript::new()
-            .on_stdin_closed(fixture("task_resumed_with_answers"))
-            .with_action(move || *out.lock().unwrap() = handoffs_in(&dir)),
-    );
-    let task = world.reconciliation.start(&project()).unwrap();
-    let batch = match until_state(&task.events, ConversationState::WaitingForAnswers).into_iter().find_map(|e| match e {
-        ConversationEvent::QuestionsAsked(b) => Some(b),
-        _ => None,
-    }) {
-        Some(b) => b,
-        None => panic!("no Questions"),
-    };
-    world.agent.answer(&task.id, &batch.questions[0].text, Answer::One("Postgres".into())).unwrap();
-    until_state(&task.events, ConversationState::Done);
-    let handed_over = handed_over.lock().unwrap();
-    assert_eq!(handed_over.len(), 1);
-    assert_eq!(handed_over[0].notice, None);
-    assert!(handoffs_in(world.answers.path()).is_empty(), "removed once the Agent has the Answers");
-}
-
-/// The ticket's demo: one same-ID pair, one contradiction on different Affects, and one
-/// pair that does not Conflict, settled by a scripted Agent through the real ADR tools.
-#[test]
-fn demo_reconciliation_settles_every_conflict_and_releases_the_upload() {
-    let world = World::new();
-    world.seed(vec![
-        // Same ADR ID: must be settled.
-        adr(Origin::Local, "Sam_ADR_001", "Use REST for the public API", "src/api/"),
-        adr(Origin::Hub, "Sam_ADR_001", "Use GraphQL for the public API", "src/api/"),
-        // Contradiction on different Affects.
-        adr(Origin::Local, "Sam_ADR_002", "Store orders in Postgres", "src/db/"),
-        adr(Origin::Hub, "Ana_ADR_005", "Store orders in MongoDB", "services/store/"),
-        // No Conflict.
-        adr(Origin::Local, "Sam_ADR_003", "Style the web app with Tailwind", "web/"),
-        adr(Origin::Hub, "Ana_ADR_006", "Write logs as JSON", "src/log/"),
-    ]);
-
-    // First run: the Agent reads everything, settles the same-ID pair itself, and asks
-    // which database wins.
-    let (driver, store, journal) = (world.driver.clone(), world.store.clone(), world.journal.clone());
-    world.driver.push_script(FakeScript::new().on_user_message(fixture("task_deferred_question")).with_action(move || {
-        let call = |tool: &str, args: Value| call_tool(&driver, &store, &journal, tool, args);
-        call("list_local_adrs", json!({}));
-        call("list_hub_adrs", json!({}));
-        for (origin, id) in [("local", "Sam_ADR_001"), ("hub", "Sam_ADR_001"), ("local", "Sam_ADR_002"), ("hub", "Ana_ADR_005"), ("local", "Sam_ADR_003"), ("hub", "Ana_ADR_006")] {
-            call("read_adr", json!({"origin": origin, "id": id}));
-        }
-        call("reject_local_adr", json!({"id": "Sam_ADR_001", "reason": "Same ADR ID as the hub's GraphQL decision, which the team already follows"}));
-    }));
-    // Second run, after the Answer: the local Postgres decision Supersedes the hub one.
-    let (driver, store, journal) = (world.driver.clone(), world.store.clone(), world.journal.clone());
-    let handed_over = Arc::new(Mutex::new(vec![]));
-    let (dir, out) = (world.answers.path().to_owned(), handed_over.clone());
-    world.driver.push_script(FakeScript::new().on_stdin_closed(fixture("task_resumed_with_answers")).with_action(move || {
-        *out.lock().unwrap() = handoffs_in(&dir);
-        call_tool(&driver, &store, &journal, "supersede_adrs", json!({
-            "newer": {"origin": "local", "id": "Sam_ADR_002"},
-            "replaced": [{"origin": "hub", "id": "Ana_ADR_005"}],
-            "reason": "The User chose Postgres; the local decision replaces the hub's MongoDB one"
-        }));
-    }));
-
-    let task = world.reconciliation.start(&project()).unwrap();
-    assert!(opening_message(&world).contains("- Sam_ADR_001: local \"Use REST for the public API\""));
-    let batch = until_state(&task.events, ConversationState::WaitingForAnswers)
-        .into_iter()
-        .find_map(|e| match e {
-            ConversationEvent::QuestionsAsked(b) => Some(b),
-            _ => None,
-        })
-        .expect("a Question");
-    assert!(!world.gate.may_upload(&pid()), "held while waiting for Answers");
-
-    // A teammate's Sync changes a hub ADR the Agent had read while the Task waits.
-    let mut changed = world.stored(AdrRef::hub("Ana_ADR_006"));
-    changed.body.push_str(" Include request ids.");
-    world.store.put(changed).unwrap();
-
-    world.agent.answer(&task.id, &batch.questions[0].text, Answer::One("Postgres".into())).unwrap();
-    until_state(&task.events, ConversationState::Done);
-
-    // The Agent was told which ADR changed, and only that one.
-    let notice = handed_over.lock().unwrap()[0].notice.clone().expect("a notice");
-    assert!(notice.contains("hub Ana_ADR_006"), "{notice}");
-    assert!(!notice.contains("Sam_ADR_00"), "the Task's own changes are not news: {notice}");
-
-    // Outcomes in the store.
-    let rejected = world.stored(AdrRef::local("Sam_ADR_001"));
-    assert_eq!(rejected.status, Status::Rejected);
-    assert!(rejected.file.is_some(), "the Rejected ADR keeps its file");
-    assert_eq!(world.stored(AdrRef::hub("Sam_ADR_001")).status, Status::Accepted);
-    assert_eq!(world.stored(AdrRef::local("Sam_ADR_002")).supersedes, vec![AdrRef::hub("Ana_ADR_005")]);
-    let replaced = world.stored(AdrRef::hub("Ana_ADR_005"));
-    assert_eq!(replaced.status, Status::Superseded);
-    assert_eq!(replaced.superseded_by, vec![AdrRef::local("Sam_ADR_002")]);
-    assert_eq!(world.stored(AdrRef::local("Sam_ADR_003")).status, Status::Accepted, "both stand");
-    assert_eq!(world.stored(AdrRef::hub("Ana_ADR_006")).status, Status::Accepted, "both stand");
-
-    let upload: Vec<String> =
-        upload_set(world.store.as_ref(), &pid()).unwrap().into_iter().map(|a| a.id.0).collect();
-    assert_eq!(upload, ["Sam_ADR_002", "Sam_ADR_003"]);
-
-    // The change log explains each change.
-    let log = world.journal.changes(task.id.as_str()).unwrap();
-    let explained: Vec<(String, String)> = log.iter().map(|c| (c.adr.to_string(), c.why.clone())).collect();
-    assert_eq!(
-        explained,
-        [
-            ("local Sam_ADR_001".into(), "Same ADR ID as the hub's GraphQL decision, which the team already follows".into()),
-            ("local Sam_ADR_002".into(), "The User chose Postgres; the local decision replaces the hub's MongoDB one".into()),
-            ("hub Ana_ADR_005".into(), "The User chose Postgres; the local decision replaces the hub's MongoDB one".into()),
-        ]
-    );
-
-    // Done releases the gate and the Initial Upload runs.
-    eventually("upload released", || world.gate.may_upload(&pid()));
-    assert_eq!(*world.uploads.lock().unwrap(), [PROJECT]);
-}
-
-#[test]
 fn a_reconciliation_resumed_after_a_restart_still_releases_the_upload() {
     let dir = tempfile::tempdir().unwrap();
-    let records = Arc::new(adrhub_agent::records::InMemoryRecordStore::new());
-    let gate_file = dir.path().join("gate.json");
-    let config = |c: &mut AgentConfig| c.records = records.clone();
+    let records = Arc::new(InMemoryRecordStore::new());
+    let options = |repo, waiting| Options {
+        records: Some(records.clone()),
+        gate_file: Some(dir.path().join("gate.json")),
+        repo: Some(repo),
+        waiting: Some(waiting),
+        ..Default::default()
+    };
 
-    let id = {
-        let before = World::build(config, Some(gate_file.clone()));
+    let (id, repo, waiting) = {
+        let before = World::build(options(tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()), |_| {});
         before.driver.push_script(FakeScript::new().on_user_message(fixture("task_deferred_question")));
-        let task = before.reconciliation.start(&project()).unwrap();
+        let task = before.reconciliation.start(&before.project()).unwrap();
         until_state(&task.events, ConversationState::WaitingForAnswers);
-        task.id
+        (task.id, before.repo, before.waiting)
     };
 
     // The app quits and starts again.
-    let after = World::build(config, Some(gate_file));
+    let after = World::build(options(repo, waiting), |_| {});
     assert_eq!(after.gate.status(&pid()), GateStatus::Held { task: id.clone() });
     after.reconciliation.reattach();
     after.driver.push_script(FakeScript::new().on_stdin_closed(fixture("task_resumed_with_answers")));
@@ -414,5 +323,312 @@ fn a_reconciliation_resumed_after_a_restart_still_releases_the_upload() {
     after.agent.answer(&id, &question, Answer::One("Postgres".into())).unwrap();
 
     eventually("upload released after the restart", || after.gate.may_upload(&pid()));
-    assert_eq!(*after.uploads.lock().unwrap(), [PROJECT]);
+    assert_eq!(*after.uploads.lock().unwrap(), [ORIGIN]);
+}
+
+// ---- the changed-files notice -----------------------------------------------------------
+
+/// Runs a Task that waits once; `during_wait` runs while it waits. Returns what was handed
+/// to the Agent with the Answers.
+fn wait_once(world: &World, during_wait: impl FnOnce()) -> hook::Handoff {
+    world.driver.push_script(FakeScript::new().on_user_message(fixture("task_deferred_question")));
+    let handed = Arc::new(Mutex::new(vec![]));
+    let (dir, out) = (world.answers.path().to_owned(), handed.clone());
+    world.driver.push_script(
+        FakeScript::new()
+            .on_stdin_closed(fixture("task_resumed_with_answers"))
+            .with_action(move || *out.lock().unwrap() = handoffs_in(&dir)),
+    );
+    let task = world.reconciliation.start(&world.project()).unwrap();
+    let batch = questions(&until_state(&task.events, ConversationState::WaitingForAnswers));
+    during_wait();
+    world.agent.answer(&task.id, &batch.questions[0].text, Answer::One("Postgres".into())).unwrap();
+    until_state(&task.events, ConversationState::Done);
+    assert!(handoffs_in(world.answers.path()).is_empty(), "removed once the Agent has the Answers");
+    let handed = handed.lock().unwrap();
+    assert_eq!(handed.len(), 1);
+    handed[0].clone()
+}
+
+#[test]
+fn no_notice_is_sent_when_nothing_changed_during_the_wait() {
+    let world = World::new();
+    write(world.repo.path(), "docs/adr/0001-api.md", "id: A\ntitle: Use REST\n");
+    assert_eq!(wait_once(&world, || {}).notice, None);
+}
+
+#[test]
+fn the_notice_names_files_and_records_that_changed_during_the_wait() {
+    let hub = Arc::new(FakeHub::default());
+    *hub.0.lock().unwrap() = vec![record("x_ADR_1_mongo", "Use MongoDB", "pending"), record("x_ADR_2_logs", "Logs", "pending")];
+    let world = World::build(Options { hub: hub.clone(), ..Default::default() }, |_| {});
+    write(world.repo.path(), "docs/adr/0001-api.md", "id: A\ntitle: Use REST\n");
+    write(world.repo.path(), "docs/adr/0002-db.md", "id: B\ntitle: Use Postgres\n");
+
+    let handed = wait_once(&world, || {
+        write(world.repo.path(), "docs/adr/0002-db.md", "id: B\ntitle: Use Postgres\nUpdated.\n");
+        hub.0.lock().unwrap()[0].status = "accepted".into();
+    });
+    let notice = handed.notice.expect("a notice");
+    assert!(notice.contains("the file docs/adr/0002-db.md was edited"), "{notice}");
+    assert!(notice.contains("record x_ADR_1_mongo is now accepted"), "{notice}");
+    assert!(!notice.contains("0001-api") && !notice.contains("x_ADR_2_logs"), "only what changed: {notice}");
+}
+
+// ---- demo against the real ADR Hub server --------------------------------------------------
+
+fn mongo_uri() -> String {
+    std::env::var("TEST_MONGO_URI").unwrap_or_else(|_| adrhub_mcp::DEFAULT_MONGO_URI.to_owned())
+}
+
+/// The real ADR Hub server in-process against the local MongoDB, in a database of its own.
+struct RealHub {
+    runtime: tokio::runtime::Runtime,
+    url: String,
+    db: mongodb::Database,
+    _server: adrhub_mcp::RunningServer,
+}
+
+impl RealHub {
+    fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let name = format!("adrhub_app_reconcile_{}", std::process::id());
+        let (server, db) = runtime.block_on(async {
+            let db = mongodb::Client::with_uri_str(mongo_uri()).await.unwrap().database(&name);
+            db.drop().await.unwrap();
+            db.collection::<mongodb::bson::Document>("projects")
+                .insert_one(mongodb::bson::doc! { "identifier": IDENTIFIER, "created_at": mongodb::bson::DateTime::now() })
+                .await
+                .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = adrhub_mcp::Config {
+                mongo_uri: mongo_uri(),
+                mongo_db: name.clone(),
+                port: 0,
+                git_global_config: Some("/dev/null".into()),
+            };
+            (adrhub_mcp::start(config, listener).await.unwrap(), db)
+        });
+        let url = format!("http://{}/mcp", server.addr());
+        Self { runtime, url, db, _server: server }
+    }
+
+    fn local_db(&self) -> adrhub_mcp::LocalDb {
+        self.runtime.block_on(adrhub_mcp::LocalDb::connect(&mongo_uri(), self.db.name())).unwrap()
+    }
+}
+
+impl Drop for RealHub {
+    fn drop(&mut self) {
+        let db = self.db.clone();
+        let _ = self.runtime.block_on(async move { db.drop().await });
+    }
+}
+
+/// A minimal MCP client over Streamable HTTP, connecting the way Claude Code does with the
+/// `--mcp-config` it was launched with (URL and headers).
+struct McpClient {
+    url: String,
+    headers: Vec<(String, String)>,
+    session: Option<String>,
+}
+
+impl McpClient {
+    fn connect(url: &str, headers: Vec<(String, String)>) -> Self {
+        let mut client = Self { url: url.into(), headers, session: None };
+        let (session, _) = client.post(json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake-agent", "version": "0"}}}));
+        client.session = session;
+        client.post(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        client
+    }
+
+    /// The Agent's MCP connection for the most recent launch.
+    fn for_launch(driver: &FakeDriver) -> Self {
+        let launch = driver.launches().pop().unwrap();
+        let config: Value = serde_json::from_str(launch.flag_value("--mcp-config").unwrap()).unwrap();
+        let server = &config["mcpServers"]["adrhub"];
+        let headers = server["headers"]
+            .as_object()
+            .map(|h| h.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned())).collect())
+            .unwrap_or_default();
+        Self::connect(server["url"].as_str().unwrap(), headers)
+    }
+
+    fn post(&self, body: Value) -> (Option<String>, String) {
+        let mut request = ureq::post(&self.url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream");
+        if let Some(s) = &self.session {
+            request = request.header("mcp-session-id", s);
+        }
+        for (k, v) in &self.headers {
+            request = request.header(k, v);
+        }
+        let mut response = request.send(body.to_string()).unwrap();
+        let session = response.headers().get("mcp-session-id").map(|v| v.to_str().unwrap().to_owned());
+        (session, response.body_mut().read_to_string().unwrap())
+    }
+
+    /// Call a tool; panics on a tool error. Returns its text.
+    fn call(&self, tool: &str, args: Value) -> String {
+        let (_, body) =
+            self.post(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}));
+        let reply: Value = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v["id"] == 1)
+            .unwrap_or_else(|| panic!("no reply to {tool}: {body}"));
+        let result = &reply["result"];
+        let text = result["content"][0]["text"].as_str().unwrap_or_default().to_owned();
+        assert_ne!(result["isError"], true, "{tool} failed: {text}");
+        text
+    }
+}
+
+/// The ADR ID in a rendered record (`**ID:** …`).
+fn id_in(markdown: &str) -> String {
+    markdown
+        .lines()
+        .find_map(|l| l.strip_prefix("**ID:** "))
+        .unwrap_or_else(|| panic!("no ID in {markdown}"))
+        .trim()
+        .into()
+}
+
+fn adr_args(repo: &Path, name: &str, title: &str, extra: Value) -> Value {
+    let mut args = json!({
+        "repo_path": repo, "functional_name": name, "title": title,
+        "problem_statement": format!("Why: {title}."), "decisions_taken": title,
+        "affects": ["src"], "concepts": ["Architecture"],
+    });
+    if let (Value::Object(base), Value::Object(extra)) = (&mut args, extra) {
+        base.extend(extra);
+    }
+    args
+}
+
+/// The ticket's demo: one ADR file sharing an ADR ID with a record, one contradicting a record
+/// on different Affects, and one with no Conflict, decided by a scripted Agent through the real
+/// ADR Hub tools.
+#[test]
+fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
+    let real = RealHub::start();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().canonicalize().unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["remote", "add", "origin", ORIGIN]);
+    git(&repo, &["config", "user.email", "sam@example.com"]);
+
+    // Records already in ADR Hub, created as a teammate's Agent would.
+    let teammate = McpClient::connect(&real.url, vec![]);
+    let graphql = id_in(&teammate.call(
+        "create_adr",
+        adr_args(&repo, "public-api-graphql", "Use GraphQL for the public API", json!({"affects": ["src/api"]})),
+    ));
+    let mongo = id_in(&teammate.call(
+        "create_adr",
+        adr_args(&repo, "orders-in-mongo", "Store orders in MongoDB", json!({"affects": ["services/store"]})),
+    ));
+
+    // The repo's ADR files.
+    write(&repo, "docs/adr/0001-public-api.md", &format!("id: {graphql}\ntitle: Use REST for the public API\n"));
+    write(&repo, "docs/adr/0002-orders-db.md", "id: Sam-ADR-002\ntitle: Store orders in Postgres\n");
+    write(&repo, "docs/adr/0003-styling.md", "id: Sam-ADR-003\ntitle: Style the web app with Tailwind\n");
+
+    let hub: Arc<dyn HubRecords> = Arc::new(LocalDbRecords::connect(&mongo_uri(), real.db.name()).unwrap());
+    let options = Options {
+        hub,
+        mcp: McpServer {
+            url: real.url.clone(),
+            task_header: adrhub_mcp::TASK_HEADER.into(),
+            permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
+        },
+        repo: Some(repo_dir),
+        ..Default::default()
+    };
+    let world = World::build(options, |_| {});
+
+    // First run: the Agent leaves out the same-ID file (the hub's decision stands), imports the
+    // unconflicted one, and asks which database wins.
+    let (driver, r) = (world.driver.clone(), repo.clone());
+    world.driver.push_script(FakeScript::new().on_user_message(fixture("task_deferred_question")).with_action(move || {
+        let agent = McpClient::for_launch(&driver);
+        agent.call("list_adrs", json!({"repo_path": r, "include_rejected": true, "include_superseded": true}));
+        agent.call(
+            "skip_adr_file",
+            json!({"repo_path": r, "file": "docs/adr/0001-public-api.md",
+                   "reason": "Same ADR ID as the hub's GraphQL decision, which the team already follows"}),
+        );
+        agent.call(
+            "import_adr_file",
+            adr_args(&r, "style-with-tailwind", "Style the web app with Tailwind",
+                json!({"file": "docs/adr/0003-styling.md", "reason": "No record covers styling", "affects": ["web"]})),
+        );
+    }));
+    // Second run, after the Answer: the Postgres file is imported and Supersedes the MongoDB record.
+    let (driver, r, m) = (world.driver.clone(), repo.clone(), mongo.clone());
+    let handed = Arc::new(Mutex::new(vec![]));
+    let (answers, out) = (world.answers.path().to_owned(), handed.clone());
+    world.driver.push_script(FakeScript::new().on_stdin_closed(fixture("task_resumed_with_answers")).with_action(move || {
+        *out.lock().unwrap() = handoffs_in(&answers);
+        McpClient::for_launch(&driver).call(
+            "import_adr_file",
+            adr_args(&r, "orders-in-postgres", "Store orders in Postgres",
+                json!({"file": "docs/adr/0002-orders-db.md", "supersedes": [m],
+                       "reason": "The User chose Postgres; it replaces the MongoDB record", "affects": ["src/db"]})),
+        );
+    }));
+
+    let task = world.reconciliation.start(&world.project()).unwrap();
+    let goal = world.opening_message();
+    assert!(goal.contains(&format!("- docs/adr/0001-public-api.md and record {graphql}")), "{goal}");
+    let batch = questions(&until_state(&task.events, ConversationState::WaitingForAnswers));
+    assert!(!world.gate.may_upload(&pid()), "held while waiting for Answers");
+
+    // A teammate edits the undecided file while the Task waits.
+    write(&repo, "docs/adr/0002-orders-db.md", "id: Sam-ADR-002\ntitle: Store orders in Postgres\nWith read replicas.\n");
+
+    world.agent.answer(&task.id, &batch.questions[0].text, Answer::One("Postgres".into())).unwrap();
+    until_state(&task.events, ConversationState::Done);
+
+    let notice = handed.lock().unwrap()[0].notice.clone().expect("a notice");
+    assert!(notice.contains("the file docs/adr/0002-orders-db.md was edited"), "{notice}");
+    assert!(!notice.contains("0001") && !notice.contains("0003"), "only what changed: {notice}");
+
+    // Outcomes in ADR Hub.
+    let local_db = real.local_db();
+    let records = real.runtime.block_on(local_db.records(&repo)).unwrap();
+    let by_title = |t: &str| records.iter().find(|r| r.title == t).unwrap_or_else(|| panic!("no record {t}")).clone();
+    let postgres = by_title("Store orders in Postgres");
+    assert_eq!(records.len(), 4, "two records plus two imports: {records:?}");
+    assert_eq!(by_title("Use GraphQL for the public API").status, "pending", "the hub's decision stands");
+    assert_eq!(by_title("Store orders in MongoDB").status, "superseded");
+    assert_eq!(by_title("Store orders in MongoDB").superseded_by, Some(postgres.adr_id.clone()));
+    assert_eq!(by_title("Style the web app with Tailwind").status, "pending");
+    assert!(records.iter().all(|r| r.title != "Use REST for the public API"), "the same-ID file was left out");
+    for file in ["0001-public-api.md", "0002-orders-db.md", "0003-styling.md"] {
+        assert!(repo.join("docs/adr").join(file).exists(), "{file} is never touched");
+    }
+
+    // The change log explains each decision.
+    let log = real.runtime.block_on(local_db.change_log(task.id.as_str())).unwrap();
+    let explained: Vec<(&str, &str)> = log.iter().map(|e| (e.file.as_str(), e.reason.as_str())).collect();
+    assert_eq!(
+        explained,
+        [
+            ("docs/adr/0001-public-api.md", "Same ADR ID as the hub's GraphQL decision, which the team already follows"),
+            ("docs/adr/0003-styling.md", "No record covers styling"),
+            ("docs/adr/0002-orders-db.md", "The User chose Postgres; it replaces the MongoDB record"),
+        ]
+    );
+    assert_eq!(log[0].outcome, adrhub_mcp::reconciliation::Outcome::NotImported);
+    assert_eq!(
+        log[2].outcome,
+        adrhub_mcp::reconciliation::Outcome::Imported { adr_id: postgres.adr_id, supersedes: vec![mongo] }
+    );
+
+    eventually("upload released", || world.gate.may_upload(&pid()));
+    assert_eq!(*world.uploads.lock().unwrap(), [ORIGIN]);
 }

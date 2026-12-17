@@ -9,7 +9,7 @@ use std::{
 
 use adrhub_agent::{
     fake::{lines, FakeDriver},
-    Agent, AgentConfig, ConversationEvent, ConversationState, Events, McpServerCommand, Project, ProjectId,
+    Agent, AgentConfig, ConversationEvent, ConversationState, Events, McpServer, Project, ProjectId,
 };
 
 pub fn fixture(name: &str) -> Vec<String> {
@@ -30,10 +30,17 @@ pub fn project(name: &str) -> Project {
 }
 
 pub fn config(driver: &Arc<FakeDriver>) -> AgentConfig {
-    let mut config = AgentConfig::new(driver.clone());
+    let mut config = AgentConfig::new(driver.clone(), mcp_server());
     config.program = "claude".into();
-    config.mcp_server = McpServerCommand { program: "/app/provenance".into(), args: vec!["agent-tools".into()] };
     config
+}
+
+pub fn mcp_server() -> McpServer {
+    McpServer {
+        url: "http://127.0.0.1:7419/mcp".into(),
+        task_header: "x-adrhub-task".into(),
+        permission_prompt_tool: "permission_prompt".into(),
+    }
 }
 
 pub fn agent(driver: &Arc<FakeDriver>) -> Agent {
