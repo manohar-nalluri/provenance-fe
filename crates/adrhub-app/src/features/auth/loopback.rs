@@ -70,7 +70,7 @@ fn handle(mut stream: TcpStream) -> Option<Redirect> {
         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return None;
     };
-    let body = "<html><body style=\"font-family:-apple-system\"><h3>You can close this tab and return to Provenance.</h3></body></html>";
+    let body = return_page();
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -79,16 +79,51 @@ fn handle(mut stream: TcpStream) -> Option<Redirect> {
     Some(redirect)
 }
 
+/// Opened by the browser after Google's redirect to hand focus back to the app.
+/// Registered in `packaging/macos/Info.plist`; it carries no credentials.
+const RETURN_URL: &str = "provenance://signed-in";
+
+/// Sends the browser to [`RETURN_URL`] so macOS brings the app forward. The link is
+/// the fallback if the browser blocks the automatic hand-off. Once the app has focus
+/// the tab tries to close itself; browsers usually refuse for a tab they did not open
+/// by script, so the page says the tab can be closed. Closing only on blur keeps the
+/// browser's "Open Provenance.app?" prompt from being dismissed.
+fn return_page() -> String {
+    format!(
+        "<html><head><meta charset=\"utf-8\"><title>Provenance</title></head>\
+         <body style=\"font-family:-apple-system;text-align:center;margin-top:20vh\">\
+         <h3>Signed in. Returning to Provenance…</h3>\
+         <p><a href=\"{RETURN_URL}\">Open Provenance</a> if it did not come forward. You can close this tab.</p>\
+         <script>\
+         window.addEventListener(\"blur\", function () {{ setTimeout(function () {{ window.close(); }}, 300); }});\
+         window.location.replace(\"{RETURN_URL}\");\
+         </script>\
+         </body></html>"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn get(uri: &str, path: &str) {
+    fn get(uri: &str, path: &str) -> String {
         let addr = uri.trim_start_matches("http://");
         let mut s = TcpStream::connect(addr).unwrap();
         write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
         let mut out = String::new();
         let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn redirect_page_should_send_the_browser_back_to_the_app() {
+        let lb = Loopback::bind().unwrap();
+        let uri = lb.redirect_uri();
+        let t = std::thread::spawn(move || get(&uri, "/?code=abc&state=xyz"));
+        lb.wait(Duration::from_secs(5)).unwrap();
+        let page = t.join().unwrap();
+        assert!(page.contains("window.location.replace(\"provenance://signed-in\")"), "{page}");
+        assert!(page.contains("href=\"provenance://signed-in\""), "{page}");
     }
 
     #[test]
@@ -108,7 +143,9 @@ mod tests {
     fn wait_should_report_denied_consent() {
         let lb = Loopback::bind().unwrap();
         let uri = lb.redirect_uri();
-        let t = std::thread::spawn(move || get(&uri, "/?error=access_denied"));
+        let t = std::thread::spawn(move || {
+            get(&uri, "/?error=access_denied");
+        });
         let r = lb.wait(Duration::from_secs(5)).unwrap();
         t.join().unwrap();
         assert_eq!(r, Redirect::Denied("access_denied".into()));

@@ -103,6 +103,10 @@ GLOSSARY.md            the app's vocabulary (User, Session, Sign in, Sign out)
 cargo test --workspace
 ```
 
+## Returning to the app after sign-in
+
+`cargo run` runs the app from a dev bundle, `target/<profile>/Provenance.app`, that `scripts/sign-and-run.sh` writes around the binary from `packaging/macos/Info.plist` and registers with Launch Services. The bundle declares the `provenance://` URL scheme. After Google's redirect, the browser tab opens `provenance://signed-in`, which brings the app to the front. The first time, Chrome asks "Open Provenance.app?": tick **Always allow**. The scheme carries no credentials; the OAuth code still arrives on the `127.0.0.1` listener.
+
 ## Keychain prompts
 
 The refresh token lives in the macOS Keychain, which trusts an app by its code signature. Debug builds are signed ad hoc, so every rebuild looks like a new app and the Keychain asks for its password again. `cargo run` therefore signs the binary through `scripts/sign-and-run.sh` (see `.cargo/config.toml`) with a stable local certificate. One-time setup:

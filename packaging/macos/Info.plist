@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Dev bundle written by scripts/sign-and-run.sh around the cargo-built binary. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Provenance</string>
+	<key>CFBundleDisplayName</key>
+	<string>Provenance</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.foxsense.provenance.dev</string>
+	<key>CFBundleExecutable</key>
+	<string>provenance-fe</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleVersion</key>
+	<string>0.1.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<!-- After sign-in, the browser opens provenance://signed-in so macOS brings the app forward.
+	     The scheme carries no credentials: the OAuth code still arrives on the loopback listener. -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>io.foxsense.provenance.dev</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>provenance</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>
