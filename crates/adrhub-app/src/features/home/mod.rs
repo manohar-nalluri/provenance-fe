@@ -1,9 +1,9 @@
 // ADR: Sam-ADR-010
 // ADR: Sam-ADR-011
 //! Main window: the Imported repositories on the left, the Selected
-//! repository's ADRs in the middle and the chat pane on the right. Every text
-//! on screen comes from `MainWindowModel`; the conflicts card, the Conflicts
-//! tab and the chat pane show placeholder text from `mock`.
+//! repository's ADRs in the middle and the chat pane (`features::chat`) on the
+//! right. Every text of the left and middle panes comes from `MainWindowModel`;
+//! the conflicts card and the Conflicts tab show placeholder text from `mock`.
 
 pub mod mock;
 
@@ -12,13 +12,13 @@ use std::path::{Path, PathBuf};
 use adrhub_git::redact_credentials;
 use adrhub_sync_client::AdrSummary;
 use gpui::{
-    App, ClickEvent, FontWeight, IntoElement, Rgba, SharedString, Window, div, prelude::*, px,
+    AnyElement, App, ClickEvent, FontWeight, IntoElement, Rgba, SharedString, Window, div,
+    prelude::*, px,
 };
 
 use crate::{features::saved_repositories::SavedRepository, theme};
 
 const LEFT_PANEL_WIDTH: f32 = 300.0;
-const CHAT_PANE_WIDTH: f32 = 340.0;
 const BRAND_MARK_SIZE: f32 = 40.0;
 const BADGE_SIZE: f32 = 28.0;
 
@@ -134,35 +134,17 @@ pub struct MiddlePaneModel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatMessageModel {
-    pub text: &'static str,
-    pub from_user: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RightPaneModel {
-    pub title: &'static str,
-    pub messages: Vec<ChatMessageModel>,
-    pub suggestions: &'static [&'static str],
-    pub input_placeholder: &'static str,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MainWindowModel {
     pub left: LeftPanelModel,
     pub middle: MiddlePaneModel,
-    /// Hidden while no repository is imported.
-    pub right: Option<RightPaneModel>,
+    /// Whether the chat pane is shown: hidden while no repository is imported.
+    pub show_chat: bool,
 }
 
 impl MainWindowModel {
     /// Returns: every text the render functions draw from this model.
     pub fn texts(&self) -> Vec<&str> {
-        let Self {
-            left,
-            middle,
-            right,
-        } = self;
+        let Self { left, middle, .. } = self;
         let LeftPanelModel {
             product_name,
             repositories_label,
@@ -200,18 +182,6 @@ impl MainWindowModel {
                 texts.push(conflict_card.title);
                 texts.extend(conflict_card.items.iter().copied());
             }
-        }
-        if let Some(RightPaneModel {
-            title,
-            messages,
-            suggestions,
-            input_placeholder,
-        }) = right
-        {
-            texts.push(title);
-            texts.extend(messages.iter().map(|message| message.text));
-            texts.extend(suggestions.iter().copied());
-            texts.push(input_placeholder);
         }
         texts
     }
@@ -334,22 +304,6 @@ fn repository_pane(repository: &SavedRepository) -> RepositoryPaneModel {
     }
 }
 
-fn chat_pane() -> RightPaneModel {
-    RightPaneModel {
-        title: mock::MOCK_CHAT_TITLE,
-        messages: mock::MOCK_CHAT
-            .iter()
-            .enumerate()
-            .map(|(index, text)| ChatMessageModel {
-                text,
-                from_user: index % 2 == 0,
-            })
-            .collect(),
-        suggestions: &mock::MOCK_CHAT_SUGGESTIONS,
-        input_placeholder: mock::MOCK_CHAT_INPUT,
-    }
-}
-
 /// Builds everything the Main window shows.
 ///
 /// Args:
@@ -391,7 +345,7 @@ pub fn main_window_model(
             import_label: IMPORT_LABEL,
             content,
         },
-        right: (!repositories.is_empty()).then(chat_pane),
+        show_chat: !repositories.is_empty(),
     }
 }
 
@@ -797,81 +751,6 @@ fn middle_pane(
     )
 }
 
-// ADR: Sam-ADR-010
-fn right_pane(model: RightPaneModel) -> impl IntoElement {
-    let bubble = |message: ChatMessageModel| {
-        div()
-            .px_3()
-            .py_2()
-            .rounded_xl()
-            .text_sm()
-            .when(message.from_user, |bubble| {
-                bubble
-                    .self_end()
-                    .bg(theme::pill())
-                    .text_color(theme::pill_text())
-            })
-            .when(!message.from_user, |bubble| {
-                bubble
-                    .self_start()
-                    .bg(theme::bg())
-                    .text_color(theme::text())
-            })
-            .child(message.text)
-    };
-    div()
-        .debug_selector(|| "chat-pane".to_owned())
-        .w(px(CHAT_PANE_WIDTH))
-        .flex_none()
-        .h_full()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .bg(theme::surface())
-        .border_l_1()
-        .border_color(theme::border())
-        .child(div().font_weight(FontWeight::BOLD).child(model.title))
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .children(model.messages.into_iter().map(bubble)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .children(model.suggestions.iter().map(|text| {
-                    div()
-                        .px_3()
-                        .py_1()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(theme::border())
-                        .text_xs()
-                        .text_color(theme::muted())
-                        .child(*text)
-                })),
-        )
-        .child(
-            div()
-                .px_3()
-                .py_2()
-                .rounded_xl()
-                .border_1()
-                .border_color(theme::border())
-                .bg(theme::bg())
-                .text_sm()
-                .text_color(theme::muted())
-                .child(model.input_placeholder),
-        )
-}
-
 /// The signed-in screen.
 ///
 /// Args:
@@ -882,6 +761,8 @@ fn right_pane(model: RightPaneModel) -> impl IntoElement {
 ///     on_select: Builds the click handler that selects the repository at a path.
 ///     on_import: Runs when the User clicks `+ Import`.
 ///     on_sign_out: Runs when the User clicks Sign out.
+///     chat: The chat pane, drawn on the right while any repository is imported.
+#[allow(clippy::too_many_arguments)]
 pub fn view(
     email: &str,
     repositories: &[SavedRepository],
@@ -890,11 +771,12 @@ pub fn view(
     on_select: &dyn Fn(PathBuf) -> ClickHandler,
     on_import: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_sign_out: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    chat: Option<AnyElement>,
 ) -> impl IntoElement {
     let MainWindowModel {
         left,
         middle,
-        right,
+        show_chat,
     } = main_window_model(email, repositories, selected, home);
     div()
         .size_full()
@@ -903,7 +785,7 @@ pub fn view(
         .text_color(theme::text())
         .child(left_panel(left, selected, on_select, on_sign_out))
         .child(middle_pane(middle, on_import))
-        .children(right.map(right_pane))
+        .children(chat.filter(|_| show_chat))
 }
 
 #[cfg(test)]
@@ -1043,8 +925,7 @@ mod tests {
 
     #[test]
     fn every_mock_string_should_start_with_the_mock_prefix() {
-        let expected =
-            2 + MOCK_CONFLICTS.len() + 1 + MOCK_CHAT.len() + MOCK_CHAT_SUGGESTIONS.len() + 1;
+        let expected = 2 + MOCK_CONFLICTS.len();
         assert_eq!(MOCK_VISIBLE_STRINGS.len(), expected);
         for text in MOCK_VISIBLE_STRINGS {
             assert!(text.starts_with("Mock:"), "{text:?}");
@@ -1056,7 +937,7 @@ mod tests {
         let model = main_window_model("sam@example.com", &[], None, None);
         assert_eq!(model.middle.import_label, IMPORT_LABEL);
         assert_eq!(model.middle.content, MiddleContent::Hint(EMPTY_STATE_LABEL));
-        assert!(model.right.is_none());
+        assert!(!model.show_chat);
         assert_eq!(model.left.repository_count, "0");
         assert_eq!(model.left.email, "sam@example.com");
         assert!(model.texts().iter().all(|text| !text.starts_with("Mock:")));
@@ -1118,7 +999,7 @@ mod tests {
         assert_eq!(pane.adr_rows[1].affects, "");
         assert_eq!(pane.adr_rows[2].status, AdrStatus::Superseded);
         assert_eq!(pane.conflict_card.title, MOCK_CONFLICTS_TITLE);
-        assert!(model.right.is_some());
+        assert!(model.show_chat);
 
         let mock_texts: Vec<&str> = model
             .texts()
@@ -1156,7 +1037,7 @@ mod tests {
             model.middle.content,
             MiddleContent::Hint(NO_SELECTION_LABEL)
         );
-        assert!(model.right.is_some());
+        assert!(model.show_chat);
         assert!(!model.texts().contains(&"APP-ADR-001"));
     }
 
@@ -1192,6 +1073,13 @@ mod tests {
                 &|_| Box::new(|_, _, _| {}),
                 move |_, _, _| imports.set(imports.get() + 1),
                 |_, _, _| {},
+                Some(
+                    div()
+                        .debug_selector(|| "chat-pane".to_owned())
+                        .w(px(340.0))
+                        .h_full()
+                        .into_any_element(),
+                ),
             )
         }
     }

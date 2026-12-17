@@ -34,6 +34,11 @@ pub enum ToolError {
     )]
     NoEmail(PathBuf),
     #[error(
+        "`{}` is outside this Chat's Project. This connection only reaches the repo at `{}`; \
+         omit `repo_path` or pass a folder inside it.", .asked.display(), .pinned.display()
+    )]
+    OutsidePinnedProject { asked: PathBuf, pinned: PathBuf },
+    #[error(
         "Project `{0}` is not linked in ADR Hub yet. Ask the developer to open the ADR Hub app \
          and link this repo, then try again."
     )]

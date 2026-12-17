@@ -23,6 +23,9 @@ pub struct PermissionSetup {
     pub mcp_config: String,
     /// Who answers permission requests (`--permission-prompt-tool`).
     pub permission_prompt: PermissionPrompt,
+    /// Standing instructions added to Claude Code's own (`--append-system-prompt`).
+    #[serde(default)]
+    pub system_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +81,10 @@ pub fn arguments(conversation_id: &str, launch: Launch, setup: &PermissionSetup,
         PermissionPrompt::Live => "stdio".into(),
         PermissionPrompt::McpTool(tool) => tool.clone(),
     });
+    if let Some(prompt) = &setup.system_prompt {
+        args.push("--append-system-prompt".into());
+        args.push(prompt.clone());
+    }
     args.extend(extra.iter().cloned());
     args
 }

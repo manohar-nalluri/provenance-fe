@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod chat;
 pub mod conflicts;
 pub mod home;
 pub mod repo_import;

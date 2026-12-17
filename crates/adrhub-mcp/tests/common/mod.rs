@@ -338,17 +338,27 @@ impl TestEnv {
 
     /// A connection made for one of the Mac app's Tasks (sends the Task header).
     pub async fn connect_as_task(&self, task: &str) -> RunningService<RoleClient, Agent> {
+        self.connect_with_header(adrhub_mcp::TASK_HEADER, task).await
+    }
+
+    /// A connection made for one of the Mac app's Chats, pinned to `repo` (ADR 0008).
+    pub async fn connect_pinned(&self, repo: &Path) -> RunningService<RoleClient, Agent> {
+        self.connect_with_header(adrhub_mcp::PROJECT_HEADER, repo.to_str().expect("utf-8 path"))
+            .await
+    }
+
+    async fn connect_with_header(&self, name: &'static str, value: &str) -> RunningService<RoleClient, Agent> {
         use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
         let headers = std::collections::HashMap::from([(
-            http::HeaderName::from_static(adrhub_mcp::TASK_HEADER),
-            http::HeaderValue::from_str(task).expect("header value"),
+            http::HeaderName::from_static(name),
+            http::HeaderValue::from_str(value).expect("header value"),
         )]);
         let config = StreamableHttpClientTransportConfig::with_uri(self.url.as_str())
             .custom_headers(headers);
         Agent { roots: None }
             .serve(StreamableHttpClientTransport::from_config(config))
             .await
-            .expect("task connects")
+            .expect("connects")
     }
 
     /// The Mac app's read access to this test's Local DB.

@@ -7,7 +7,8 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use adrhub_git::{GitRunner, SystemGit, normalize_remote_url};
+use adrhub_agent::ProjectId;
+use adrhub_git::{GitRunner, SystemGit, normalize_remote_url, redact_credentials};
 use adrhub_sync_client::RejectReason;
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, IntoElement, Render, Rgba, SharedString,
@@ -16,8 +17,9 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::{
-    agent_services::{self, AgentServices},
+    agent_services::{self, AgentServices, AgentStartFailure},
     features::{
+        chat::{self, ChatPane, ChatStore},
         auth::{Auth, EndReason, LoginView, SessionEvent},
         home,
         repo_import::{
@@ -106,6 +108,8 @@ struct Root {
     imports: Vec<ImportSession>,
     /// Links that finished while the same email's list was still loading.
     pending: Vec<(SharedString, SavedRepository)>,
+    /// The signed-in User's chat pane; `None` while signed out.
+    chat: Option<Entity<ChatPane>>,
 }
 
 fn home_folder() -> Option<PathBuf> {
@@ -277,6 +281,7 @@ impl Root {
             popup: None,
             imports: Vec::new(),
             pending: Vec::new(),
+            chat: None,
         }
     }
 
@@ -335,8 +340,36 @@ impl Root {
             self.save_saved();
         }
         let selected = selection_after(None, &self.saved);
+        let store = self.data_directory.as_deref().map(|dir| ChatStore::new(dir, &email));
+        let agent = match cx.try_global::<AgentServices>() {
+            Some(services) => Ok(services.agent.clone()),
+            None => Err(cx
+                .try_global::<AgentStartFailure>()
+                .map_or_else(|| "it was not started".to_owned(), |failure| failure.0.clone())),
+        };
+        self.chat = Some(cx.new(|cx| ChatPane::new(agent, store, cx)));
         self.screen = Screen::SignedIn { email, selected };
+        self.sync_chat(cx);
         cx.notify();
+    }
+
+    /// Points the chat pane at the Selected repository.
+    fn sync_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.clone() else {
+            return;
+        };
+        let selection = match &self.screen {
+            Screen::SignedIn { selected: Some(path), .. } => self
+                .saved
+                .iter()
+                .find(|repository| &repository.path == path)
+                .map(|repository| chat::Selection {
+                    path: repository.path.clone(),
+                    project: ProjectId(redact_credentials(&repository.remote_url)),
+                }),
+            _ => None,
+        };
+        chat.update(cx, |pane, cx| pane.select(selection, cx));
     }
 
     fn save_saved(&mut self) {
@@ -364,6 +397,7 @@ impl Root {
     fn select(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if let Screen::SignedIn { selected, .. } = &mut self.screen {
             *selected = Some(path);
+            self.sync_chat(cx);
             cx.notify();
         }
     }
@@ -481,6 +515,7 @@ impl Root {
                 if let Screen::SignedIn { selected, .. } = &mut self.screen {
                     *selected = selection_after(selected.take(), &self.saved);
                 }
+                self.sync_chat(cx);
             }
             cx.notify();
         } else if matches!(&self.screen, Screen::Starting { email: starting, .. } if *starting == email)
@@ -493,6 +528,7 @@ impl Root {
 
     fn show_login(&mut self, reason: Option<EndReason>, cx: &mut Context<Self>) {
         self.end_signed_in_state(cx);
+        self.chat = None;
         if let Screen::SignedOut(login) = &self.screen {
             login.update(cx, |login, cx| login.show_reason(reason, cx));
         } else if let Some(auth) = self.auth.clone() {
@@ -606,6 +642,7 @@ impl Render for Root {
                             std::thread::spawn(move || auth.sign_out());
                         }
                     }),
+                    self.chat.clone().map(|chat| chat.into_any_element()),
                 );
                 div()
                     .size_full()
@@ -628,7 +665,10 @@ pub fn run() {
         // Conversations, waiting Tasks and held Initial Uploads pick up where they left off.
         match AgentServices::start(&agent_services::data_dir()) {
             Ok(services) => cx.set_global(services),
-            Err(e) => eprintln!("provenance: the Agent is unavailable: {e}"),
+            Err(e) => {
+                eprintln!("provenance: the Agent is unavailable: {e}");
+                cx.set_global(AgentStartFailure(e.to_string()));
+            }
         }
         let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
         cx.open_window(

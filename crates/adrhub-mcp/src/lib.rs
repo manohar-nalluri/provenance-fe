@@ -27,6 +27,10 @@ pub use config::{
 pub use db::{DbError, FileError};
 pub use reconciliation::{LocalDb, PERMISSION_PROMPT_TOOL, TASK_HEADER};
 
+/// Header carrying the checkout a Chat's connection is pinned to (ADR 0008): every tool call
+/// on that connection works on this Project only.
+pub const PROJECT_HEADER: &str = "x-adrhub-project";
+
 /// Browser origins allowed to reach the server; requests without an `Origin` (Agents) pass.
 const ALLOWED_ORIGINS: [&str; 6] = [
     "http://localhost:*",

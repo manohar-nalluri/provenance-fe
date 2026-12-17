@@ -95,6 +95,7 @@ impl Default for Options {
             mcp: McpServer {
                 url: "http://127.0.0.1:7419/mcp".into(),
                 task_header: adrhub_mcp::TASK_HEADER.into(),
+                project_header: adrhub_mcp::PROJECT_HEADER.into(),
                 permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
             },
             repo: None,
@@ -515,13 +516,18 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
     // Records already in ADR Hub, created as a teammate's Agent would.
     let teammate = McpClient::connect(&real.url, vec![]);
     teammate.call("create_concept", json!({"repo_path": repo, "concept": "Architecture"}));
+    // A new Decision Record cites its Spec (adrhub-mcp ADR 0007).
+    let spec = id_in(&teammate.call(
+        "create_spec",
+        json!({"repo_path": repo, "functional_name": "platform", "title": "Platform", "content": "The platform."}),
+    ));
     let graphql = id_in(&teammate.call(
         "create_adr",
-        adr_args(&repo, "public-api-graphql", "Use GraphQL for the public API", json!({"affects": ["src/api"]})),
+        adr_args(&repo, "public-api-graphql", "Use GraphQL for the public API", json!({"affects": ["src/api"], "spec": spec})),
     ));
     let mongo = id_in(&teammate.call(
         "create_adr",
-        adr_args(&repo, "orders-in-mongo", "Store orders in MongoDB", json!({"affects": ["services/store"]})),
+        adr_args(&repo, "orders-in-mongo", "Store orders in MongoDB", json!({"affects": ["services/store"], "spec": spec})),
     ));
 
     // The repo's ADR files, from before ADR Hub: already accepted.
@@ -536,6 +542,7 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
         mcp: McpServer {
             url: real.url.clone(),
             task_header: adrhub_mcp::TASK_HEADER.into(),
+            project_header: adrhub_mcp::PROJECT_HEADER.into(),
             permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
         },
         repo: Some(repo_dir),
