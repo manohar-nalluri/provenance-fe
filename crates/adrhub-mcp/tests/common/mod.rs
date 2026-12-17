@@ -222,6 +222,40 @@ impl ToolOutput {
     }
 }
 
+/// `create_adr` arguments made valid under "Spec first": when `args` names neither a `spec`
+/// nor anything it `supersedes`, creates a Spec in the same repo (via `create_spec`, as an
+/// Agent would) and cites it. For tests whose subject is not the Spec rule itself.
+pub async fn with_spec(agent: &RunningService<RoleClient, Agent>, mut args: Value) -> Value {
+    let map = args
+        .as_object_mut()
+        .expect("create_adr arguments are an object");
+    let revises = map
+        .get("supersedes")
+        .and_then(Value::as_array)
+        .is_some_and(|s| !s.is_empty());
+    if map.contains_key("spec") || revises {
+        return args;
+    }
+    let mut spec_args = serde_json::json!({
+        "functional_name": "behind-the-decision",
+        "title": "Spec behind the decision",
+        "content": "## Behaviour\n\nAs decided.",
+    });
+    if let Some(repo) = map.get("repo_path") {
+        spec_args["repo_path"] = repo.clone();
+    }
+    let text = call(agent, "create_spec", spec_args).await.ok();
+    let id = text
+        .lines()
+        .find_map(|l| l.strip_prefix("**ID:** "))
+        .unwrap_or_else(|| panic!("no ID line in: {text}"))
+        .trim()
+        .trim_matches('`')
+        .to_owned();
+    map.insert("spec".to_owned(), Value::String(id));
+    args
+}
+
 /// Calls a tool the way an Agent would.
 pub async fn call(
     agent: &RunningService<RoleClient, Agent>,

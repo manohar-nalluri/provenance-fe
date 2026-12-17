@@ -230,7 +230,8 @@ pub struct CreateAdrArgs {
     /// Short, checkable statements the decision imposes on code.
     #[serde(default)]
     pub rules: Vec<String>,
-    /// Spec ID of the Spec this decision came out of, if any.
+    /// Spec ID of the Spec this decision came out of. Required for a new record: create the
+    /// Spec first with create_spec. May be omitted only when `supersedes` is given.
     #[serde(default)]
     pub spec: Option<String>,
     /// ADR IDs of the records this one replaces. Records are never edited: to revise a
@@ -257,7 +258,7 @@ impl CreateAdrArgs {
         };
         let optional =
             |value: Option<String>| value.map(|v| v.trim().to_owned()).unwrap_or_default();
-        Ok(NewAdr {
+        let new = NewAdr {
             functional_name,
             title: required("title", self.title)?,
             problem_statement: required("problem_statement", self.problem_statement)?,
@@ -276,7 +277,17 @@ impl CreateAdrArgs {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             supersedes: tidy_list(self.supersedes),
-        })
+        };
+        // Spec first: a new decision must come out of a Spec. A revision (Supersede) may omit
+        // it, so records made before this rule can still be revised.
+        if new.spec.is_none() && new.supersedes.is_empty() {
+            return Err(ToolError::Invalid(
+                "`spec` is required for a new Decision Record. Create the Spec first with \
+                 `create_spec`, then pass its Spec ID as `spec`."
+                    .to_owned(),
+            ));
+        }
+        Ok(new)
     }
 }
 
@@ -430,8 +441,10 @@ impl AdrHub {
     #[tool(
         description = "Record a new architecture decision in ADR Hub (never as a file in the repo). \
         Use when an interview or task settles a decision. Give a Functional Name and the \
-        content; the server mints the ADR ID, stores the record as pending and returns it. \
-        To revise a decision, pass the old ADR IDs in `supersedes`. \
+        content, and the Spec ID it came out of (create the Spec first with create_spec); \
+        the server mints the ADR ID, stores the record as pending and returns it. \
+        To revise a decision, pass the old ADR IDs in `supersedes`, carrying over every field \
+        of the old record you are not changing. \
         Cite the returned ADR ID in code comments next to the code that implements it. Records \
         are never edited."
     )]

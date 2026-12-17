@@ -4,7 +4,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::{Agent, TestEnv, call};
+use common::{Agent, TestEnv, call, with_spec};
 use rmcp::{RoleClient, service::RunningService};
 use serde_json::{Value, json};
 
@@ -30,7 +30,7 @@ async fn create(agent: &Conn, repo: &PathBuf, functional_name: &str, concepts: &
     let text = call(
         agent,
         "create_adr",
-        adr_args(repo, functional_name, concepts),
+        with_spec(agent, adr_args(repo, functional_name, concepts)).await,
     )
     .await
     .ok();
