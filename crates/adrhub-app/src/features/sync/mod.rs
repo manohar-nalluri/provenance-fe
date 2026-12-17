@@ -14,13 +14,14 @@ use std::{
 use adrhub_git::{GitRunner, SystemGit};
 use adrhub_mcp::{
     AdrBrief, ApplyOutcome, Choice, HubAdrRecord, HubConceptRecord, HubSpecRecord, LocalDb,
-    ObjectId, UnsentAdr,
+    ObjectId, UnsentAdr, UnsentConcept, UnsentSpec,
     conflict::ConflictDoc,
     rule_check::{CheckStatus, RuleCheck},
 };
 use adrhub_sync_client::{
-    AdrInput, AdrSummary, CallError, HubAdr, HubConcept, HubRuleCheck, HubSpec, RejectReason,
-    SyncPage, TokenProvider, pull_changes, push_adr,
+    AdrInput, AdrSummary, CallError, ConceptInput, HubAdr, HubConcept, HubRuleCheck, HubSpec,
+    RejectReason, SpecInput, SyncPage, TokenProvider, pull_changes, push_adr, push_concept,
+    push_spec,
 };
 
 use crate::features::{
@@ -60,6 +61,14 @@ pub struct CycleReport {
 pub trait Hub: Send + Sync {
     fn pull(&self, since: Option<&str>) -> Result<SyncPage, CallError>;
     fn push(&self, project_id: &str, adr_id: &str, adr: &AdrInput) -> Result<(), CallError>;
+    fn push_spec(&self, project_id: &str, spec_id: &str, spec: &SpecInput)
+    -> Result<(), CallError>;
+    fn push_concept(
+        &self,
+        project_id: &str,
+        concept: &str,
+        input: &ConceptInput,
+    ) -> Result<(), CallError>;
 }
 
 pub trait Store: Send + Sync {
@@ -69,6 +78,15 @@ pub trait Store: Send + Sync {
         &self,
         identifier: &str,
         adr_id: &str,
+        updated_at_millis: i64,
+    ) -> Result<bool, String>;
+    fn unsent_specs(&self, identifier: &str) -> Result<Vec<UnsentSpec>, String>;
+    fn mark_spec_pushed(&self, identifier: &str, spec_id: &str) -> Result<bool, String>;
+    fn unsent_concepts(&self, identifier: &str) -> Result<Vec<UnsentConcept>, String>;
+    fn mark_concept_pushed(
+        &self,
+        identifier: &str,
+        concept: &str,
         updated_at_millis: i64,
     ) -> Result<bool, String>;
     fn apply(&self, identifier: &str, records: &[HubAdrRecord]) -> Result<ApplyOutcome, String>;
@@ -411,6 +429,9 @@ fn push_repository(
     if !push_allowed {
         return Ok(failures);
     }
+    // The hub refuses an ADR whose Concepts or Spec it does not have, so those go first.
+    failures += push_concepts(hub, store, repository)?;
+    failures += push_specs(hub, store, repository)?;
     let Ok(unsent) = store.unsent(identifier) else {
         return Ok(failures + 1);
     };
@@ -421,6 +442,68 @@ fn push_repository(
                     .mark_pushed(identifier, &adr.adr_id, adr.updated_at_millis)
                     .is_err()
                 {
+                    failures += 1;
+                }
+            }
+            Err(CallError::AuthRejected(reason)) => return Err(reason),
+            Err(_) => failures += 1,
+        }
+    }
+    Ok(failures)
+}
+
+/// Pushes the repository's unsent Concepts. Returns the number of failed pushes, or the Session
+/// rejection that stops the cycle.
+fn push_concepts(
+    hub: &dyn Hub,
+    store: &dyn Store,
+    repository: &SavedRepository,
+) -> Result<usize, RejectReason> {
+    let identifier = repository.identifier.as_str();
+    let Ok(unsent) = store.unsent_concepts(identifier) else {
+        return Ok(1);
+    };
+    let mut failures = 0;
+    for concept in unsent {
+        let input = ConceptInput {
+            aliases: concept.aliases.clone(),
+        };
+        match hub.push_concept(&repository.project_id, &concept.concept, &input) {
+            Ok(()) => {
+                if store
+                    .mark_concept_pushed(identifier, &concept.concept, concept.updated_at_millis)
+                    .is_err()
+                {
+                    failures += 1;
+                }
+            }
+            Err(CallError::AuthRejected(reason)) => return Err(reason),
+            Err(_) => failures += 1,
+        }
+    }
+    Ok(failures)
+}
+
+/// Pushes the repository's unsent Specs. Returns the number of failed pushes, or the Session
+/// rejection that stops the cycle.
+fn push_specs(
+    hub: &dyn Hub,
+    store: &dyn Store,
+    repository: &SavedRepository,
+) -> Result<usize, RejectReason> {
+    let identifier = repository.identifier.as_str();
+    let Ok(unsent) = store.unsent_specs(identifier) else {
+        return Ok(1);
+    };
+    let mut failures = 0;
+    for spec in unsent {
+        let input = SpecInput {
+            title: spec.title,
+            content: spec.content,
+        };
+        match hub.push_spec(&repository.project_id, &spec.spec_id, &input) {
+            Ok(()) => {
+                if store.mark_spec_pushed(identifier, &spec.spec_id).is_err() {
                     failures += 1;
                 }
             }
@@ -553,6 +636,36 @@ impl Hub for ApiHub {
             adr,
         )
     }
+
+    fn push_spec(
+        &self,
+        project_id: &str,
+        spec_id: &str,
+        spec: &SpecInput,
+    ) -> Result<(), CallError> {
+        push_spec(
+            self.base()?,
+            self.provider.as_ref(),
+            project_id,
+            spec_id,
+            spec,
+        )
+    }
+
+    fn push_concept(
+        &self,
+        project_id: &str,
+        concept: &str,
+        input: &ConceptInput,
+    ) -> Result<(), CallError> {
+        push_concept(
+            self.base()?,
+            self.provider.as_ref(),
+            project_id,
+            concept,
+            input,
+        )
+    }
 }
 
 /// The Local DB, driven from the background thread through its own small runtime.
@@ -593,6 +706,34 @@ impl Store for LocalDbStore {
     ) -> Result<bool, String> {
         self.runtime
             .block_on(self.db.mark_pushed(identifier, adr_id, updated_at_millis))
+            .map_err(|e| e.to_string())
+    }
+    fn unsent_specs(&self, identifier: &str) -> Result<Vec<UnsentSpec>, String> {
+        self.runtime
+            .block_on(self.db.unsent_specs(identifier))
+            .map_err(|e| e.to_string())
+    }
+    fn mark_spec_pushed(&self, identifier: &str, spec_id: &str) -> Result<bool, String> {
+        self.runtime
+            .block_on(self.db.mark_spec_pushed(identifier, spec_id))
+            .map_err(|e| e.to_string())
+    }
+    fn unsent_concepts(&self, identifier: &str) -> Result<Vec<UnsentConcept>, String> {
+        self.runtime
+            .block_on(self.db.unsent_concepts(identifier))
+            .map_err(|e| e.to_string())
+    }
+    fn mark_concept_pushed(
+        &self,
+        identifier: &str,
+        concept: &str,
+        updated_at_millis: i64,
+    ) -> Result<bool, String> {
+        self.runtime
+            .block_on(
+                self.db
+                    .mark_concept_pushed(identifier, concept, updated_at_millis),
+            )
             .map_err(|e| e.to_string())
     }
     fn apply(&self, identifier: &str, records: &[HubAdrRecord]) -> Result<ApplyOutcome, String> {
@@ -826,11 +967,37 @@ mod tests {
                 .push(format!("push:{project_id}:{adr_id}"));
             self.push_error.map_or(Ok(()), |error| Err(error()))
         }
+        fn push_spec(
+            &self,
+            project_id: &str,
+            spec_id: &str,
+            _: &SpecInput,
+        ) -> Result<(), CallError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("push-spec:{project_id}:{spec_id}"));
+            self.push_error.map_or(Ok(()), |error| Err(error()))
+        }
+        fn push_concept(
+            &self,
+            project_id: &str,
+            concept: &str,
+            input: &ConceptInput,
+        ) -> Result<(), CallError> {
+            self.log.lock().unwrap().push(format!(
+                "push-concept:{project_id}:{concept}:{}",
+                input.aliases.join("|")
+            ));
+            self.push_error.map_or(Ok(()), |error| Err(error()))
+        }
     }
 
     struct FakeStore {
         log: Log,
         unsent: Vec<&'static str>,
+        unsent_specs: Vec<&'static str>,
+        unsent_concepts: Vec<&'static str>,
         pending: Vec<&'static str>,
         conflicts: Vec<ConflictDoc>,
         failing_resolutions: Vec<ObjectId>,
@@ -841,6 +1008,8 @@ mod tests {
             Self {
                 log,
                 unsent,
+                unsent_specs: vec![],
+                unsent_concepts: vec![],
                 pending,
                 conflicts: vec![],
                 failing_resolutions: vec![],
@@ -934,6 +1103,47 @@ mod tests {
         }
         fn mark_pushed(&self, _: &str, adr_id: &str, _: i64) -> Result<bool, String> {
             self.log.lock().unwrap().push(format!("marked:{adr_id}"));
+            Ok(true)
+        }
+        fn unsent_specs(&self, _: &str) -> Result<Vec<UnsentSpec>, String> {
+            Ok(self
+                .unsent_specs
+                .iter()
+                .map(|id| UnsentSpec {
+                    spec_id: (*id).to_owned(),
+                    title: "t".into(),
+                    content: "c".into(),
+                })
+                .collect())
+        }
+        fn mark_spec_pushed(&self, _: &str, spec_id: &str) -> Result<bool, String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("marked-spec:{spec_id}"));
+            Ok(true)
+        }
+        fn unsent_concepts(&self, _: &str) -> Result<Vec<UnsentConcept>, String> {
+            Ok(self
+                .unsent_concepts
+                .iter()
+                .map(|name| UnsentConcept {
+                    concept: (*name).to_owned(),
+                    aliases: vec![format!("{name} alias")],
+                    updated_at_millis: 9,
+                })
+                .collect())
+        }
+        fn mark_concept_pushed(
+            &self,
+            _: &str,
+            concept: &str,
+            updated_at_millis: i64,
+        ) -> Result<bool, String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("marked-concept:{concept}:{updated_at_millis}"));
             Ok(true)
         }
         fn apply(
@@ -1242,6 +1452,88 @@ mod tests {
         assert_eq!(log, ["push:p1:A", "pull:-"]);
         assert_eq!(report.failures, 1);
         assert_eq!(report.synced_at.as_deref(), Some("T9"));
+    }
+
+    /// Runs a cycle with unsent Concepts, Specs and ADRs; `held` holds back the repository.
+    fn run_glossary(
+        push_error: Option<fn() -> CallError>,
+        held: bool,
+    ) -> (CycleReport, Vec<String>) {
+        let log: Log = Arc::default();
+        let hub = FakeHub {
+            log: log.clone(),
+            pull: page(vec![]),
+            push_error,
+        };
+        let mut store = FakeStore::new(log.clone(), vec!["A"], vec![]);
+        store.unsent_concepts = vec!["Ledger"];
+        store.unsent_specs = vec!["S1"];
+        let held = if held {
+            vec![repository().remote_url]
+        } else {
+            vec![]
+        };
+        let report = run_cycle(
+            &hub,
+            &store,
+            &online(vec![]),
+            &unresolving(&log),
+            &[repository()],
+            None,
+            &held,
+        );
+        let entries = log.lock().unwrap().clone();
+        (report, entries)
+    }
+
+    #[test]
+    fn concepts_then_specs_then_adrs_should_be_pushed_before_the_pull() {
+        let (report, log) = run_glossary(None, false);
+        assert_eq!(
+            log,
+            [
+                "push-concept:p1:Ledger:Ledger alias",
+                "marked-concept:Ledger:9",
+                "push-spec:p1:S1",
+                "marked-spec:S1",
+                "push:p1:A",
+                "marked:A",
+                "pull:-",
+            ]
+        );
+        assert_eq!(report.failures, 0);
+    }
+
+    #[test]
+    fn a_held_repository_should_not_push_specs_or_concepts() {
+        let (_, log) = run_glossary(None, true);
+        assert_eq!(log, ["pull:-"]);
+    }
+
+    #[test]
+    fn failed_spec_and_concept_pushes_should_stay_unmarked_and_still_pull() {
+        let (report, log) = run_glossary(Some(network_error), false);
+        assert_eq!(
+            log,
+            [
+                "push-concept:p1:Ledger:Ledger alias",
+                "push-spec:p1:S1",
+                "push:p1:A",
+                "pull:-"
+            ]
+        );
+        assert_eq!(report.failures, 3);
+        assert_eq!(report.synced_at.as_deref(), Some("T9"));
+    }
+
+    #[test]
+    fn a_rejected_session_on_a_concept_push_should_stop_the_cycle() {
+        let (report, log) = run_glossary(
+            Some(|| CallError::AuthRejected(RejectReason::Expired)),
+            false,
+        );
+        assert_eq!(log, ["push-concept:p1:Ledger:Ledger alias"]);
+        assert_eq!(report.rejected, Some(RejectReason::Expired));
     }
 
     #[test]

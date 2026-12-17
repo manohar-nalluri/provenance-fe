@@ -245,6 +245,71 @@ pub fn push_adr(
     call(base_url, provider, "PUT", &path, Some(to_json(adr)?)).map(|_| ())
 }
 
+/// The body of `PUT /projects/{project}/specs/{spec_id}` (`SpecInput`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpecInput {
+    pub title: String,
+    pub content: String,
+}
+
+/// The body of `PUT /projects/{project}/concepts/{concept}` (`ConceptRequest`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConceptInput {
+    pub aliases: Vec<String>,
+}
+
+/// Upload one Spec of a Project. Specs never change: re-sending an identical Spec is a safe
+/// retry, a different one under the same ID is refused (`spec_conflict`).
+///
+/// Args:
+///     base_url: Backend root; a trailing `/` is ignored.
+///     provider: Source of the bearer token.
+///     project_id: Server-generated Project ID.
+///     spec_id: Spec ID minted by the app.
+///     spec: Title and content.
+///
+/// Returns: `()` once the backend stored the Spec, or a [`CallError`].
+pub fn push_spec(
+    base_url: &str,
+    provider: &dyn TokenProvider,
+    project_id: &str,
+    spec_id: &str,
+    spec: &SpecInput,
+) -> Result<(), CallError> {
+    let path = format!(
+        "/projects/{}/specs/{}",
+        percent_encode(project_id),
+        percent_encode(spec_id)
+    );
+    call(base_url, provider, "PUT", &path, Some(to_json(spec)?)).map(|_| ())
+}
+
+/// Create a Concept of a Project, or add Aliases to it. Safe to retry; a name or Alias owned
+/// by another Concept is refused (`alias_taken`).
+///
+/// Args:
+///     base_url: Backend root; a trailing `/` is ignored.
+///     provider: Source of the bearer token.
+///     project_id: Server-generated Project ID.
+///     concept: The Concept's name.
+///     input: Its Aliases.
+///
+/// Returns: `()` once the backend stored the Concept, or a [`CallError`].
+pub fn push_concept(
+    base_url: &str,
+    provider: &dyn TokenProvider,
+    project_id: &str,
+    concept: &str,
+    input: &ConceptInput,
+) -> Result<(), CallError> {
+    let path = format!(
+        "/projects/{}/concepts/{}",
+        percent_encode(project_id),
+        percent_encode(concept)
+    );
+    call(base_url, provider, "PUT", &path, Some(to_json(input)?)).map(|_| ())
+}
+
 /// Initial Upload: store every ADR as sent, overwriting by ADR ID.
 ///
 /// Args:
@@ -455,6 +520,53 @@ mod tests {
         assert_eq!(body["affects"], serde_json::json!(["src/"]));
         assert!(body.get("adr_id").is_none());
         assert!(body.get("superseded_by").is_none());
+    }
+
+    #[test]
+    fn push_spec_should_put_title_and_content() {
+        let (base, handle) = stub(vec![(201, "{}".into())]);
+        let spec = SpecInput {
+            title: "Tax".into(),
+            content: "# Tax \"rounding\"".into(),
+        };
+        push_spec(&base, &Fake, "p1", "3fa9c2d1_Spec_004_tax", &spec).unwrap();
+        let request = handle.join().unwrap().remove(0);
+        assert!(
+            request.starts_with("PUT /projects/p1/specs/3fa9c2d1_Spec_004_tax "),
+            "{request}"
+        );
+        let body = body_of(&request);
+        assert_eq!(body["title"], "Tax");
+        assert_eq!(body["content"], "# Tax \"rounding\"");
+    }
+
+    #[test]
+    fn push_concept_should_encode_the_name_and_send_aliases() {
+        let (base, handle) = stub(vec![(200, "{}".into())]);
+        let input = ConceptInput {
+            aliases: vec!["Books".into()],
+        };
+        push_concept(&base, &Fake, "p1", "Tax Rounding/EU", &input).unwrap();
+        let request = handle.join().unwrap().remove(0);
+        assert!(
+            request.starts_with("PUT /projects/p1/concepts/Tax%20Rounding%2FEU "),
+            "{request}"
+        );
+        assert_eq!(body_of(&request)["aliases"], serde_json::json!(["Books"]));
+    }
+
+    #[test]
+    fn push_spec_conflict_should_surface() {
+        let (base, _handle) = stub(vec![(409, error_body("spec_conflict"))]);
+        let spec = SpecInput {
+            title: "T".into(),
+            content: "C".into(),
+        };
+        let err = push_spec(&base, &Fake, "p1", "s", &spec).unwrap_err();
+        assert!(
+            matches!(&err, CallError::Api(f) if f.status == 409 && f.code == "spec_conflict"),
+            "{err:?}"
+        );
     }
 
     #[test]

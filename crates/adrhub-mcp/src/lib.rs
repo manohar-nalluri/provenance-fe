@@ -34,7 +34,7 @@ pub use db::{DbError, FileError};
 pub use mongodb::bson::oid::ObjectId;
 pub use reconciliation::{
     AdrBrief, ApplyOutcome, Choice, HubAdrRecord, HubConceptRecord, HubSpecRecord, LocalDb,
-    PERMISSION_PROMPT_TOOL, TASK_HEADER, UnsentAdr,
+    PERMISSION_PROMPT_TOOL, TASK_HEADER, UnsentAdr, UnsentConcept, UnsentSpec,
 };
 pub use store::AdrDoc;
 

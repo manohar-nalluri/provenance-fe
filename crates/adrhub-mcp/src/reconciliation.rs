@@ -230,6 +230,24 @@ pub struct UnsentAdr {
     pub updated_at_millis: i64,
 }
 
+/// A Spec the hub has not accepted yet, with every field `PUT` sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsentSpec {
+    pub spec_id: String,
+    pub title: String,
+    pub content: String,
+}
+
+/// A Concept the hub has not accepted as it is now, with every field `PUT` sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsentConcept {
+    /// The stored display name.
+    pub concept: String,
+    pub aliases: Vec<String>,
+    /// Pass back to [`LocalDb::mark_concept_pushed`]; a Concept edited since is not marked.
+    pub updated_at_millis: i64,
+}
+
 /// A Decision Record's list-row fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdrBrief {
@@ -446,6 +464,66 @@ impl LocalDb {
             &self.db,
             project.id,
             adr_id,
+            DateTime::from_millis(updated_at_millis),
+        )
+        .await?)
+    }
+
+    /// Specs of the linked Project `identifier` the hub has not accepted yet, oldest first.
+    pub async fn unsent_specs(&self, identifier: &str) -> Result<Vec<UnsentSpec>, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(store::unsent_specs(&self.db, project.id)
+            .await?
+            .into_iter()
+            .map(|s| UnsentSpec {
+                spec_id: s.spec_id,
+                title: s.title,
+                content: s.content,
+            })
+            .collect())
+    }
+
+    /// Marks `spec_id` as accepted by the hub. Returns whether it was marked.
+    pub async fn mark_spec_pushed(
+        &self,
+        identifier: &str,
+        spec_id: &str,
+    ) -> Result<bool, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(store::mark_spec_pushed(&self.db, project.id, spec_id).await?)
+    }
+
+    /// Concepts of the linked Project `identifier` the hub has not accepted as they are now,
+    /// oldest first.
+    pub async fn unsent_concepts(
+        &self,
+        identifier: &str,
+    ) -> Result<Vec<UnsentConcept>, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(store::unsent_concepts(&self.db, project.id)
+            .await?
+            .into_iter()
+            .map(|c| UnsentConcept {
+                concept: c.concept,
+                aliases: c.aliases,
+                updated_at_millis: c.updated_at.timestamp_millis(),
+            })
+            .collect())
+    }
+
+    /// Marks the Concept `concept` as accepted by the hub, unless it changed since
+    /// `updated_at_millis`. Returns whether it was marked.
+    pub async fn mark_concept_pushed(
+        &self,
+        identifier: &str,
+        concept: &str,
+        updated_at_millis: i64,
+    ) -> Result<bool, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(store::mark_concept_pushed(
+            &self.db,
+            project.id,
+            concept,
             DateTime::from_millis(updated_at_millis),
         )
         .await?)
@@ -1351,9 +1429,7 @@ mod sync_tests {
         local.rules = vec!["local rule".into()];
         local.supersedes = vec!["A_ADR_000_w".into(), "A_ADR_002_y".into()];
         db.apply_hub_adrs(IDENTIFIER, &[local]).await.unwrap();
-        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted")
-            .await
-            .unwrap();
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted").await.unwrap();
         let mut hub = overlapping_hub();
         hub.supersedes = vec![];
         let outcome = db.apply_hub_adrs(IDENTIFIER, &[hub]).await.unwrap();
@@ -1423,7 +1499,9 @@ mod sync_tests {
         hub.rule_checks = None;
         db.apply_hub_adrs(IDENTIFIER, &[hub]).await.unwrap();
 
-        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted").await.unwrap();
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted")
+            .await
+            .unwrap();
         let unsent = db.unsent_adrs(IDENTIFIER).await.unwrap();
         assert_eq!(unsent[0].title, "renamed");
         assert_eq!(unsent[0].rule_checks.len(), 1);
@@ -1594,6 +1672,88 @@ mod sync_tests {
             .await;
         assert!(matches!(clash, Err(LocalDbError::ConceptClash(_))));
         assert_eq!(store::concepts(&db.db, project.id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn new_specs_are_unsent_until_marked_and_hub_specs_never_are() {
+        let (_dir, db) = linked_db().await;
+        let project = db.project_of(IDENTIFIER).await.unwrap();
+        let new = store::NewSpec {
+            functional_name: "tax-rounding".into(),
+            title: "Tax rounding".into(),
+            content: "# Tax".into(),
+            source_path: None,
+        };
+        let created = store::create_spec(&db.db, project.id, "sam@example.com", &new)
+            .await
+            .unwrap();
+        db.apply_hub_specs(IDENTIFIER, &[spec("A_SPEC_001_x", "hub")])
+            .await
+            .unwrap();
+
+        let unsent = db.unsent_specs(IDENTIFIER).await.unwrap();
+        assert_eq!(
+            unsent,
+            vec![UnsentSpec {
+                spec_id: created.spec_id.clone(),
+                title: "Tax rounding".into(),
+                content: "# Tax".into(),
+            }]
+        );
+        assert!(
+            db.mark_spec_pushed(IDENTIFIER, &created.spec_id)
+                .await
+                .unwrap()
+        );
+        assert!(db.unsent_specs(IDENTIFIER).await.unwrap().is_empty());
+        assert!(!db.mark_spec_pushed(IDENTIFIER, "missing").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn concepts_are_marked_only_if_unchanged_since_sent() {
+        let (_dir, db) = linked_db().await;
+        let project = db.project_of(IDENTIFIER).await.unwrap();
+        store::create_concept(
+            &db.db,
+            project.id,
+            "sam@example.com",
+            "Ledger",
+            &["Books".to_owned()],
+        )
+        .await
+        .unwrap();
+
+        let unsent = db.unsent_concepts(IDENTIFIER).await.unwrap();
+        assert_eq!(unsent.len(), 1);
+        assert_eq!(unsent[0].concept, "Ledger");
+        assert_eq!(unsent[0].aliases, vec!["Books"]);
+        let sent = unsent[0].updated_at_millis;
+
+        assert!(
+            !db.mark_concept_pushed(IDENTIFIER, "Ledger", sent - 1)
+                .await
+                .unwrap(),
+            "a stale version must not be marked"
+        );
+        assert!(
+            db.mark_concept_pushed(IDENTIFIER, "Ledger", sent)
+                .await
+                .unwrap()
+        );
+        assert!(db.unsent_concepts(IDENTIFIER).await.unwrap().is_empty());
+
+        store::add_aliases(
+            &db.db,
+            project.id,
+            "Ledger",
+            &["Journal".to_owned()],
+            "sam@example.com",
+        )
+        .await
+        .unwrap();
+        let again = db.unsent_concepts(IDENTIFIER).await.unwrap();
+        assert_eq!(again.len(), 1, "a new Alias makes the Concept unsent again");
+        assert_eq!(again[0].aliases, vec!["Books", "Journal"]);
     }
 
     #[tokio::test]

@@ -878,6 +878,99 @@ pub async fn mark_pushed(
     })
 }
 
+/// Specs the hub has not accepted yet (`pushed_at` empty), oldest first.
+pub async fn unsent_specs(db: &Db, project_id: ObjectId) -> Result<Vec<SpecDoc>, DbError> {
+    let mut specs: Vec<SpecDoc> = match db {
+        Db::Mongo(db) => {
+            db.collection::<SpecDoc>(SPECS)
+                .find(doc! { "project_id": project_id, "pushed_at": Bson::Null })
+                .await?
+                .try_collect()
+                .await?
+        }
+        Db::File(f) => f.read(|d| d.all(SPECS, Some(project_id)))?,
+    };
+    specs.retain(|spec| spec.pushed_at.is_none());
+    specs.sort_by(|a, b| (a.created_at, &a.spec_id).cmp(&(b.created_at, &b.spec_id)));
+    Ok(specs)
+}
+
+/// Marks a Spec as accepted by the hub. Specs never change, so no version check is needed.
+/// Returns whether a Spec was marked.
+pub async fn mark_spec_pushed(
+    db: &Db,
+    project_id: ObjectId,
+    spec_id: &str,
+) -> Result<bool, DbError> {
+    let now = DateTime::now();
+    Ok(match db {
+        Db::Mongo(db) => {
+            db.collection::<Document>(SPECS)
+                .update_one(
+                    doc! { "project_id": project_id, "spec_id": spec_id },
+                    doc! { "$set": { "pushed_at": now } },
+                )
+                .await?
+                .matched_count
+                == 1
+        }
+        Db::File(f) => f.write(|d| {
+            let mut marked = false;
+            d.update(SPECS, Some(project_id), "spec_id", spec_id, |doc| {
+                doc.insert("pushed_at", now);
+                marked = true;
+            })?;
+            Ok::<_, FileError>(marked)
+        })?,
+    })
+}
+
+/// Concepts the hub has not accepted as they are now (`pushed_at` empty), oldest first.
+pub async fn unsent_concepts(db: &Db, project_id: ObjectId) -> Result<Vec<ConceptDoc>, DbError> {
+    let mut known = concepts(db, project_id).await?;
+    known.retain(|concept| concept.pushed_at.is_none());
+    known.sort_by(|a, b| (a.created_at, &a.concept).cmp(&(b.created_at, &b.concept)));
+    Ok(known)
+}
+
+/// Marks the Concept named `concept` (its stored name) as accepted by the hub, only if it has
+/// not changed since it was sent (`updated_at` still equals `sent_updated_at`): Aliases added
+/// meanwhile stay unsent. Returns whether it was marked.
+pub async fn mark_concept_pushed(
+    db: &Db,
+    project_id: ObjectId,
+    concept: &str,
+    sent_updated_at: DateTime,
+) -> Result<bool, DbError> {
+    let now = DateTime::now();
+    Ok(match db {
+        Db::Mongo(db) => {
+            db.collection::<Document>(CONCEPTS)
+                .update_one(
+                    doc! {
+                        "project_id": project_id,
+                        "concept": concept,
+                        "updated_at": sent_updated_at,
+                    },
+                    doc! { "$set": { "pushed_at": now } },
+                )
+                .await?
+                .matched_count
+                == 1
+        }
+        Db::File(f) => f.write(|d| {
+            let mut marked = false;
+            d.update(CONCEPTS, Some(project_id), "concept", concept, |doc| {
+                if doc.get_datetime("updated_at").ok() == Some(&sent_updated_at) {
+                    doc.insert("pushed_at", now);
+                    marked = true;
+                }
+            })?;
+            Ok::<_, FileError>(marked)
+        })?,
+    })
+}
+
 /// Stores a record received from the hub, already marked as pushed; the hub's version replaces
 /// any local one, so the caller must have checked for conflicts first.
 // ADR: Sam-ADR-014
