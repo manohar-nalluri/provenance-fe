@@ -14,6 +14,8 @@ pub enum AgentError {
     AlreadyRunning,
     #[error("no such permission request is waiting for a decision")]
     UnknownPermissionRequest,
+    #[error("a Task is already running in this Project; wait for it to end or cancel it")]
+    TaskAlreadyRunning,
     #[error("this Task is not waiting for Answers")]
     NotWaitingForAnswers,
     #[error("that Question is not among the Task's unanswered Questions")]

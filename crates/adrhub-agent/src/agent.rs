@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{json, Value};
@@ -69,6 +69,11 @@ pub struct AgentConfig {
     /// Where Conversation records are kept across restarts.
     pub records: Arc<dyn RecordStore>,
     pub clock: Arc<dyn Clock>,
+    /// How long Claude Code keeps a Conversation's history (its default cleanup period);
+    /// a Task waiting longer can no longer be resumed and becomes Expired.
+    pub history_kept_for: Duration,
+    /// How long before expiry to warn.
+    pub expiry_warning: Duration,
 }
 
 impl AgentConfig {
@@ -84,6 +89,8 @@ impl AgentConfig {
             extra_args: vec![],
             records: Arc::new(InMemoryRecordStore::new()),
             clock: Arc::new(SystemClock),
+            history_kept_for: Duration::from_secs(30 * DAY),
+            expiry_warning: Duration::from_secs(5 * DAY),
         }
     }
 }
@@ -189,9 +196,34 @@ impl Agent {
             }
             conversations.insert(record.id.clone(), Conversation::new(record, config.records.clone()));
         }
-        Ok(Self {
+        let agent = Self {
             shared: Arc::new(Shared { config, installation: OnceLock::new(), conversations: Mutex::new(conversations) }),
-        })
+        };
+        agent.tick();
+        Ok(agent)
+    }
+
+    /// Check waiting Tasks against Claude Code's history cleanup: warn a few days
+    /// before, and mark them Expired once their history may be gone. Call periodically.
+    pub fn tick(&self) {
+        let config = &self.shared.config;
+        let now = unix_seconds(config.clock.now());
+        let kept = config.history_kept_for.as_secs();
+        let warn = config.expiry_warning.as_secs();
+        let mut conversations = self.shared.conversations.lock().unwrap();
+        for c in conversations.values_mut() {
+            let (ConversationState::WaitingForAnswers, Some(since)) = (&c.record.state, c.record.waiting_since) else {
+                continue;
+            };
+            let expires_at = since + kept;
+            if now >= expires_at {
+                c.set_state(ConversationState::Expired);
+            } else if now + warn >= expires_at && !c.record.expiry_warned {
+                c.record.expiry_warned = true;
+                c.save();
+                c.emit(ConversationEvent::ExpiryWarning { expires_at });
+            }
+        }
     }
 
     /// Check that Claude Code is installed, new enough and signed in. Runs before the
@@ -219,6 +251,10 @@ impl Agent {
         let id = ConversationId::new();
         let setup = self.task_setup(&project, &id);
         let mut conversations = self.shared.conversations.lock().unwrap();
+        // Two Tasks in one Project could overwrite each other's ADR changes.
+        if conversations.values().any(|c| c.is_task() && c.record.project.id == project.id && !c.record.state.is_final()) {
+            return Err(AgentError::TaskAlreadyRunning);
+        }
         self.start(&mut conversations, id, ConversationKind::Task, project, setup, Some(goal))
     }
 
@@ -476,6 +512,7 @@ impl Agent {
 
 /// The app's MCP server as the Agent sees it; its tools are `mcp__provenance__*`.
 const MCP_SERVER_NAME: &str = "provenance";
+const DAY: u64 = 24 * 60 * 60;
 const READ_ONLY_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
 
 fn allowed_tools() -> Vec<String> {
