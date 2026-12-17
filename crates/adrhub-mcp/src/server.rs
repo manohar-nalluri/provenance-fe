@@ -23,6 +23,7 @@ use crate::{
     ids,
     project::{self, RepoInfo},
     reconciliation::{self, LogEntry, Outcome, TASK_HEADER},
+    PROJECT_HEADER,
     render,
     store::{self, NewAdr, NewSpec, Status},
 };
@@ -84,31 +85,49 @@ impl AdrHub {
     async fn resolve(
         &self,
         repo_path: Option<&str>,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
     ) -> Result<Ctx, ToolError> {
-        self.resolve_for(repo_path, peer, Access::Read).await
+        self.resolve_for(repo_path, caller, Access::Read).await
     }
 
     /// Like [`AdrHub::resolve`], for a call that writes: refused unless the Local DB is ready.
     async fn resolve_to_write(
         &self,
         repo_path: Option<&str>,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
     ) -> Result<Ctx, ToolError> {
-        self.resolve_for(repo_path, peer, Access::Write).await
+        self.resolve_for(repo_path, caller, Access::Write).await
     }
 
     async fn resolve_for(
         &self,
         repo_path: Option<&str>,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
         access: Access,
     ) -> Result<Ctx, ToolError> {
-        let path = match repo_path.map(str::trim).filter(|p| !p.is_empty()) {
-            Some(p) => PathBuf::from(p),
-            None => first_root(peer).await?,
+        let git_config = self.shared.git_global_config.as_deref();
+        let asked = repo_path.map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+        let repo = match (&caller.pinned, asked) {
+            // A pinned connection (ADR 0008) only ever reaches its own Project.
+            (Some(pinned), asked) => {
+                let own = project::read_repo(pinned, git_config).await?;
+                match asked {
+                    None => own,
+                    Some(path) => {
+                        let repo = project::read_repo(&path, git_config).await?;
+                        if !same_folder(&repo.root, &own.root) {
+                            return Err(ToolError::OutsidePinnedProject {
+                                asked: path,
+                                pinned: own.root,
+                            });
+                        }
+                        repo
+                    }
+                }
+            }
+            (None, Some(path)) => project::read_repo(&path, git_config).await?,
+            (None, None) => project::read_repo(&first_root(&caller.peer).await?, git_config).await?,
         };
-        let repo = project::read_repo(&path, self.shared.git_global_config.as_deref()).await?;
         if let Err(e) = self.shared.prepare().await {
             match access {
                 Access::Write => return Err(ToolError::NotPrepared(e)),
@@ -123,6 +142,34 @@ impl AdrHub {
             repo,
         })
     }
+}
+
+/// Who is making a tool call: the connection, and the Project the Mac app pinned it to, if any.
+pub(crate) struct Caller {
+    peer: Peer<RoleServer>,
+    /// The checkout from the `x-adrhub-project` header (ADR 0008).
+    pinned: Option<PathBuf>,
+}
+
+impl Caller {
+    fn new(peer: Peer<RoleServer>, extensions: &Extensions) -> Self {
+        Self {
+            peer,
+            pinned: pinned_project_of(extensions),
+        }
+    }
+}
+
+/// The Chat's Project checkout, from the `x-adrhub-project` header.
+fn pinned_project_of(extensions: &Extensions) -> Option<PathBuf> {
+    let parts = extensions.get::<http::request::Parts>()?;
+    let path = parts.headers.get(PROJECT_HEADER)?.to_str().ok()?.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    real(a) == real(b)
 }
 
 /// Whether a tool call only reads the Local DB or also writes to it.
@@ -556,8 +603,9 @@ impl AdrHub {
         &self,
         Parameters(args): Parameters<GetAdrArgs>,
         peer: Peer<RoleServer>,
+        extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.adr(args, &peer).await))
+        Ok(respond(self.adr(args, &Caller::new(peer, &extensions)).await))
     }
 
     #[tool(
@@ -570,8 +618,9 @@ impl AdrHub {
         &self,
         Parameters(args): Parameters<GetAdrArgs>,
         peer: Peer<RoleServer>,
+        extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.history(args, &peer).await))
+        Ok(respond(self.history(args, &Caller::new(peer, &extensions)).await))
     }
 
     #[tool(
@@ -588,8 +637,9 @@ impl AdrHub {
         &self,
         Parameters(args): Parameters<CreateAdrArgs>,
         peer: Peer<RoleServer>,
+        extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.create(args, &peer).await))
+        Ok(respond(self.create(args, &Caller::new(peer, &extensions)).await))
     }
 
     #[tool(
@@ -602,8 +652,9 @@ impl AdrHub {
         &self,
         Parameters(args): Parameters<RepoArgs>,
         peer: Peer<RoleServer>,
+        extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.concepts(args, &peer).await))
+        Ok(respond(self.concepts(args, &Caller::new(peer, &extensions)).await))
     }
 
     #[tool(
@@ -614,8 +665,9 @@ impl AdrHub {
         &self,
         Parameters(args): Parameters<ByConceptArgs>,
         peer: Peer<RoleServer>,
+        extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.by_concept(args, &peer).await))
+        Ok(respond(self.by_concept(args, &Caller::new(peer, &extensions)).await))
     }
 
     #[tool(
@@ -627,8 +679,9 @@ impl AdrHub {
         &self,
         Parameters(args): Parameters<ForFilesArgs>,
         peer: Peer<RoleServer>,
+        extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.for_files(args, &peer).await))
+        Ok(respond(self.for_files(args, &Caller::new(peer, &extensions)).await))
     }
 
     #[tool(
@@ -641,8 +694,9 @@ impl AdrHub {
         &self,
         Parameters(args): Parameters<ListAdrsArgs>,
         peer: Peer<RoleServer>,
+        extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.list(args, &peer).await))
+        Ok(respond(self.list(args, &Caller::new(peer, &extensions)).await))
     }
 
     #[tool(
@@ -655,8 +709,9 @@ impl AdrHub {
         &self,
         Parameters(args): Parameters<AddAliasesArgs>,
         peer: Peer<RoleServer>,
+        extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.aliases(args, &peer).await))
+        Ok(respond(self.aliases(args, &Caller::new(peer, &extensions)).await))
     }
 
     #[tool(
@@ -670,8 +725,9 @@ impl AdrHub {
         &self,
         Parameters(args): Parameters<CreateConceptArgs>,
         peer: Peer<RoleServer>,
+        extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.new_concept(args, &peer).await))
+        Ok(respond(self.new_concept(args, &Caller::new(peer, &extensions)).await))
     }
 
     #[tool(
@@ -685,8 +741,9 @@ impl AdrHub {
         &self,
         Parameters(args): Parameters<CreateSpecArgs>,
         peer: Peer<RoleServer>,
+        extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.new_spec(args, &peer).await))
+        Ok(respond(self.new_spec(args, &Caller::new(peer, &extensions)).await))
     }
 
     #[tool(
@@ -697,8 +754,9 @@ impl AdrHub {
         &self,
         Parameters(args): Parameters<GetSpecArgs>,
         peer: Peer<RoleServer>,
+        extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.spec(args, &peer).await))
+        Ok(respond(self.spec(args, &Caller::new(peer, &extensions)).await))
     }
 
     #[tool(
@@ -711,8 +769,9 @@ impl AdrHub {
         &self,
         Parameters(args): Parameters<ListSpecsArgs>,
         peer: Peer<RoleServer>,
+        extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.specs(args, &peer).await))
+        Ok(respond(self.specs(args, &Caller::new(peer, &extensions)).await))
     }
 
     #[tool(
@@ -732,7 +791,7 @@ impl AdrHub {
         extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(respond(
-            self.import(args, &peer, task_of(&extensions)).await,
+            self.import(args, &Caller::new(peer, &extensions), task_of(&extensions)).await,
         ))
     }
 
@@ -748,7 +807,7 @@ impl AdrHub {
         peer: Peer<RoleServer>,
         extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.skip(args, &peer, task_of(&extensions)).await))
+        Ok(respond(self.skip(args, &Caller::new(peer, &extensions), task_of(&extensions)).await))
     }
 
     #[tool(
@@ -803,9 +862,9 @@ impl AdrHub {
     async fn asked_adr(
         &self,
         args: &GetAdrArgs,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
     ) -> Result<(Ctx, store::AdrDoc), ToolError> {
-        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let ctx = self.resolve(args.repo_path.as_deref(), caller).await?;
         let id = args.id.trim();
         let adr = store::find_adr(self.db(), ctx.project_id, id)
             .await?
@@ -816,8 +875,8 @@ impl AdrHub {
         Ok((ctx, adr))
     }
 
-    async fn adr(&self, args: GetAdrArgs, peer: &Peer<RoleServer>) -> Result<String, ToolError> {
-        let (ctx, asked) = self.asked_adr(&args, peer).await?;
+    async fn adr(&self, args: GetAdrArgs, caller: &Caller) -> Result<String, ToolError> {
+        let (ctx, asked) = self.asked_adr(&args, caller).await?;
         let asked_id = asked.adr_id.clone();
         let latest = store::latest_in_chain(self.db(), ctx.project_id, asked).await?;
         let record = render::adr(&latest, &ctx.repo.identifier);
@@ -833,9 +892,9 @@ impl AdrHub {
     async fn history(
         &self,
         args: GetAdrArgs,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
     ) -> Result<String, ToolError> {
-        let (ctx, asked) = self.asked_adr(&args, peer).await?;
+        let (ctx, asked) = self.asked_adr(&args, caller).await?;
         let asked_id = asked.adr_id.clone();
         let latest = store::latest_in_chain(self.db(), ctx.project_id, asked).await?;
         let tree = store::supersede_tree(self.db(), ctx.project_id, latest).await?;
@@ -845,11 +904,11 @@ impl AdrHub {
     async fn create(
         &self,
         args: CreateAdrArgs,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
     ) -> Result<String, ToolError> {
         let repo_path = args.repo_path.clone();
         let new = args.validate()?;
-        let ctx = self.resolve_to_write(repo_path.as_deref(), peer).await?;
+        let ctx = self.resolve_to_write(repo_path.as_deref(), caller).await?;
         let adr = store::create_adr(self.db(), ctx.project_id, &ctx.repo.email, &new).await?;
         Ok(render::adr(&adr, &ctx.repo.identifier))
     }
@@ -874,7 +933,7 @@ impl AdrHub {
     async fn import(
         &self,
         args: ImportAdrFileArgs,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
         task: Option<String>,
     ) -> Result<String, ToolError> {
         let repo_path = args.record.repo_path.clone();
@@ -893,7 +952,7 @@ impl AdrHub {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         let new = args.record.validate()?;
-        let ctx = self.resolve_to_write(repo_path.as_deref(), peer).await?;
+        let ctx = self.resolve_to_write(repo_path.as_deref(), caller).await?;
         let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
         let import = store::Import {
             status,
@@ -931,7 +990,7 @@ impl AdrHub {
     async fn skip(
         &self,
         args: SkipAdrFileArgs,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
         task: Option<String>,
     ) -> Result<String, ToolError> {
         let task = task.ok_or_else(|| {
@@ -940,7 +999,7 @@ impl AdrHub {
             )
         })?;
         let ctx = self
-            .resolve_to_write(args.repo_path.as_deref(), peer)
+            .resolve_to_write(args.repo_path.as_deref(), caller)
             .await?;
         let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
         reconciliation::record(
@@ -960,8 +1019,8 @@ impl AdrHub {
         ))
     }
 
-    async fn concepts(&self, args: RepoArgs, peer: &Peer<RoleServer>) -> Result<String, ToolError> {
-        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+    async fn concepts(&self, args: RepoArgs, caller: &Caller) -> Result<String, ToolError> {
+        let ctx = self.resolve(args.repo_path.as_deref(), caller).await?;
         let concepts = store::concepts(self.db(), ctx.project_id).await?;
         let project = &ctx.repo.identifier;
         if concepts.is_empty() {
@@ -987,7 +1046,7 @@ impl AdrHub {
     async fn new_concept(
         &self,
         args: CreateConceptArgs,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
     ) -> Result<String, ToolError> {
         let name = required("concept", args.concept)?;
         check_concept_name("concept", &name)?;
@@ -996,7 +1055,7 @@ impl AdrHub {
             check_concept_name("aliases", alias)?;
         }
         let ctx = self
-            .resolve_to_write(args.repo_path.as_deref(), peer)
+            .resolve_to_write(args.repo_path.as_deref(), caller)
             .await?;
         let created =
             store::create_concept(self.db(), ctx.project_id, &ctx.repo.email, &name, &aliases)
@@ -1032,7 +1091,7 @@ impl AdrHub {
     async fn aliases(
         &self,
         args: AddAliasesArgs,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
     ) -> Result<String, ToolError> {
         let aliases = tidy_list(args.aliases);
         if aliases.is_empty() {
@@ -1044,7 +1103,7 @@ impl AdrHub {
             check_concept_name("aliases", alias)?;
         }
         let ctx = self
-            .resolve_to_write(args.repo_path.as_deref(), peer)
+            .resolve_to_write(args.repo_path.as_deref(), caller)
             .await?;
         let known = store::concepts(self.db(), ctx.project_id).await?;
         let entry = resolve_concept(&ctx, &known, &args.concept)?;
@@ -1080,9 +1139,9 @@ impl AdrHub {
     async fn by_concept(
         &self,
         args: ByConceptArgs,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
     ) -> Result<String, ToolError> {
-        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let ctx = self.resolve(args.repo_path.as_deref(), caller).await?;
         let project = &ctx.repo.identifier;
         let concept = self.known_concept(&ctx, &args.concept).await?.concept;
         let adrs = store::adrs_by_concept(
@@ -1109,7 +1168,7 @@ impl AdrHub {
     async fn for_files(
         &self,
         args: ForFilesArgs,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
     ) -> Result<String, ToolError> {
         let paths = tidy_list(args.paths);
         if paths.is_empty() {
@@ -1117,7 +1176,7 @@ impl AdrHub {
                 "`paths` needs at least one file or folder you are about to change.".to_owned(),
             ));
         }
-        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let ctx = self.resolve(args.repo_path.as_deref(), caller).await?;
         let relative = paths
             .iter()
             .map(|p| project::repo_relative(&ctx.repo.root, p))
@@ -1146,7 +1205,7 @@ impl AdrHub {
 }
 
 impl AdrHub {
-    async fn list(&self, args: ListAdrsArgs, peer: &Peer<RoleServer>) -> Result<String, ToolError> {
+    async fn list(&self, args: ListAdrsArgs, caller: &Caller) -> Result<String, ToolError> {
         let limit = list_limit(args.limit)?;
         let status = match args.status.as_deref().map(str::trim) {
             Some(name) if !name.is_empty() => Some(Status::parse(name).ok_or_else(|| {
@@ -1157,7 +1216,7 @@ impl AdrHub {
             })?),
             _ => None,
         };
-        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let ctx = self.resolve(args.repo_path.as_deref(), caller).await?;
         let concept = match args.concept.as_deref().map(str::trim) {
             Some(name) if !name.is_empty() => Some(self.known_concept(&ctx, name).await?.concept),
             _ => None,
@@ -1203,17 +1262,17 @@ impl AdrHub {
     async fn new_spec(
         &self,
         args: CreateSpecArgs,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
     ) -> Result<String, ToolError> {
         let repo_path = args.repo_path.clone();
         let new = args.validate()?;
-        let ctx = self.resolve_to_write(repo_path.as_deref(), peer).await?;
+        let ctx = self.resolve_to_write(repo_path.as_deref(), caller).await?;
         let spec = store::create_spec(self.db(), ctx.project_id, &ctx.repo.email, &new).await?;
         Ok(render::spec(&spec, &ctx.repo.identifier))
     }
 
-    async fn spec(&self, args: GetSpecArgs, peer: &Peer<RoleServer>) -> Result<String, ToolError> {
-        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+    async fn spec(&self, args: GetSpecArgs, caller: &Caller) -> Result<String, ToolError> {
+        let ctx = self.resolve(args.repo_path.as_deref(), caller).await?;
         let id = args.id.trim();
         let spec = store::find_spec(self.db(), ctx.project_id, id)
             .await?
@@ -1227,10 +1286,10 @@ impl AdrHub {
     async fn specs(
         &self,
         args: ListSpecsArgs,
-        peer: &Peer<RoleServer>,
+        caller: &Caller,
     ) -> Result<String, ToolError> {
         let limit = list_limit(args.limit)?;
-        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let ctx = self.resolve(args.repo_path.as_deref(), caller).await?;
         let query = args
             .query
             .as_deref()

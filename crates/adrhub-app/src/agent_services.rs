@@ -44,6 +44,11 @@ struct EmbeddedServer {
 
 impl gpui::Global for AgentServices {}
 
+/// Why [`AgentServices`] could not start, for screens that would use the Agent.
+pub struct AgentStartFailure(pub String);
+
+impl gpui::Global for AgentStartFailure {}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
     #[error("could not prepare the app's data folder: {0}")]
@@ -83,6 +88,7 @@ impl AgentServices {
         let mcp = McpServer {
             url,
             task_header: adrhub_mcp::TASK_HEADER.into(),
+            project_header: adrhub_mcp::PROJECT_HEADER.into(),
             permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
         };
         let mut agent_config = AgentConfig::new(Arc::new(SystemDriver), mcp);

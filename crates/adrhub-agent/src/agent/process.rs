@@ -71,6 +71,10 @@ impl Shared {
                 c.emit(ConversationEvent::ToolActivity { tool: name, target });
             }
             Incoming::PermissionRequest { request_id, tool_name, description, input } => match c.record.kind {
+                // The Project boundary: refused without asking the User.
+                ConversationKind::Chat if setup::outside_project(&tool_name, &input, &c.record.project) => {
+                    let _ = c.write(&protocol::permission_refusal(&request_id, protocol::OUTSIDE_PROJECT));
+                }
                 ConversationKind::Chat => {
                     c.permissions.insert(request_id.clone(), input.clone());
                     c.emit(ConversationEvent::PermissionRequested(PermissionRequest {

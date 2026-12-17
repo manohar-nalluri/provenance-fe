@@ -37,6 +37,9 @@ pub struct McpServer {
     pub url: String,
     /// The header a Task's calls carry with its Conversation id, for its change log.
     pub task_header: String,
+    /// The header a Chat's calls carry with its Project's folder, pinning the connection to
+    /// that Project (adrhub-mcp ADR 0008).
+    pub project_header: String,
     /// The server's permission prompt tool (its tool name, e.g. `permission_prompt`).
     pub permission_prompt_tool: String,
 }
@@ -258,7 +261,7 @@ impl Agent {
     pub fn start_chat(&self, project: Project) -> Result<Started, AgentError> {
         self.check_installation()?;
         let id = ConversationId::new();
-        let setup = self.chat_setup();
+        let setup = self.chat_setup(&project);
         let mut conversations = self.shared.conversations.lock().unwrap();
         self.start(&mut conversations, id, ConversationKind::Chat, project, setup, None)
     }
@@ -267,7 +270,7 @@ impl Agent {
     pub fn start_task(&self, project: Project, goal: &str) -> Result<Started, AgentError> {
         self.check_installation()?;
         let id = ConversationId::new();
-        let setup = self.task_setup(&id);
+        let setup = self.task_setup(&id, &project);
         let mut conversations = self.shared.conversations.lock().unwrap();
         // Two Tasks in one Project could overwrite each other's ADR changes.
         if conversations.values().any(|c| c.is_task() && c.record.project.id == project.id && !c.record.state.is_final()) {
@@ -328,13 +331,15 @@ impl Agent {
                 ref s if !s.is_final() => return Err(AgentError::TaskInProgress),
                 _ => {
                     conversation.record.kind = ConversationKind::Chat;
-                    conversation.record.setup = self.chat_setup();
                     conversation.set_state(ConversationState::Idle);
-                    conversation.save();
                 }
             }
         }
         if conversation.process.is_none() {
+            // Always resume a Chat with today's setup, so a Chat saved under an older one
+            // (e.g. before the Project boundary) never runs with wider access.
+            conversation.record.setup = self.chat_setup(&conversation.record.project);
+            conversation.save();
             self.spawn(conversation, Launch::Resume)?;
         }
         conversation.write(&protocol::user_message(text))?;

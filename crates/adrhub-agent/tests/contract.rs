@@ -112,6 +112,7 @@ fn chat_setup() -> PermissionSetup {
         settings: "{}".into(),
         mcp_config: mcp_config(None),
         permission_prompt: PermissionPrompt::Live,
+        system_prompt: None,
     }
 }
 
@@ -125,6 +126,7 @@ fn task_setup(id: &str, answers_dir: &Path) -> PermissionSetup {
             .to_string(),
         mcp_config: mcp_config(Some(id)),
         permission_prompt: PermissionPrompt::McpTool(format!("mcp__adrhub__{}", adrhub_mcp::PERMISSION_PROMPT_TOOL)),
+        system_prompt: None,
     }
 }
 
@@ -490,6 +492,7 @@ fn the_agent_runs_a_task_through_questions_end_to_end() {
     let server = McpServer {
         url: hub().url.clone(),
         task_header: adrhub_mcp::TASK_HEADER.into(),
+        project_header: adrhub_mcp::PROJECT_HEADER.into(),
         permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
     };
     let mut config = AgentConfig::new(Arc::new(SystemDriver), server);
@@ -541,6 +544,7 @@ fn a_real_task_imports_an_adr_file_and_its_change_log_names_the_task() {
     let server = McpServer {
         url: hub().url.clone(),
         task_header: adrhub_mcp::TASK_HEADER.into(),
+        project_header: adrhub_mcp::PROJECT_HEADER.into(),
         permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
     };
     let mut config = AgentConfig::new(Arc::new(SystemDriver), server);

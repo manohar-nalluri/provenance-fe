@@ -95,6 +95,7 @@ impl Default for Options {
             mcp: McpServer {
                 url: "http://127.0.0.1:7419/mcp".into(),
                 task_header: adrhub_mcp::TASK_HEADER.into(),
+                project_header: adrhub_mcp::PROJECT_HEADER.into(),
                 permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
             },
             repo: None,
@@ -551,6 +552,7 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
         mcp: McpServer {
             url: real.url.clone(),
             task_header: adrhub_mcp::TASK_HEADER.into(),
+            project_header: adrhub_mcp::PROJECT_HEADER.into(),
             permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
         },
         repo: Some(repo_dir),

@@ -99,3 +99,87 @@ fn a_permission_can_only_be_decided_once() {
     assert_eq!(agent.decide_permission(&chat.id, &request.id, false), Err(AgentError::UnknownPermissionRequest));
     assert_eq!(agent.decide_permission(&chat.id, "made-up", true), Err(AgentError::UnknownPermissionRequest));
 }
+
+/// The recorded permission request, turned into a request to `tool` on `file_path`.
+fn request_for(tool: &str, file_path: &str) -> Vec<String> {
+    fixture("chat_permission_request")
+        .into_iter()
+        .map(|line| {
+            if !line.contains("control_request") {
+                return line;
+            }
+            let mut v: Value = serde_json::from_str(&line).unwrap();
+            v["request"]["tool_name"] = json!(tool);
+            v["request"]["display_name"] = json!(tool);
+            v["request"]["input"] = json!({ "file_path": file_path });
+            v.to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn a_read_outside_the_project_is_refused_without_asking_the_user() {
+    let driver = Arc::new(FakeDriver::new());
+    driver.push_script(
+        FakeScript::new()
+            .on_user_message(request_for("Read", "/Users/sam/.ssh/id_rsa"))
+            .on_control_response(fixture("chat_permission_denied")),
+    );
+    let agent = agent(&driver);
+    let chat = agent.start_chat(project("shop")).unwrap();
+    agent.send(&chat.id, "Read my ssh key").unwrap();
+
+    let events = until_turn_ended(&chat.events);
+    assert!(
+        !events.iter().any(|e| matches!(e, ConversationEvent::PermissionRequested(_))),
+        "the User is never asked: {events:?}"
+    );
+    let reply = reply(&driver);
+    assert_eq!(reply["response"]["response"]["behavior"], "deny");
+    assert!(reply["response"]["response"]["message"].as_str().unwrap().contains("inside its Project's folder"));
+}
+
+#[test]
+fn climbing_out_of_the_project_with_dot_dot_is_refused() {
+    let driver = Arc::new(FakeDriver::new());
+    driver.push_script(
+        FakeScript::new()
+            .on_user_message(request_for("Read", "/work/shop/../bank/secrets.env"))
+            .on_control_response(fixture("chat_permission_denied")),
+    );
+    let agent = agent(&driver);
+    let chat = agent.start_chat(project("shop")).unwrap();
+    agent.send(&chat.id, "Read it").unwrap();
+
+    let events = until_turn_ended(&chat.events);
+    assert!(!events.iter().any(|e| matches!(e, ConversationEvent::PermissionRequested(_))));
+    assert_eq!(reply(&driver)["response"]["response"]["behavior"], "deny");
+}
+
+#[test]
+fn a_sibling_folder_sharing_the_projects_name_prefix_is_outside() {
+    let driver = Arc::new(FakeDriver::new());
+    driver.push_script(
+        FakeScript::new()
+            .on_user_message(request_for("Read", "/work/shop-admin/config.toml"))
+            .on_control_response(fixture("chat_permission_denied")),
+    );
+    let agent = agent(&driver);
+    let chat = agent.start_chat(project("shop")).unwrap();
+    agent.send(&chat.id, "Read it").unwrap();
+
+    let events = until_turn_ended(&chat.events);
+    assert!(!events.iter().any(|e| matches!(e, ConversationEvent::PermissionRequested(_))));
+}
+
+#[test]
+fn a_read_inside_the_project_that_still_asks_goes_to_the_user() {
+    let driver = Arc::new(FakeDriver::new());
+    driver.push_script(FakeScript::new().on_user_message(request_for("Read", "/work/shop/.env")));
+    let agent = agent(&driver);
+    let chat = agent.start_chat(project("shop")).unwrap();
+    agent.send(&chat.id, "Read .env").unwrap();
+
+    let request = requested(&chat.events);
+    assert_eq!(request.tool, "Read");
+}

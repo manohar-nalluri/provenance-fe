@@ -111,7 +111,7 @@ fn a_task_runs_with_read_only_tools_the_adr_tools_and_explicit_settings() {
     let launch = &setup.driver.launches()[0];
     assert_eq!(launch.flag_value("--session-id"), Some(task.id.as_str()));
     assert_eq!(launch.flag_value("--tools"), Some("Read,Grep,Glob,AskUserQuestion"));
-    assert_eq!(launch.flag_value("--allowedTools"), Some("Read,Grep,Glob,mcp__adrhub"));
+    assert_eq!(launch.flag_value("--allowedTools"), Some("Read(//work/shop/**),mcp__adrhub"), "reads only inside the Project's folder");
     for forbidden in ["Edit", "Write", "Bash"] {
         assert!(!launch.flag_value("--tools").unwrap().split(',').any(|t| t == forbidden));
     }
