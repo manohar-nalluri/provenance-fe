@@ -6,6 +6,17 @@ use serde::{Deserialize, Serialize};
 use crate::link::{auth_status_failure, build_agent, failure, is_secure_base_url};
 use crate::{ApiFailure, CallError, TokenProvider, call_with_auth};
 
+/// A Rule Check as the backend carries it: a pattern finding code that breaks one of the ADR's
+/// Rules, with its own `pending`/`accepted` status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubRuleCheck {
+    pub rule: u32,
+    pub language: String,
+    pub pattern: String,
+    pub message: String,
+    pub status: String,
+}
+
 /// An ADR as the backend returns it (`AdrView`).
 // ADR: Sam-ADR-012
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +32,9 @@ pub struct HubAdr {
     pub affects: Vec<String>,
     pub concepts: Vec<String>,
     pub rules: Vec<String>,
+    /// Absent from a hub that predates Rule Checks.
+    #[serde(default)]
+    pub rule_checks: Vec<HubRuleCheck>,
     pub spec: Option<String>,
     pub supersedes: Vec<String>,
     pub superseded_by: Option<String>,
@@ -43,6 +57,8 @@ pub struct AdrInput {
     pub affects: Vec<String>,
     pub concepts: Vec<String>,
     pub rules: Vec<String>,
+    #[serde(default)]
+    pub rule_checks: Vec<HubRuleCheck>,
     pub spec: Option<String>,
     pub supersedes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +252,7 @@ mod tests {
             affects: vec!["src/".into()],
             concepts: vec![],
             rules: vec![],
+            rule_checks: vec![],
             spec: None,
             supersedes: vec![],
             superseded_by: None,
@@ -381,6 +398,34 @@ mod tests {
         assert_eq!(body["affects"], serde_json::json!(["src/"]));
         assert!(body.get("adr_id").is_none());
         assert!(body.get("superseded_by").is_none());
+    }
+
+    #[test]
+    fn rule_checks_should_travel_both_ways() {
+        let with_checks = ADR_VIEW.replace(
+            r#""rules":["r"]"#,
+            r#""rules":["r"],"rule_checks":[{"rule":1,"language":"rust","pattern":"$A as f64","message":"m","status":"accepted"}]"#,
+        );
+        let view: HubAdr = serde_json::from_str(&with_checks).unwrap();
+        let check = HubRuleCheck {
+            rule: 1,
+            language: "rust".into(),
+            pattern: "$A as f64".into(),
+            message: "m".into(),
+            status: "accepted".into(),
+        };
+        assert_eq!(view.rule_checks, vec![check.clone()]);
+        // A hub that does not send them yet means none.
+        let old: HubAdr = serde_json::from_str(ADR_VIEW).unwrap();
+        assert!(old.rule_checks.is_empty());
+
+        let (base, handle) = stub(vec![(200, ADR_VIEW.into())]);
+        let mut sent = input();
+        sent.rule_checks = vec![check];
+        push_adr(&base, &Fake, "p1", "ADR-1", &sent).unwrap();
+        let body = body_of(&handle.join().unwrap().remove(0));
+        assert_eq!(body["rule_checks"][0]["pattern"], "$A as f64");
+        assert_eq!(body["rule_checks"][0]["status"], "accepted");
     }
 
     #[test]

@@ -12,10 +12,13 @@ use std::{
 };
 
 use adrhub_git::{GitRunner, SystemGit};
-use adrhub_mcp::{AdrBrief, HubAdrRecord, LocalDb, UnsentAdr};
+use adrhub_mcp::{
+    AdrBrief, HubAdrRecord, LocalDb, UnsentAdr,
+    rule_check::{CheckStatus, RuleCheck},
+};
 use adrhub_sync_client::{
-    AdrInput, AdrSummary, CallError, HubAdr, RejectReason, SyncPage, TokenProvider, pull_changes,
-    push_adr,
+    AdrInput, AdrSummary, CallError, HubAdr, HubRuleCheck, RejectReason, SyncPage, TokenProvider,
+    pull_changes, push_adr,
 };
 
 use crate::features::{conflicts::ADR_FOLDER, saved_repositories::SavedRepository};
@@ -110,9 +113,35 @@ fn input_of(adr: &UnsentAdr) -> AdrInput {
         affects: adr.affects.clone(),
         concepts: adr.concepts.clone(),
         rules: adr.rules.clone(),
+        rule_checks: adr.rule_checks.iter().map(hub_rule_check).collect(),
         spec: adr.spec.clone(),
         supersedes: adr.supersedes.clone(),
         superseded_by: adr.superseded_by.clone(),
+    }
+}
+
+fn hub_rule_check(check: &RuleCheck) -> HubRuleCheck {
+    HubRuleCheck {
+        rule: check.rule,
+        language: check.language.clone(),
+        pattern: check.pattern.clone(),
+        message: check.message.clone(),
+        status: check.status.as_str().to_owned(),
+    }
+}
+
+/// A Rule Check from the hub; an unknown status is treated as Pending, so it never blocks.
+fn local_rule_check(check: &HubRuleCheck) -> RuleCheck {
+    RuleCheck {
+        rule: check.rule,
+        language: check.language.clone(),
+        pattern: check.pattern.clone(),
+        message: check.message.clone(),
+        status: if check.status.eq_ignore_ascii_case("accepted") {
+            CheckStatus::Accepted
+        } else {
+            CheckStatus::Pending
+        },
     }
 }
 
@@ -128,6 +157,7 @@ fn record_of(adr: &HubAdr) -> HubAdrRecord {
         affects: adr.affects.clone(),
         concepts: adr.concepts.clone(),
         rules: adr.rules.clone(),
+        rule_checks: adr.rule_checks.iter().map(local_rule_check).collect(),
         spec: adr.spec.clone(),
         supersedes: adr.supersedes.clone(),
         superseded_by: adr.superseded_by.clone(),
@@ -488,6 +518,7 @@ mod tests {
             affects: vec![],
             concepts: vec![],
             rules: vec![],
+            rule_checks: vec![],
             spec: None,
             supersedes: vec![],
             superseded_by: None,
@@ -566,6 +597,7 @@ mod tests {
             affects: vec![],
             concepts: vec![],
             rules: vec![],
+            rule_checks: vec![],
             spec: None,
             supersedes: vec![],
             superseded_by: None,

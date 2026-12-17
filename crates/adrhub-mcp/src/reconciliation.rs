@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::Backend,
     db::{Db, DbError, FileError},
-    project, store,
+    project,
+    rule_check::RuleCheck,
+    store,
 };
 
 /// The collection holding every Task's reconciliation decisions.
@@ -113,6 +115,7 @@ pub struct UnsentAdr {
     pub affects: Vec<String>,
     pub concepts: Vec<String>,
     pub rules: Vec<String>,
+    pub rule_checks: Vec<RuleCheck>,
     pub spec: Option<String>,
     pub supersedes: Vec<String>,
     pub superseded_by: Option<String>,
@@ -142,6 +145,7 @@ pub struct HubAdrRecord {
     pub affects: Vec<String>,
     pub concepts: Vec<String>,
     pub rules: Vec<String>,
+    pub rule_checks: Vec<RuleCheck>,
     pub spec: Option<String>,
     pub supersedes: Vec<String>,
     pub superseded_by: Option<String>,
@@ -261,6 +265,7 @@ impl LocalDb {
                 affects: d.affects,
                 concepts: d.concepts,
                 rules: d.rules,
+                rule_checks: d.rule_checks,
                 spec: d.spec,
                 supersedes: d.supersedes,
                 superseded_by: d.superseded_by,
@@ -311,8 +316,7 @@ impl LocalDb {
                 affects: record.affects.clone(),
                 concepts: record.concepts.clone(),
                 rules: record.rules.clone(),
-                // The hub does not carry Rule Checks yet (Guardrails ticket 04).
-                rule_checks: Vec::new(),
+                rule_checks: record.rule_checks.clone(),
                 spec: record.spec.clone(),
                 supersedes: record.supersedes.clone(),
                 superseded_by: record.superseded_by.clone(),
@@ -381,6 +385,7 @@ mod sync_tests {
             affects: vec!["src/".into()],
             concepts: vec![],
             rules: vec![],
+            rule_checks: vec![],
             spec: None,
             supersedes: vec![],
             superseded_by: None,
@@ -456,6 +461,31 @@ mod sync_tests {
         assert_eq!(
             db.unsent_adrs(IDENTIFIER).await.unwrap()[0].status,
             "accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn rule_checks_from_the_hub_should_be_stored_and_sent_back() {
+        use crate::rule_check::{CheckStatus, RuleCheck};
+        let (_dir, db) = linked_db().await;
+        let check = RuleCheck {
+            rule: 1,
+            language: "rust".into(),
+            pattern: "$A as f64".into(),
+            message: "m".into(),
+            status: CheckStatus::Pending,
+        };
+        let mut hub = record("A_ADR_001_x", "pending", "t");
+        hub.rules = vec!["Money is integer cents.".into()];
+        hub.rule_checks = vec![check.clone()];
+        db.apply_hub_adrs(IDENTIFIER, &[hub]).await.unwrap();
+
+        // Accepting the record locally makes it unsent, carrying its (now Accepted) checks.
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted").await.unwrap();
+        let unsent = db.unsent_adrs(IDENTIFIER).await.unwrap();
+        assert_eq!(
+            unsent[0].rule_checks,
+            vec![RuleCheck { status: CheckStatus::Accepted, ..check }]
         );
     }
 
