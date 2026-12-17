@@ -128,7 +128,7 @@ fn a_task_runs_with_read_only_tools_the_adr_tools_and_explicit_settings() {
 
     let mcp: Value = serde_json::from_str(launch.flag_value("--mcp-config").unwrap()).unwrap();
     let args = &mcp["mcpServers"]["provenance"]["args"];
-    assert_eq!(args, &json!(["mcp", "--project", project("shop").id, "--task", task.id.as_str()]));
+    assert_eq!(args, &json!(["agent-tools", "--project", project("shop").id, "--task", task.id.as_str()]));
 
     let goal: Value = serde_json::from_str(&setup.driver.written(0)[0]).unwrap();
     assert_eq!(goal["message"]["content"], GOAL);

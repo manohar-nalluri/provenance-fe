@@ -3,7 +3,7 @@
 //! Neither kind gets Edit, Write or Bash: the Agent changes ADRs only through the app's
 //! MCP tools (Manohar-ADR-002), and a Task never touches files.
 
-use adrhub_mcp::{PERMISSION_PROMPT_TOOL, SERVER_NAME};
+use adrhub_agent_tools::{PERMISSION_PROMPT_TOOL, SERVER_NAME};
 
 use super::*;
 use crate::launch::PermissionPrompt;

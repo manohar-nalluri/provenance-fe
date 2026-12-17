@@ -65,7 +65,7 @@ impl AgentServices {
         config.answers_dir = answers;
         config.mcp_server = McpServerCommand {
             program: app.clone(),
-            args: vec!["mcp".into(), "--data-dir".into(), store_dir.display().to_string()],
+            args: vec!["agent-tools".into(), "--data-dir".into(), store_dir.display().to_string()],
         };
         config.hook = HookCommand { program: app, args: vec!["agent-hook".into()] };
         config.resume_notice = Some(Arc::new(ChangedAdrsNotice { store: store.clone(), journal: store.clone() }));

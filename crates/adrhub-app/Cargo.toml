@@ -23,5 +23,5 @@ url = "2"
 
 [dev-dependencies]
 adrhub-agent = { path = "../adrhub-agent", features = ["fake"] }
-adrhub-mcp = { path = "../adrhub-mcp" }
+adrhub-agent-tools = { path = "../adrhub-agent-tools" }
 tempfile = "3"

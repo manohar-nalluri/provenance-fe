@@ -32,7 +32,7 @@ pub fn project(name: &str) -> Project {
 pub fn config(driver: &Arc<FakeDriver>) -> AgentConfig {
     let mut config = AgentConfig::new(driver.clone());
     config.program = "claude".into();
-    config.mcp_server = McpServerCommand { program: "/app/provenance".into(), args: vec!["mcp".into()] };
+    config.mcp_server = McpServerCommand { program: "/app/provenance".into(), args: vec!["agent-tools".into()] };
     config
 }
 

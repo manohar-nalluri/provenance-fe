@@ -57,13 +57,13 @@ fn manifest_dir() -> PathBuf {
 /// Build the app's MCP server binary and return its path.
 fn mcp_binary() -> PathBuf {
     let status = Command::new(env!("CARGO"))
-        .args(["build", "-q", "-p", "adrhub-mcp", "--bin", "adrhub-mcp"])
+        .args(["build", "-q", "-p", "adrhub-agent-tools", "--bin", "adrhub-agent-tools"])
         .status()
-        .expect("cargo build adrhub-mcp");
+        .expect("cargo build adrhub-agent-tools");
     assert!(status.success());
     let target =
         std::env::var("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|_| manifest_dir().join("../../target"));
-    target.join("debug/adrhub-mcp")
+    target.join("debug/adrhub-agent-tools")
 }
 
 fn quote(p: &Path) -> String {
@@ -96,7 +96,7 @@ fn task_setup(id: &str, answers_dir: &Path) -> PermissionSetup {
         settings: json!({"hooks": {"PreToolUse": [{"matcher": hook::QUESTION_TOOL, "hooks": [{"type": "command", "command": hook_command}]}]}})
             .to_string(),
         mcp_config: mcp_config(&["--task", id]),
-        permission_prompt: PermissionPrompt::McpTool(adrhub_mcp::PERMISSION_PROMPT_TOOL.into()),
+        permission_prompt: PermissionPrompt::McpTool(adrhub_agent_tools::PERMISSION_PROMPT_TOOL.into()),
     }
 }
 

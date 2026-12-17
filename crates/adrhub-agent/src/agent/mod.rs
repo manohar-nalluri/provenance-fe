@@ -87,13 +87,14 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// Defaults: the app's own binary serves MCP (`mcp`) and runs the hook (`agent-hook`).
+    /// Defaults: the app's own binary serves the Agent's tools (`agent-tools`) and runs the
+    /// hook (`agent-hook`).
     pub fn new(driver: Arc<dyn ProcessDriver>) -> Self {
         let app = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("provenance"));
         Self {
             driver,
             program: installation::default_program(),
-            mcp_server: McpServerCommand { program: app.clone(), args: vec!["mcp".into()] },
+            mcp_server: McpServerCommand { program: app.clone(), args: vec!["agent-tools".into()] },
             hook: HookCommand { program: app, args: vec!["agent-hook".into()] },
             answers_dir: std::env::temp_dir().join("provenance-answers"),
             extra_args: vec![],

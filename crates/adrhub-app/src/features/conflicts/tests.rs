@@ -13,7 +13,7 @@ use adrhub_agent::{
     Agent, AgentConfig, ConversationEvent, ConversationState, Events, HookCommand, McpServerCommand, Project,
 };
 use adrhub_domain::{Adr, AdrId, AdrRef, Origin, ProjectId, Status};
-use adrhub_mcp::{AdrToolServer, Caller};
+use adrhub_agent_tools::{AdrToolServer, Caller};
 use adrhub_store::{upload_set, AdrStore, InMemoryAdrStore, InMemoryTaskJournal, TaskJournal};
 use serde_json::{json, Value};
 
@@ -88,7 +88,7 @@ impl World {
         let answers = tempfile::tempdir().unwrap();
         let mut config = AgentConfig::new(driver.clone());
         config.program = "claude".into();
-        config.mcp_server = McpServerCommand { program: "/app/provenance".into(), args: vec!["mcp".into()] };
+        config.mcp_server = McpServerCommand { program: "/app/provenance".into(), args: vec!["agent-tools".into()] };
         config.hook = HookCommand { program: "/app/provenance".into(), args: vec!["agent-hook".into()] };
         config.answers_dir = answers.path().to_owned();
         config.resume_notice = Some(Arc::new(ChangedAdrsNotice { store: store.clone(), journal: journal.clone() }));
