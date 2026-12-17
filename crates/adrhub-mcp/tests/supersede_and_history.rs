@@ -210,15 +210,17 @@ async fn one_record_may_supersede_several_and_history_shows_the_merge() {
     assert!(ld.contains("asked"), "the asked record is marked: {h}");
     assert!(!lb.contains("asked"), "{h}");
 
-    // Asked from one branch, only that record and what it replaced: nothing newer.
-    let h = history(&agent, &sam, &b).await;
-    let lines = tree(&h);
-    assert_eq!(lines.len(), 1, "{h}");
-    assert!(lines[0].1.starts_with(&format!("`{b}` · superseded")), "{h}");
+    // Asked from one branch, the history still leads to the latest record and shows both
+    // branches of the merge, with the asked record marked.
+    let from_b = history(&agent, &sam, &b).await;
+    let lines = tree(&from_b);
+    assert_eq!(lines.len(), 4, "{from_b}");
+    assert!(lines[1].1.contains("asked"), "{from_b}");
+    assert!(!lines[3].1.contains("asked"), "{from_b}");
 }
 
 #[tokio::test]
-async fn history_from_the_middle_shows_the_asked_record_and_older_ones_only() {
+async fn history_from_the_middle_leads_to_the_latest_and_returns_the_whole_chain() {
     let Setup { env, sam, .. } = setup().await;
     let agent = env.connect().await;
     let a = create(&agent, adr_args(&sam, "a", json!({}))).await;
@@ -230,11 +232,11 @@ async fn history_from_the_middle_shows_the_asked_record_and_older_ones_only() {
         .into_iter()
         .map(|(_, l)| l.split('`').nth(1).unwrap().to_owned())
         .collect();
-    assert_eq!(ids, [a.clone(), b.clone()], "{h}");
-    assert!(!h.contains(&format!("**ID:** {c}")), "no newer record in full: {h}");
-    // A pointer to the current decision, so the Agent does not follow a replaced one.
+    assert_eq!(ids, [a.clone(), b.clone(), c.clone()], "{h}");
+    let full: Vec<&str> = h.lines().filter_map(|l| l.strip_prefix("**ID:** ")).collect();
+    assert_eq!(full, [a.as_str(), b.as_str(), c.as_str()], "every record in full: {h}");
     assert!(
-        h.contains(&format!("`{b}` was Superseded")) && h.contains(&format!("`{c}`")),
+        h.contains(&format!("`{b}` was Superseded; the current decision is `{c}`")),
         "{h}"
     );
 }

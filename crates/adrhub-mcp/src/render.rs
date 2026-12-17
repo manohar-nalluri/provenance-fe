@@ -57,28 +57,26 @@ pub fn adr_lines(adrs: &[AdrDoc]) -> String {
         .collect()
 }
 
-/// The history of the asked record (`asked`, the root): an indented outline of it and every
-/// record it Supersedes, directly or not, oldest first (each record is listed after the
-/// records it Supersedes, which are indented one level deeper); then each of those records in
-/// full, in the same order. `latest` is the end of the asked record's Supersede Chain when
-/// something newer replaced it, so the Agent knows not to follow the asked record.
-pub fn history(asked: &ChainNode, latest: Option<&str>, project: &str) -> String {
+/// The history of a Supersede Chain from its latest record (`tip`): an indented outline of
+/// it and every record it Supersedes, directly or not, oldest first (each record is listed
+/// after the records it Supersedes, which are indented one level deeper), with the `asked`
+/// record marked; then each of those records in full, in the same order.
+pub fn history(tip: &ChainNode, asked: &str, project: &str) -> String {
     let mut out = format!(
-        "History of `{}` in {project}: it and every record it replaced, oldest first \
-         (indented records were Superseded by the record below them):\n\n",
-        asked.adr_id
+        "History of `{asked}` in {project}: the latest record in its Supersede Chain and every \
+         record that one replaced, oldest first (indented records were Superseded by the \
+         record below them):\n\n"
     );
-    write_node(&mut out, asked, 0, &asked.adr_id);
-    if let Some(latest) = latest {
+    write_node(&mut out, tip, 0, asked);
+    if tip.adr_id != asked {
         let _ = write!(
             out,
-            "\n> `{}` was Superseded; the current decision is `{latest}` (get_adr). Records \
-             newer than `{}` are not shown.\n",
-            asked.adr_id, asked.adr_id
+            "\n> `{asked}` was Superseded; the current decision is `{}`, the last record below.\n",
+            tip.adr_id
         );
     }
     let mut records = Vec::new();
-    oldest_first(asked, &mut records);
+    oldest_first(tip, &mut records);
     let total = records.len();
     for (i, node) in records.into_iter().enumerate() {
         let _ = write!(out, "\n---\n\n### {} of {total}: `{}`\n\n", i + 1, node.adr_id);

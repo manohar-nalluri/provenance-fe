@@ -627,10 +627,10 @@ impl AdrHub {
     }
 
     #[tool(
-        description = "Show how a decision got to where it is: the record with this ADR ID and \
-        every record it replaced, directly or not, Rejected attempts included, oldest first. \
-        Starts with an indented outline of the Supersede Chain, then gives each record in full. \
-        Records that replaced this one are not included (get_adr returns the latest). Use to \
+        description = "Show how a decision got to where it is. Any ADR ID in a Supersede Chain \
+        leads to the latest record in it; returns that record and every record it replaced, \
+        directly or not, Rejected attempts included, oldest first. Starts with an indented \
+        outline of the chain (the asked record marked), then gives each record in full. Use to \
         see why a decision changed and which approaches were already tried, before revising it."
     )]
     async fn get_adr_history(
@@ -918,16 +918,10 @@ impl AdrHub {
         caller: &Caller,
     ) -> Result<String, ToolError> {
         let (ctx, asked) = self.asked_adr(&args, caller).await?;
-        let latest = match asked.superseded_by {
-            Some(_) => Some(
-                store::latest_in_chain(self.db(), ctx.project_id, asked.clone())
-                    .await?
-                    .adr_id,
-            ),
-            None => None,
-        };
-        let tree = store::supersede_tree(self.db(), ctx.project_id, asked).await?;
-        Ok(render::history(&tree, latest.as_deref(), &ctx.repo.identifier))
+        let asked_id = asked.adr_id.clone();
+        let latest = store::latest_in_chain(self.db(), ctx.project_id, asked).await?;
+        let tree = store::supersede_tree(self.db(), ctx.project_id, latest).await?;
+        Ok(render::history(&tree, &asked_id, &ctx.repo.identifier))
     }
 
     async fn create(
