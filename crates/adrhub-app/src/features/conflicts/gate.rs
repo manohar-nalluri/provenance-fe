@@ -10,9 +10,10 @@ use adrhub_agent::{ConversationId, ConversationState};
 use adrhub_domain::ProjectId;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GateStatus {
     /// No reconciliation Task has been started for the Project.
+    #[default]
     NotStarted,
     /// The reconciliation Task (`task`) is not Done; the Initial Upload waits.
     Held { task: ConversationId },

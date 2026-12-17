@@ -829,6 +829,7 @@ fn middle_pane(
     refresh: Option<(bool, impl Fn(&ClickEvent, &mut Window, &mut App) + 'static)>,
     on_guardrails: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_accept_checks: &dyn Fn(String) -> ClickHandler,
+    reconciliation: Option<AnyElement>,
 ) -> impl IntoElement {
     let pane = div()
         .flex_1()
@@ -926,7 +927,10 @@ fn middle_pane(
                     .then(|| on_accept_checks(row.adr_id.clone()));
                 adr_list_row(row, on_accept)
             }))
-            .child(conflict_card(detail.conflict_card)),
+            .child(match reconciliation {
+                Some(card) => card,
+                None => conflict_card(detail.conflict_card).into_any_element(),
+            }),
     )
 }
 
@@ -945,6 +949,8 @@ fn middle_pane(
 ///     on_guardrails: Runs when the User clicks Add Guardrails or Remove Guardrails.
 ///     on_accept_checks: Builds the click handler that accepts a record's Rule Checks.
 ///     chat: The chat pane, drawn on the right while any repository is imported.
+///     reconciliation: The Selected repository's Reconciliation card, drawn in place of the
+///         Conflicts placeholder.
 #[allow(clippy::too_many_arguments)]
 pub fn view(
     profile: &Profile,
@@ -959,6 +965,7 @@ pub fn view(
     on_guardrails: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_accept_checks: &dyn Fn(String) -> ClickHandler,
     chat: Option<AnyElement>,
+    reconciliation: Option<AnyElement>,
 ) -> impl IntoElement {
     let MainWindowModel {
         left,
@@ -972,7 +979,7 @@ pub fn view(
         .bg(theme::bg())
         .text_color(theme::text())
         .child(left_panel(left, selected, on_select, on_sign_out))
-        .child(middle_pane(middle, on_import, refresh, on_guardrails, on_accept_checks))
+        .child(middle_pane(middle, on_import, refresh, on_guardrails, on_accept_checks, reconciliation))
         .children(chat.filter(|_| show_chat))
 }
 
@@ -1336,6 +1343,7 @@ mod tests {
                         .h_full()
                         .into_any_element(),
                 ),
+                None,
             )
         }
     }

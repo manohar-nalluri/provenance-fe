@@ -7,7 +7,7 @@ use common::{TestEnv, call};
 use rmcp::model::GetPromptRequestParams;
 use serde_json::json;
 
-const TOPICS: [&str; 3] = ["interview", "authoring", "review"];
+const TOPICS: [&str; 4] = ["interview", "authoring", "review", "reconciliation"];
 
 /// The always-true rules every piece of guidance must carry (spec user stories 73–76).
 #[track_caller]
@@ -77,7 +77,10 @@ async fn prompts_carry_the_same_text_as_the_guide_topics() {
     let prompts = agent.list_all_prompts().await.expect("list prompts");
     let mut names: Vec<&str> = prompts.iter().map(|p| p.name.as_str()).collect();
     names.sort_unstable();
-    assert_eq!(names, ["adr-authoring", "adr-interview", "adr-review"]);
+    assert_eq!(
+        names,
+        ["adr-authoring", "adr-interview", "adr-reconciliation", "adr-review"]
+    );
     for prompt in &prompts {
         let description = prompt.description.as_deref().unwrap_or_default();
         assert!(
@@ -129,9 +132,12 @@ async fn every_tool_is_the_specs_and_says_when_to_use_it() {
             "get_guide",
             "get_spec",
             "import_adr_file",
+            "import_glossary_file",
+            "import_spec_file",
             "list_adrs",
             "list_specs",
             "permission_prompt",
+            "record_blocked_paths",
             "skip_adr_file",
         ]
     );
@@ -217,4 +223,38 @@ async fn review_runs_the_citation_check_first_and_skips_the_model_when_nothing_i
     assert!(workflow.contains("check --base"), "{workflow}");
     assert!(workflow.contains("governed"), "{workflow}");
     assert!(workflow.to_lowercase().contains("stop"), "{workflow}");
+}
+
+#[tokio::test]
+async fn the_reconciliation_guide_says_to_detect_where_the_repo_keeps_its_records() {
+    let env = TestEnv::new().await;
+    let agent = env.connect().await;
+
+    let guide = call(&agent, "get_guide", json!({ "topic": "reconciliation" }))
+        .await
+        .ok();
+
+    assert!(guide.contains("record_blocked_paths"), "{guide}");
+    for hint in ["docs/adr/", "CONTEXT.md", ".specify/", ".kiro/specs/", "openspec/", "docs/superpowers/specs/", "docs/prd.md"] {
+        assert!(guide.contains(hint), "no hint {hint}: {guide}");
+    }
+    assert!(guide.contains("not on this list"), "{guide}");
+}
+
+#[tokio::test]
+async fn guidance_says_blocked_paths_are_off_limits_and_lookup_by_files_is_automatic() {
+    let env = TestEnv::new().await;
+    let agent = env.connect().await;
+    let instructions = agent
+        .peer_info()
+        .and_then(|info| info.instructions.clone())
+        .expect("server sends instructions");
+    let mut texts = vec![instructions];
+    for topic in TOPICS {
+        texts.push(call(&agent, "get_guide", json!({ "topic": topic })).await.ok());
+    }
+    for text in &texts {
+        assert!(text.contains("Blocked Path"), "{text}");
+        assert!(text.contains("before you edit a file"), "{text}");
+    }
 }

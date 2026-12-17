@@ -36,6 +36,8 @@ pub struct AgentServices {
     pub agent: Agent,
     pub gate: Arc<InitialUploadGate>,
     pub reconciliation: Arc<Reconciliation>,
+    /// The Local DB, as the Reconciliation card reads and edits it.
+    pub hub: Arc<LocalDbRecords>,
     /// Keeps the embedded ADR Hub server running, when the app started it.
     server: Option<EmbeddedServer>,
     /// The ADR Hub settings the server runs with, to start it again from the menu bar.
@@ -88,7 +90,10 @@ impl AgentServices {
     /// Start with the ADR Hub settings from the environment.
     pub fn start(data_dir: &Path) -> Result<Self, StartError> {
         let config = adrhub_mcp::Config::from_env().map_err(|e| StartError::Config(e.to_string()))?;
-        Self::start_with(data_dir, config)
+        let port = config.port;
+        let services = Self::start_with(data_dir, config)?;
+        install_claude_hooks(port);
+        Ok(services)
     }
 
     pub fn start_with(data_dir: &Path, config: adrhub_mcp::Config) -> Result<Self, StartError> {
@@ -111,6 +116,8 @@ impl AgentServices {
         let mut agent_config = AgentConfig::new(Arc::new(SystemDriver), mcp);
         agent_config.records = Arc::new(JsonFileRecordStore::new(data_dir.join("conversations")));
         agent_config.answers_dir = answers;
+        // Enforcement Hooks in managed settings still run inside Tasks; this lets them skip.
+        agent_config.task_env = Some(adrhub_mcp::claude_settings::TASK_ENV.into());
         agent_config.hook = HookCommand { program: std::env::current_exe()?, args: vec!["agent-hook".into()] };
         agent_config.resume_notice =
             Some(Arc::new(ChangedAdrsNotice { dir: data_dir.join("waiting"), hub: hub.clone() }));
@@ -120,7 +127,7 @@ impl AgentServices {
         let gate = Arc::new(InitialUploadGate::with_file(data_dir.join("initial-upload-gate.json"), |project| {
             eprintln!("provenance: reconciliation Done; the Initial Upload of {project} may run");
         }));
-        let reconciliation = Arc::new(Reconciliation::new(agent.clone(), hub, gate.clone()));
+        let reconciliation = Arc::new(Reconciliation::new(agent.clone(), hub.clone(), gate.clone()));
         reconciliation.reattach();
 
         let ticker = agent.clone();
@@ -129,7 +136,7 @@ impl AgentServices {
             ticker.tick();
         })?;
 
-        Ok(Self { agent, gate, reconciliation, server, config: server_config })
+        Ok(Self { agent, gate, reconciliation, hub, server, config: server_config })
     }
 
     /// Where the ADR Hub server listens.
@@ -162,6 +169,21 @@ impl AgentServices {
     /// Whether the app runs the ADR Hub server itself (rather than using one already running).
     pub fn runs_server(&self) -> bool {
         self.server.is_some()
+    }
+}
+
+/// Puts ADR Hub's Enforcement Hooks in the User's Claude Code settings
+/// (`~/.claude/settings.json`), so every Claude Code session on this Mac is covered (ADR 0011).
+/// They do nothing outside Reconciled Projects. A failure only costs the hard layer, so it is
+/// reported and launch goes on.
+fn install_claude_hooks(port: u16) {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let settings = home.join(".claude/settings.json");
+    let base = format!("http://127.0.0.1:{port}");
+    if let Err(e) = adrhub_mcp::claude_settings::install_hooks(&settings, &base) {
+        eprintln!("provenance: could not install the ADR Hub hooks in {}: {e}", settings.display());
     }
 }
 

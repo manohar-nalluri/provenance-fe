@@ -39,6 +39,94 @@ pub struct ProjectDoc {
     #[serde(rename = "_id")]
     pub id: ObjectId,
     pub identifier: String,
+    /// Where the repo keeps decisions, Specs and glossaries (ADR 0012). Local only.
+    #[serde(default)]
+    pub blocked_paths: Vec<crate::reconciliation::BlockedPath>,
+    /// When every file under the Blocked Paths was imported or left out (ADR 0013). Local only.
+    #[serde(default)]
+    pub reconciled_at: Option<DateTime>,
+}
+
+/// Adds `paths` (path, reason) to the Project's Blocked Paths with `source`, skipping any it
+/// already has (trailing `/` ignored). Returns the ones added.
+pub async fn add_blocked_paths(
+    db: &Db,
+    identifier: &str,
+    paths: &[(String, String)],
+    source: crate::reconciliation::BlockedPathSource,
+) -> Result<Vec<(String, String)>, DbError> {
+    let project = find_project(db, identifier)
+        .await?
+        .ok_or_else(|| FileError::document(PROJECTS, format!("no Project {identifier}")))?;
+    let key = |p: &str| p.trim_end_matches('/').to_owned();
+    let mut all = project.blocked_paths;
+    let mut added = Vec::new();
+    let now = DateTime::now();
+    for (path, reason) in paths {
+        if all.iter().any(|b| key(&b.path) == key(path)) {
+            continue;
+        }
+        all.push(crate::reconciliation::BlockedPath {
+            path: path.clone(),
+            source,
+            reason: reason.clone(),
+            added_at: now,
+        });
+        added.push((path.clone(), reason.clone()));
+    }
+    if !added.is_empty() {
+        set_blocked_paths(db, &project.identifier, &all).await?;
+    }
+    Ok(added)
+}
+
+/// Marks the Project `identifier` Reconciled now.
+pub async fn set_reconciled(db: &Db, identifier: &str) -> Result<(), DbError> {
+    let now = DateTime::now();
+    match db {
+        Db::Mongo(db) => {
+            db.collection::<Document>(PROJECTS)
+                .update_one(
+                    doc! { "identifier": identifier },
+                    doc! { "$set": { "reconciled_at": now } },
+                )
+                .await?;
+        }
+        Db::File(f) => {
+            f.write(|d| {
+                d.update(PROJECTS, None, "identifier", identifier, |doc| {
+                    doc.insert("reconciled_at", now);
+                })
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Replaces the Blocked Paths of the Project `identifier`. Returns whether it is linked.
+pub async fn set_blocked_paths(
+    db: &Db,
+    identifier: &str,
+    paths: &[crate::reconciliation::BlockedPath],
+) -> Result<bool, DbError> {
+    let paths = mongodb::bson::to_bson(paths).expect("Blocked Paths serialize");
+    Ok(match db {
+        Db::Mongo(db) => {
+            db.collection::<Document>(PROJECTS)
+                .update_one(
+                    doc! { "identifier": identifier },
+                    doc! { "$set": { "blocked_paths": paths } },
+                )
+                .await?
+                .matched_count
+                == 1
+        }
+        Db::File(f) => f.write(|d| {
+            d.update(PROJECTS, None, "identifier", identifier, |doc| {
+                doc.insert("blocked_paths", paths);
+            })
+        })?,
+    })
 }
 
 /// One Concept of a Project and its Aliases, as stored in `concepts`.
@@ -1574,6 +1662,9 @@ pub struct SpecDoc {
     /// When the hub accepted this Spec; see [`ConceptDoc::pushed_at`].
     #[serde(default)]
     pub pushed_at: Option<DateTime>,
+    /// The repo file it was imported from during reconciliation. Local only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
 }
 
 /// A Spec to create, already validated.
@@ -1582,6 +1673,8 @@ pub struct NewSpec {
     pub functional_name: String,
     pub title: String,
     pub content: String,
+    /// See [`SpecDoc::source_path`].
+    pub source_path: Option<String>,
 }
 
 pub async fn find_spec(
@@ -1665,6 +1758,7 @@ pub async fn create_spec(
             created_at: now,
             updated_at: now,
             pushed_at: None,
+            source_path: new.source_path.clone(),
         }
     };
     let db = match db {

@@ -16,6 +16,8 @@ pub struct LaunchSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub working_folder: PathBuf,
+    /// Environment variables set for the process, on top of the app's own.
+    pub env: Vec<(String, String)>,
 }
 
 impl LaunchSpec {
@@ -103,6 +105,7 @@ impl ProcessDriver for SystemDriver {
         let mut child = Command::new(&spec.program)
             .args(&spec.args)
             .current_dir(&spec.working_folder)
+            .envs(spec.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
