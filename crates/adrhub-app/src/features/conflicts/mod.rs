@@ -7,4 +7,4 @@ mod reconcile;
 mod tests;
 
 pub use gate::{GateStatus, InitialUploadGate};
-pub use reconcile::{opening_prompt, same_id_conflicts, ChangedAdrsNotice, ReconcileError, Reconciliation};
+pub use reconcile::{reconciliation_goal, same_id_conflicts, ChangedAdrsNotice, ReconcileError, Reconciliation};

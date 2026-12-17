@@ -3,7 +3,7 @@
 
 use std::{fmt::Write as _, sync::Arc, thread};
 
-use adrhub_agent::{Agent, AgentError, ConversationEvent, ConversationId, Project, ResumeNotice, Started};
+use adrhub_agent::{Agent, AgentError, ConversationEvent, ConversationId, Events, Project, ResumeNotice, Started};
 use adrhub_domain::{Adr, Origin, ProjectId};
 use adrhub_store::{AdrStore, StoreError, TaskJournal};
 
@@ -34,27 +34,39 @@ impl Reconciliation {
     /// Start reconciling `project` (an explicit User action). The returned stream
     /// carries every event of the Task (Questions, state changes, …).
     pub fn start(&self, project: &Project) -> Result<Started, ReconcileError> {
-        let id = ProjectId(project.id.clone());
-        let local: Vec<Adr> = self.store.list(&id, Origin::Local)?.into_iter().map(|s| s.adr).collect();
-        let hub: Vec<Adr> = self.store.list(&id, Origin::Hub)?.into_iter().map(|s| s.adr).collect();
-        let started = self.agent.start_task(project.clone(), &opening_prompt(&project.id, &local, &hub))?;
+        let local: Vec<Adr> = self.store.list(&project.id, Origin::Local)?.into_iter().map(|s| s.adr).collect();
+        let hub: Vec<Adr> = self.store.list(&project.id, Origin::Hub)?.into_iter().map(|s| s.adr).collect();
+        let started = self.agent.start_task(project.clone(), &reconciliation_goal(&project.id, &local, &hub))?;
         self.gate.hold(&project.id, started.id.clone());
+        let events = self.follow(project.id.clone(), started.id.clone(), started.events);
+        Ok(Started { id: started.id, events })
+    }
 
-        // Follow the Task for the gate, and pass every event on to the caller.
+    /// After a restart, follow the reconciliation Tasks that still hold a Project's
+    /// Initial Upload, so it is released when they finish.
+    pub fn reattach(&self) {
+        for (project, task) in self.gate.held() {
+            let Ok(events) = self.agent.subscribe(&task) else { continue };
+            if let Some(state) = self.agent.state(&task) {
+                self.gate.observe(&project, &task, &state);
+            }
+            drop(self.follow(project, task, events));
+        }
+    }
+
+    /// Keep the gate in step with the Task, passing every event on to the caller.
+    fn follow(&self, project: ProjectId, task: ConversationId, source: Events) -> Events {
         let (tx, rx) = async_channel::unbounded();
         let gate = self.gate.clone();
-        let task = started.id.clone();
-        let project_id = project.id.clone();
-        let source = started.events;
         thread::spawn(move || {
             while let Ok(event) = source.recv_blocking() {
                 if let ConversationEvent::StateChanged(state) = &event {
-                    gate.observe(&project_id, &task, state);
+                    gate.observe(&project, &task, state);
                 }
                 let _ = tx.try_send(event);
             }
         });
-        Ok(Started { id: started.id, events: rx })
+        rx
     }
 }
 
@@ -64,7 +76,7 @@ pub fn same_id_conflicts<'a>(local: &'a [Adr], hub: &'a [Adr]) -> Vec<(&'a Adr, 
 }
 
 /// The Task's goal: what to do, where to look, and the Conflicts known up front.
-pub fn opening_prompt(project: &str, local: &[Adr], hub: &[Adr]) -> String {
+pub fn reconciliation_goal(project: &ProjectId, local: &[Adr], hub: &[Adr]) -> String {
     let mut prompt = format!(
         "Reconcile the local ADRs of the Project {project} with its ADRs on the hub, before the Initial Upload.\n\n\
          There are {} local ADRs and {} hub ADRs. Use the provenance tools: list_local_adrs and list_hub_adrs \
@@ -107,10 +119,9 @@ pub struct ChangedAdrsNotice {
 impl ChangedAdrsNotice {
     /// The ADRs the Task saw whose stored copy has moved on since.
     pub fn changed(&self, task: &ConversationId, project: &Project) -> Vec<String> {
-        let project = ProjectId(project.id.clone());
         let seen = self.journal.seen(task.as_str()).unwrap_or_default();
         seen.into_iter()
-            .filter(|(adr, revision)| match self.store.get(&project, adr) {
+            .filter(|(adr, revision)| match self.store.get(&project.id, adr) {
                 Ok(Some(now)) => now.revision != *revision,
                 Ok(None) => true,
                 Err(_) => false,

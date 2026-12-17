@@ -2,7 +2,7 @@
 //! Agent's ADR tools (MCP server) and the in-memory store, all through public interfaces.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -21,8 +21,24 @@ use super::*;
 
 const PROJECT: &str = "git@github.com:acme/shop.git";
 
+fn pid() -> ProjectId {
+    ProjectId(PROJECT.into())
+}
+
 fn project() -> Project {
-    Project { id: PROJECT.into(), working_folder: PathBuf::from("/work/shop") }
+    Project { id: pid(), working_folder: PathBuf::from("/work/shop") }
+}
+
+/// Every Answers hand-over currently in `dir`, as the hook would read them.
+fn handoffs_in(dir: &Path) -> Vec<hook::Handoff> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| std::fs::read(e.ok()?.path()).ok())
+                .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn fixture(name: &str) -> Vec<String> {
@@ -62,6 +78,10 @@ impl World {
     }
 
     fn with(tweak: impl FnOnce(&mut AgentConfig)) -> Self {
+        Self::build(tweak, None)
+    }
+
+    fn build(tweak: impl FnOnce(&mut AgentConfig), gate_file: Option<PathBuf>) -> Self {
         let driver = Arc::new(FakeDriver::new());
         let store = Arc::new(InMemoryAdrStore::new());
         let journal = Arc::new(InMemoryTaskJournal::new());
@@ -77,7 +97,11 @@ impl World {
         let uploads = Arc::new(Mutex::new(vec![]));
         let gate = {
             let uploads = uploads.clone();
-            Arc::new(InitialUploadGate::new(move |p| uploads.lock().unwrap().push(p.to_owned())))
+            let release = move |p: &ProjectId| uploads.lock().unwrap().push(p.0.clone());
+            Arc::new(match gate_file {
+                Some(file) => InitialUploadGate::with_file(file, release),
+                None => InitialUploadGate::new(release),
+            })
         };
         let reconciliation = Reconciliation::new(agent.clone(), store.clone(), gate.clone());
         Self { driver, store, journal, answers, uploads, gate, agent, reconciliation }
@@ -90,7 +114,7 @@ impl World {
     }
 
     fn stored(&self, r: AdrRef) -> Adr {
-        self.store.get(&ProjectId(PROJECT.into()), &r).unwrap().unwrap().adr
+        self.store.get(&pid(), &r).unwrap().unwrap().adr
     }
 }
 
@@ -153,8 +177,8 @@ fn nothing_starts_reconciling_without_the_user() {
     let world = World::new();
     world.seed(vec![adr(Origin::Local, "Sam_ADR_001", "Use REST", "src/api/")]);
     assert!(world.driver.launches().is_empty());
-    assert_eq!(world.gate.status(PROJECT), GateStatus::NotStarted);
-    assert!(!world.gate.may_upload(PROJECT));
+    assert_eq!(world.gate.status(&pid()), GateStatus::NotStarted);
+    assert!(!world.gate.may_upload(&pid()));
 }
 
 #[test]
@@ -178,7 +202,7 @@ fn the_opening_prompt_states_the_goal_and_the_same_id_conflicts() {
 
 #[test]
 fn the_prompt_says_so_when_no_ids_are_shared() {
-    let prompt = opening_prompt(PROJECT, &[adr(Origin::Local, "Sam_ADR_002", "a", "x")], &[adr(Origin::Hub, "Ana_ADR_005", "b", "y")]);
+    let prompt = reconciliation_goal(&pid(), &[adr(Origin::Local, "Sam_ADR_002", "a", "x")], &[adr(Origin::Hub, "Ana_ADR_005", "b", "y")]);
     assert!(prompt.contains("No local ADR shares an ADR ID with a hub ADR."), "{prompt}");
 }
 
@@ -192,20 +216,20 @@ fn the_gate_is_held_until_done_and_then_the_upload_runs() {
     };
     world.driver.push_script(FakeScript::new().on_user_message(before).on_stdin_closed(result));
     let task = world.reconciliation.start(&project()).unwrap();
-    assert_eq!(world.gate.status(PROJECT), GateStatus::Held { task: task.id.clone() });
+    assert_eq!(world.gate.status(&pid()), GateStatus::Held { task: task.id.clone() });
     assert!(world.uploads.lock().unwrap().is_empty());
 
     // The run has no result yet: the Task is still Running and the upload waits.
     std::thread::sleep(Duration::from_millis(20));
-    assert!(!world.gate.may_upload(PROJECT));
+    assert!(!world.gate.may_upload(&pid()));
     world.agent.cancel(&task.id).unwrap();
     until_state(&task.events, ConversationState::Cancelled);
-    assert!(!world.gate.may_upload(PROJECT), "Cancelled keeps the upload held");
+    assert!(!world.gate.may_upload(&pid()), "Cancelled keeps the upload held");
 
     world.driver.push_script(FakeScript::new().on_user_message(fixture("chat_permission_allowed")));
     let second = world.reconciliation.start(&project()).unwrap();
     until_state(&second.events, ConversationState::Done);
-    eventually("upload released", || world.gate.may_upload(PROJECT));
+    eventually("upload released", || world.gate.may_upload(&pid()));
     assert_eq!(*world.uploads.lock().unwrap(), [PROJECT]);
 }
 
@@ -216,7 +240,7 @@ fn a_failed_task_keeps_the_upload_held() {
     let task = world.reconciliation.start(&project()).unwrap();
     let events = until_state(&task.events, ConversationState::Failed { reason: "the Agent stopped unexpectedly (exit code 1)".into() });
     assert!(!events.is_empty());
-    assert_eq!(world.gate.status(PROJECT), GateStatus::Held { task: task.id });
+    assert_eq!(world.gate.status(&pid()), GateStatus::Held { task: task.id });
     assert!(world.uploads.lock().unwrap().is_empty());
 }
 
@@ -231,7 +255,7 @@ fn an_expired_task_keeps_the_upload_held() {
     until_state(&task.events, ConversationState::WaitingForAnswers);
     world.agent.tick();
     until_state(&task.events, ConversationState::Expired);
-    assert!(!world.gate.may_upload(PROJECT));
+    assert!(!world.gate.may_upload(&pid()));
 }
 
 #[test]
@@ -244,7 +268,13 @@ fn no_notice_is_sent_when_nothing_changed_during_the_wait() {
             .on_user_message(fixture("task_deferred_question"))
             .with_action(move || call_tool(&driver, &store, &journal, "list_hub_adrs", json!({}))),
     );
-    world.driver.push_script(FakeScript::new().on_stdin_closed(fixture("task_resumed_with_answers")));
+    let handed_over = Arc::new(Mutex::new(vec![]));
+    let (dir, out) = (world.answers.path().to_owned(), handed_over.clone());
+    world.driver.push_script(
+        FakeScript::new()
+            .on_stdin_closed(fixture("task_resumed_with_answers"))
+            .with_action(move || *out.lock().unwrap() = handoffs_in(&dir)),
+    );
     let task = world.reconciliation.start(&project()).unwrap();
     let batch = match until_state(&task.events, ConversationState::WaitingForAnswers).into_iter().find_map(|e| match e {
         ConversationEvent::QuestionsAsked(b) => Some(b),
@@ -255,7 +285,10 @@ fn no_notice_is_sent_when_nothing_changed_during_the_wait() {
     };
     world.agent.answer(&task.id, &batch.questions[0].text, Answer::One("Postgres".into())).unwrap();
     until_state(&task.events, ConversationState::Done);
-    assert_eq!(hook::read_handoff(world.answers.path(), &batch.tool_use_id).unwrap().notice, None);
+    let handed_over = handed_over.lock().unwrap();
+    assert_eq!(handed_over.len(), 1);
+    assert_eq!(handed_over[0].notice, None);
+    assert!(handoffs_in(world.answers.path()).is_empty(), "removed once the Agent has the Answers");
 }
 
 /// The ticket's demo: one same-ID pair, one contradiction on different Affects, and one
@@ -289,7 +322,10 @@ fn demo_reconciliation_settles_every_conflict_and_releases_the_upload() {
     }));
     // Second run, after the Answer: the local Postgres decision Supersedes the hub one.
     let (driver, store, journal) = (world.driver.clone(), world.store.clone(), world.journal.clone());
+    let handed_over = Arc::new(Mutex::new(vec![]));
+    let (dir, out) = (world.answers.path().to_owned(), handed_over.clone());
     world.driver.push_script(FakeScript::new().on_stdin_closed(fixture("task_resumed_with_answers")).with_action(move || {
+        *out.lock().unwrap() = handoffs_in(&dir);
         call_tool(&driver, &store, &journal, "supersede_adrs", json!({
             "newer": {"origin": "local", "id": "Sam_ADR_002"},
             "replaced": [{"origin": "hub", "id": "Ana_ADR_005"}],
@@ -306,7 +342,7 @@ fn demo_reconciliation_settles_every_conflict_and_releases_the_upload() {
             _ => None,
         })
         .expect("a Question");
-    assert!(!world.gate.may_upload(PROJECT), "held while waiting for Answers");
+    assert!(!world.gate.may_upload(&pid()), "held while waiting for Answers");
 
     // A teammate's Sync changes a hub ADR the Agent had read while the Task waits.
     let mut changed = world.stored(AdrRef::hub("Ana_ADR_006"));
@@ -317,7 +353,7 @@ fn demo_reconciliation_settles_every_conflict_and_releases_the_upload() {
     until_state(&task.events, ConversationState::Done);
 
     // The Agent was told which ADR changed, and only that one.
-    let notice = hook::read_handoff(world.answers.path(), &batch.tool_use_id).unwrap().notice.expect("a notice");
+    let notice = handed_over.lock().unwrap()[0].notice.clone().expect("a notice");
     assert!(notice.contains("hub Ana_ADR_006"), "{notice}");
     assert!(!notice.contains("Sam_ADR_00"), "the Task's own changes are not news: {notice}");
 
@@ -334,7 +370,7 @@ fn demo_reconciliation_settles_every_conflict_and_releases_the_upload() {
     assert_eq!(world.stored(AdrRef::hub("Ana_ADR_006")).status, Status::Accepted, "both stand");
 
     let upload: Vec<String> =
-        upload_set(world.store.as_ref(), &ProjectId(PROJECT.into())).unwrap().into_iter().map(|a| a.id.0).collect();
+        upload_set(world.store.as_ref(), &pid()).unwrap().into_iter().map(|a| a.id.0).collect();
     assert_eq!(upload, ["Sam_ADR_002", "Sam_ADR_003"]);
 
     // The change log explains each change.
@@ -350,6 +386,33 @@ fn demo_reconciliation_settles_every_conflict_and_releases_the_upload() {
     );
 
     // Done releases the gate and the Initial Upload runs.
-    eventually("upload released", || world.gate.may_upload(PROJECT));
+    eventually("upload released", || world.gate.may_upload(&pid()));
     assert_eq!(*world.uploads.lock().unwrap(), [PROJECT]);
+}
+
+#[test]
+fn a_reconciliation_resumed_after_a_restart_still_releases_the_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = Arc::new(adrhub_agent::records::InMemoryRecordStore::new());
+    let gate_file = dir.path().join("gate.json");
+    let config = |c: &mut AgentConfig| c.records = records.clone();
+
+    let id = {
+        let before = World::build(config, Some(gate_file.clone()));
+        before.driver.push_script(FakeScript::new().on_user_message(fixture("task_deferred_question")));
+        let task = before.reconciliation.start(&project()).unwrap();
+        until_state(&task.events, ConversationState::WaitingForAnswers);
+        task.id
+    };
+
+    // The app quits and starts again.
+    let after = World::build(config, Some(gate_file));
+    assert_eq!(after.gate.status(&pid()), GateStatus::Held { task: id.clone() });
+    after.reconciliation.reattach();
+    after.driver.push_script(FakeScript::new().on_stdin_closed(fixture("task_resumed_with_answers")));
+    let question = after.agent.conversation(&id).unwrap().pending.unwrap().questions[0].text.clone();
+    after.agent.answer(&id, &question, Answer::One("Postgres".into())).unwrap();
+
+    eventually("upload released after the restart", || after.gate.may_upload(&pid()));
+    assert_eq!(*after.uploads.lock().unwrap(), [PROJECT]);
 }

@@ -22,5 +22,6 @@ ureq = { version = "3", features = ["json"] }
 url = "2"
 
 [dev-dependencies]
+adrhub-agent = { path = "../adrhub-agent", features = ["fake"] }
 adrhub-mcp = { path = "../adrhub-mcp" }
 tempfile = "3"
