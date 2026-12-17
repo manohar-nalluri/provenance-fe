@@ -20,6 +20,9 @@ pub struct SavedRepository {
     pub project_id: String,
     pub identifier: String,
     pub adrs: Vec<AdrSummary>,
+    /// What Add Guardrails installed in this repository, if they are added.
+    #[serde(default)]
+    pub guardrails: Option<crate::features::guardrails::Installed>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -196,7 +199,35 @@ mod tests {
                 status: "Accepted".to_string(),
                 affects: vec!["src".to_string()],
             }],
+            guardrails: None,
         }
+    }
+
+    #[test]
+    fn installed_guardrails_should_round_trip_and_older_files_load_without_them() {
+        use crate::features::guardrails::{Appended, Installed};
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = sample("/r/a", "git@bitbucket.org:team/a.git");
+        repo.guardrails = Some(Installed {
+            exclude: Appended {
+                path: PathBuf::from("/r/a/.git/info/exclude"),
+                text: "/.provenance/guardrails.md\n".into(),
+                created: false,
+                previous_mode: None,
+            },
+            hook: None,
+            files: vec![PathBuf::from("/r/a/.provenance/guardrails.md")],
+            folders: vec![PathBuf::from("/r/a/.provenance")],
+        });
+        save(dir.path(), "a@b.com", std::slice::from_ref(&repo)).unwrap();
+        assert_eq!(load(dir.path(), "a@b.com").repositories, vec![repo]);
+
+        // A file written before Guardrails existed.
+        let older = r#"{"version":1,"repositories":[{"path":"/r/b","remote_url":"u","project_id":"p","identifier":"i","adrs":[]}]}"#;
+        std::fs::write(file_path(dir.path(), "b@b.com"), older).unwrap();
+        let loaded = load(dir.path(), "b@b.com");
+        assert_eq!(loaded.warning, None);
+        assert_eq!(loaded.repositories[0].guardrails, None);
     }
 
     #[test]

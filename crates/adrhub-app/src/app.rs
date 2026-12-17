@@ -23,6 +23,7 @@ use crate::{
         auth::{Auth, EndReason, LoginView, SessionEvent},
         chat::{self, ChatPane, ChatStore},
         conflicts::GateStatus,
+        guardrails::{self, view::DialogHandlers},
         home,
         repo_import::{
             ApiLinker, ImportEvent, ImportModel, ImportView, ImportViewEvent, LinkState, Linker,
@@ -96,6 +97,12 @@ struct ImportPopup {
     _close: Subscription,
 }
 
+/// The open Add Guardrails dialog: for which repository, and whether the hook box is ticked.
+struct GuardrailsDialog {
+    repository: PathBuf,
+    hook: bool,
+}
+
 struct Root {
     auth: Option<Auth>,
     services: Option<ImportServices>,
@@ -109,6 +116,8 @@ struct Root {
     storage: Storage,
     notices: Vec<SharedString>,
     popup: Option<ImportPopup>,
+    /// The Add Guardrails dialog, while open.
+    guardrails_dialog: Option<GuardrailsDialog>,
     imports: Vec<ImportSession>,
     /// Links that finished while the same email's list was still loading.
     pending: Vec<(SharedString, SavedRepository)>,
@@ -291,6 +300,7 @@ impl Root {
             storage: Storage::Unavailable,
             notices: Vec::new(),
             popup: None,
+            guardrails_dialog: None,
             imports: Vec::new(),
             pending: Vec::new(),
             syncing: false,
@@ -539,6 +549,81 @@ impl Root {
         }
     }
 
+    /// Add Guardrails or Remove Guardrails, clicked in the Selected repository's header.
+    fn guardrails_clicked(&mut self, cx: &mut Context<Self>) {
+        let Screen::SignedIn {
+            selected: Some(path),
+            ..
+        } = &self.screen
+        else {
+            return;
+        };
+        let path = path.clone();
+        let Some(repository) = self.saved.iter().find(|r| r.path == path) else {
+            return;
+        };
+        match guardrails::status(&repository.path, repository.guardrails.as_ref()) {
+            guardrails::Status::NotAdded => {
+                self.guardrails_dialog = Some(GuardrailsDialog {
+                    repository: path,
+                    hook: true,
+                });
+            }
+            _ => self.remove_guardrails(&path),
+        }
+        cx.notify();
+    }
+
+    fn add_guardrails(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.guardrails_dialog.take() else {
+            return;
+        };
+        // Leftovers of Guardrails whose file was deleted by hand go first.
+        self.remove_guardrails(&dialog.repository);
+        let command = match std::env::current_exe() {
+            Ok(command) => command,
+            Err(e) => {
+                self.add_notice(format!("Could not add Guardrails: {e}").into());
+                cx.notify();
+                return;
+            }
+        };
+        let choice = guardrails::Choice {
+            hook: dialog.hook,
+            skill: guardrails::SkillChoice::None,
+            command,
+        };
+        match guardrails::add(&dialog.repository, &choice) {
+            Ok(installed) => {
+                if let Some(repository) =
+                    self.saved.iter_mut().find(|r| r.path == dialog.repository)
+                {
+                    repository.guardrails = Some(installed);
+                }
+                self.save_saved();
+            }
+            Err(e) => self.add_notice(format!("Could not add Guardrails: {e}").into()),
+        }
+        cx.notify();
+    }
+
+    /// Takes out what Add Guardrails installed in the repository at `path`, if anything.
+    fn remove_guardrails(&mut self, path: &std::path::Path) {
+        let Some(repository) = self.saved.iter_mut().find(|r| r.path == path) else {
+            return;
+        };
+        let Some(installed) = repository.guardrails.clone() else {
+            return;
+        };
+        match guardrails::remove(path, &installed) {
+            Ok(()) => {
+                repository.guardrails = None;
+                self.save_saved();
+            }
+            Err(e) => self.add_notice(format!("Could not remove Guardrails: {e}").into()),
+        }
+    }
+
     /// Opens the Import popup and starts its scan; does nothing while one is open.
     fn open_import(&mut self, cx: &mut Context<Self>) {
         if self.popup.is_some() {
@@ -742,7 +827,7 @@ fn notice_stack(notices: &[SharedString], cx: &mut Context<Root>) -> impl IntoEl
         }))
 }
 
-fn modal(view: Entity<ImportView>) -> impl IntoElement {
+fn modal(content: impl IntoElement) -> impl IntoElement {
     let scrim = Rgba {
         a: SCRIM_OPACITY,
         ..theme::text()
@@ -755,7 +840,26 @@ fn modal(view: Entity<ImportView>) -> impl IntoElement {
         .items_center()
         .bg(scrim)
         .occlude()
-        .child(view)
+        .child(content)
+}
+
+fn guardrails_dialog(hook: bool, cx: &mut Context<Root>) -> impl IntoElement {
+    guardrails::view::dialog(
+        hook,
+        DialogHandlers {
+            toggle_hook: Box::new(cx.listener(|this, _, _, cx| {
+                if let Some(dialog) = &mut this.guardrails_dialog {
+                    dialog.hook = !dialog.hook;
+                    cx.notify();
+                }
+            })),
+            cancel: Box::new(cx.listener(|this, _, _, cx| {
+                this.guardrails_dialog = None;
+                cx.notify();
+            })),
+            add: Box::new(cx.listener(|this, _, _, cx| this.add_guardrails(cx))),
+        },
+    )
 }
 
 impl Render for Root {
@@ -785,8 +889,10 @@ impl Render for Root {
                             std::thread::spawn(move || auth.sign_out());
                         }
                     }),
+                    cx.listener(|this, _, _, cx| this.guardrails_clicked(cx)),
                     self.chat.clone().map(|chat| chat.into_any_element()),
                 );
+                let dialog = self.guardrails_dialog.as_ref().map(|d| d.hook);
                 div()
                     .size_full()
                     .relative()
@@ -797,6 +903,7 @@ impl Render for Root {
                     .when_some(self.popup.as_ref(), |root, popup| {
                         root.child(modal(popup.view.clone()))
                     })
+                    .when_some(dialog, |root, hook| root.child(modal(guardrails_dialog(hook, cx))))
                     .into_any_element()
             }
         }
@@ -1015,6 +1122,7 @@ mod tests {
             project_id: "p1".into(),
             identifier: "A".into(),
             adrs: Vec::new(),
+            guardrails: None,
         }
     }
 

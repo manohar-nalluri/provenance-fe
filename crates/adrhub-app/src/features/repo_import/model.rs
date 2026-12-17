@@ -413,6 +413,7 @@ impl ImportModel {
                         project_id: project.project_id,
                         identifier: project.identifier,
                         adrs: project.adrs,
+                        guardrails: None,
                     }
                 });
                 if let Some(saved) = saved {

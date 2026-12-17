@@ -581,6 +581,7 @@ mod tests {
             project_id: "p1".into(),
             identifier: "ID".into(),
             adrs: vec![],
+            guardrails: None,
         }
     }
 
