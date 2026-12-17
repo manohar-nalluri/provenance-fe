@@ -157,7 +157,10 @@ fn record_of(adr: &HubAdr) -> HubAdrRecord {
         affects: adr.affects.clone(),
         concepts: adr.concepts.clone(),
         rules: adr.rules.clone(),
-        rule_checks: adr.rule_checks.iter().map(local_rule_check).collect(),
+        rule_checks: adr
+            .rule_checks
+            .as_ref()
+            .map(|checks| checks.iter().map(local_rule_check).collect()),
         spec: adr.spec.clone(),
         supersedes: adr.supersedes.clone(),
         superseded_by: adr.superseded_by.clone(),
@@ -598,7 +601,7 @@ mod tests {
             affects: vec![],
             concepts: vec![],
             rules: vec![],
-            rule_checks: vec![],
+            rule_checks: None,
             spec: None,
             supersedes: vec![],
             superseded_by: None,

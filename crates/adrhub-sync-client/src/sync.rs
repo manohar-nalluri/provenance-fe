@@ -32,9 +32,10 @@ pub struct HubAdr {
     pub affects: Vec<String>,
     pub concepts: Vec<String>,
     pub rules: Vec<String>,
-    /// Absent from a hub that predates Rule Checks.
+    /// `None` from a hub that predates Rule Checks: it says nothing about them, so the app
+    /// keeps its own.
     #[serde(default)]
-    pub rule_checks: Vec<HubRuleCheck>,
+    pub rule_checks: Option<Vec<HubRuleCheck>>,
     pub spec: Option<String>,
     pub supersedes: Vec<String>,
     pub superseded_by: Option<String>,
@@ -414,10 +415,14 @@ mod tests {
             message: "m".into(),
             status: "accepted".into(),
         };
-        assert_eq!(view.rule_checks, vec![check.clone()]);
-        // A hub that does not send them yet means none.
+        assert_eq!(view.rule_checks, Some(vec![check.clone()]));
+        // A hub that does not send them says nothing about them; an empty list means none.
         let old: HubAdr = serde_json::from_str(ADR_VIEW).unwrap();
-        assert!(old.rule_checks.is_empty());
+        assert_eq!(old.rule_checks, None);
+        let none: HubAdr =
+            serde_json::from_str(&ADR_VIEW.replace(r#""rules":["r"]"#, r#""rules":["r"],"rule_checks":[]"#))
+                .unwrap();
+        assert_eq!(none.rule_checks, Some(vec![]));
 
         let (base, handle) = stub(vec![(200, ADR_VIEW.into())]);
         let mut sent = input();

@@ -379,3 +379,56 @@ async fn a_superseded_citation_governs_through_its_latest_record() {
     let report: serde_json::Value = serde_json::from_str(&out.stdout).expect("JSON report");
     assert_eq!(report["governed"], serde_json::json!([new]), "{report}");
 }
+
+// --- Review findings ---
+
+#[tokio::test]
+async fn files_with_non_ascii_names_are_checked_like_any_other() {
+    let (env, repo, agent) = setup().await;
+    let id = create(&agent, &repo, "line-rounding", &["docs"]).await;
+    write_file(&repo, "docs/café.md", &format!("<!-- Decision: {id} -->\nhello\n"));
+    stage_all(&repo);
+    assert_eq!(env.adrhub(&repo, &["check"]).code, 0, "adding lines is fine");
+    commit_all(&repo, "notes");
+
+    write_file(&repo, "docs/café.md", "hello\n");
+    stage_all(&repo);
+    let out = env.adrhub(&repo, &["check"]);
+
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(out.stdout.contains("docs/café.md:1"), "{out:?}");
+}
+
+#[tokio::test]
+async fn a_submodule_bump_does_not_stop_the_check() {
+    let (mut env, repo, _agent) = setup().await;
+    let library = env.repo(None, None);
+    write_file(&library, "lib.rs", "fn a() {}\n");
+    commit_all(&library, "one");
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["-c", "protocol.file.allow=always", "submodule", "add", "-q"])
+        .arg(&library)
+        .arg("vendor/lib")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    commit_all(&repo, "add submodule");
+
+    write_file(&library, "lib.rs", "fn b() {}\n");
+    commit_all(&library, "two");
+    let pull = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo.join("vendor/lib"))
+        .args(["pull", "-q"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .unwrap();
+    assert!(pull.success());
+    stage_all(&repo);
+
+    let out = env.adrhub(&repo, &["check"]);
+    assert_eq!(out.code, 0, "{out:?}");
+}

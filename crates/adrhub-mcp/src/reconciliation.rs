@@ -145,7 +145,9 @@ pub struct HubAdrRecord {
     pub affects: Vec<String>,
     pub concepts: Vec<String>,
     pub rules: Vec<String>,
-    pub rule_checks: Vec<RuleCheck>,
+    /// `None` when the hub sent no Rule Checks at all (it predates them): the Local DB keeps
+    /// the record's own.
+    pub rule_checks: Option<Vec<RuleCheck>>,
     pub spec: Option<String>,
     pub supersedes: Vec<String>,
     pub superseded_by: Option<String>,
@@ -316,7 +318,13 @@ impl LocalDb {
                 affects: record.affects.clone(),
                 concepts: record.concepts.clone(),
                 rules: record.rules.clone(),
-                rule_checks: record.rule_checks.clone(),
+                rule_checks: match &record.rule_checks {
+                    Some(checks) => checks.clone(),
+                    None => store::find_adr(&self.db, project.id, &record.adr_id)
+                        .await?
+                        .map(|stored| stored.rule_checks)
+                        .unwrap_or_default(),
+                },
                 spec: record.spec.clone(),
                 supersedes: record.supersedes.clone(),
                 superseded_by: record.superseded_by.clone(),
@@ -385,7 +393,7 @@ mod sync_tests {
             affects: vec!["src/".into()],
             concepts: vec![],
             rules: vec![],
-            rule_checks: vec![],
+            rule_checks: Some(vec![]),
             spec: None,
             supersedes: vec![],
             superseded_by: None,
@@ -477,7 +485,7 @@ mod sync_tests {
         };
         let mut hub = record("A_ADR_001_x", "pending", "t");
         hub.rules = vec!["Money is integer cents.".into()];
-        hub.rule_checks = vec![check.clone()];
+        hub.rule_checks = Some(vec![check.clone()]);
         db.apply_hub_adrs(IDENTIFIER, &[hub]).await.unwrap();
 
         // Accepting the record locally makes it unsent, carrying its (now Accepted) checks.
@@ -487,6 +495,33 @@ mod sync_tests {
             unsent[0].rule_checks,
             vec![RuleCheck { status: CheckStatus::Accepted, ..check }]
         );
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_sends_no_rule_checks_leaves_the_local_ones_alone() {
+        use crate::rule_check::{CheckStatus, RuleCheck};
+        let (_dir, db) = linked_db().await;
+        let check = RuleCheck {
+            rule: 1,
+            language: "rust".into(),
+            pattern: "$A as f64".into(),
+            message: "m".into(),
+            status: CheckStatus::Pending,
+        };
+        let mut hub = record("A_ADR_001_x", "pending", "t");
+        hub.rules = vec!["Money is integer cents.".into()];
+        hub.rule_checks = Some(vec![check.clone()]);
+        db.apply_hub_adrs(IDENTIFIER, &[hub.clone()]).await.unwrap();
+
+        // An older hub: the same record, with a new title and no `rule_checks` field.
+        hub.title = "renamed".into();
+        hub.rule_checks = None;
+        db.apply_hub_adrs(IDENTIFIER, &[hub]).await.unwrap();
+
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted").await.unwrap();
+        let unsent = db.unsent_adrs(IDENTIFIER).await.unwrap();
+        assert_eq!(unsent[0].title, "renamed");
+        assert_eq!(unsent[0].rule_checks.len(), 1);
     }
 
     #[tokio::test]

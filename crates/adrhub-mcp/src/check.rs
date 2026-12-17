@@ -112,14 +112,17 @@ pub async fn run(dir: &Path, options: &Options) -> Result<Report, CheckError> {
     Ok(report)
 }
 
-/// The staged content of `file`, or `None` if it is not text.
+/// The staged content of `file`, or `None` if it has none as text: a submodule (whose entry is
+/// a commit, not a file), a binary, or anything else `git show` cannot print.
 async fn staged(
     root: &Path,
     file: &str,
     git_global_config: Option<&Path>,
 ) -> Result<Option<String>, CheckError> {
-    let out = git(root, &["show", &format!(":{file}")], git_global_config).await?;
-    Ok(String::from_utf8(out).ok())
+    Ok(git(root, &["show", &format!(":{file}")], git_global_config)
+        .await
+        .ok()
+        .and_then(|out| String::from_utf8(out).ok()))
 }
 
 /// Runs the Rule Checks of the latest Pending or Accepted records that Affect `file`, reporting
@@ -183,7 +186,16 @@ async fn git_diff(
     base: Option<&str>,
     git_global_config: Option<&Path>,
 ) -> Result<String, CheckError> {
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0"];
+    // Paths as written (not octal escapes); git still quotes names with quotes or tabs.
+    let mut args = vec![
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-renames",
+        "-U0",
+    ];
     args.push(base.unwrap_or("--cached"));
     let out = git(root, &args, git_global_config).await?;
     Ok(String::from_utf8_lossy(&out).into_owned())
@@ -290,11 +302,49 @@ fn parse_diff(diff: &str) -> Changes {
 
 /// `a/src/x.rs` → `src/x.rs`; `/dev/null` stays as it is.
 fn diff_path(raw: &str) -> String {
-    let raw = raw.trim_end();
+    let raw = unquote(raw.trim_end());
+    let raw = raw.as_str();
     raw.strip_prefix("a/")
         .or_else(|| raw.strip_prefix("b/"))
         .unwrap_or(raw)
         .to_owned()
+}
+
+/// A path as git prints it, without the C-style quotes git puts around unusual names
+/// (`"b/a \"b\".rs"`, octal escapes for bytes when `core.quotePath` is on).
+fn unquote(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
+        return raw.to_owned();
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut chars = inner.bytes().peekable();
+    while let Some(b) = chars.next() {
+        if b != b'\\' {
+            bytes.push(b);
+            continue;
+        }
+        match chars.next() {
+            Some(b'n') => bytes.push(b'\n'),
+            Some(b't') => bytes.push(b'\t'),
+            Some(b'r') => bytes.push(b'\r'),
+            Some(d @ b'0'..=b'7') => {
+                let mut value = u32::from(d - b'0');
+                for _ in 0..2 {
+                    match chars.peek() {
+                        Some(&o @ b'0'..=b'7') => {
+                            value = value * 8 + u32::from(o - b'0');
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+                bytes.push(u8::try_from(value).unwrap_or(b'?'));
+            }
+            Some(other) => bytes.push(other),
+            None => bytes.push(b'\\'),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// The first old and new line numbers of a hunk header `-a,b +c,d @@`.
