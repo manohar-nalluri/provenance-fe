@@ -8,22 +8,36 @@ pub mod position;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use adrhub_git::{GitRunner, SystemGit};
-use adrhub_mcp::{AdrBrief, HubAdrRecord, LocalDb, UnsentAdr};
+use adrhub_mcp::{
+    AdrBrief, ApplyOutcome, Choice, HubAdrRecord, HubConceptRecord, HubSpecRecord, LocalDb,
+    ObjectId, UnsentAdr, conflict::ConflictDoc,
+};
 use adrhub_sync_client::{
-    AdrInput, AdrSummary, CallError, HubAdr, RejectReason, SyncPage, TokenProvider, pull_changes,
-    push_adr,
+    AdrInput, AdrSummary, CallError, HubAdr, HubConcept, HubSpec, RejectReason, SyncPage,
+    TokenProvider, pull_changes, push_adr,
 };
 
-use crate::features::{conflicts::ADR_FOLDER, saved_repositories::SavedRepository};
+use crate::features::{
+    conflicts::{ADR_FOLDER, ConflictResolver, Verdict},
+    home::{ConflictRowModel, conflict_row},
+    saved_repositories::SavedRepository,
+};
 
 /// Time between automatic Syncs.
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Shown when part of a Sync failed; fixed so repeated failures show one notice.
 pub const FAILURE_NOTICE: &str = "Sync could not finish for some repositories";
+
+/// The most time one Sync cycle spends asking the Agent about conflicts.
+pub const AGENT_BUDGET: Duration = Duration::from_secs(300);
+/// Saved on a conflict the Agent was not asked about because the cycle's budget was spent.
+pub const BUDGET_USED_UP_REASON: &str = "Agent time budget used up; decide manually";
+/// Shown when a conflict could not be settled or noted; fixed so repeats show one notice.
+pub const CONFLICT_NOTICE: &str = "Sync could not record the outcome for some conflicts";
 
 /// What one Sync cycle found.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -35,6 +49,10 @@ pub struct CycleReport {
     pub rejected: Option<RejectReason>,
     /// The hub position to store; set only when the pull succeeded.
     pub synced_at: Option<String>,
+    /// Messages for the User, each shown once per cycle.
+    pub notices: Vec<String>,
+    /// `(remote_url, open conflicts now in the Local DB)` for each repository that could be read.
+    pub conflicts: Vec<(String, Vec<ConflictRowModel>)>,
 }
 
 pub trait Hub: Send + Sync {
@@ -51,7 +69,28 @@ pub trait Store: Send + Sync {
         adr_id: &str,
         updated_at_millis: i64,
     ) -> Result<bool, String>;
-    fn apply(&self, identifier: &str, records: &[HubAdrRecord]) -> Result<usize, String>;
+    fn apply(&self, identifier: &str, records: &[HubAdrRecord]) -> Result<ApplyOutcome, String>;
+    fn apply_specs(&self, identifier: &str, records: &[HubSpecRecord]) -> Result<usize, String>;
+    fn apply_concepts(
+        &self,
+        identifier: &str,
+        records: &[HubConceptRecord],
+    ) -> Result<usize, String>;
+    fn open_conflicts(&self, identifier: &str) -> Result<Vec<ConflictDoc>, String>;
+    fn resolve_conflict(
+        &self,
+        identifier: &str,
+        conflict_id: ObjectId,
+        choice: Choice,
+        reason: Option<&str>,
+    ) -> Result<(), String>;
+    /// Keeps an unresolved conflict open and saves why the Agent could not decide.
+    fn note_conflict_reason(
+        &self,
+        identifier: &str,
+        conflict_id: ObjectId,
+        reason: &str,
+    ) -> Result<(), String>;
     fn pending_ids(&self, identifier: &str) -> Result<Vec<String>, String>;
     fn accept(&self, identifier: &str, adr_id: &str) -> Result<(), String>;
     fn briefs(&self, identifier: &str) -> Result<Vec<AdrBrief>, String>;
@@ -73,12 +112,54 @@ pub trait Syncer: Send + Sync {
         since: Option<&str>,
         held: &[String],
     ) -> CycleReport;
+
+    /// Settles one conflict of the Project `identifier` as the User chose.
+    ///
+    /// Args:
+    ///     identifier: The Project's identifier.
+    ///     conflict_id: The conflict's id as hex text.
+    ///     choice: Which side the User keeps.
+    ///
+    /// Returns:
+    ///     The Project's conflicts that are still open, or why it could not be settled.
+    // ADR: Sam-ADR-014
+    fn resolve_conflict(
+        &self,
+        identifier: &str,
+        conflict_id: &str,
+        choice: Choice,
+    ) -> Result<Vec<ConflictRowModel>, String>;
+}
+
+/// Reads the open conflicts of a Project as rows.
+// ADR: Sam-ADR-014
+fn open_conflict_rows(
+    store: &dyn Store,
+    identifier: &str,
+) -> Result<Vec<ConflictRowModel>, String> {
+    store
+        .open_conflicts(identifier)
+        .map(|conflicts| conflicts.iter().map(conflict_row).collect())
+}
+
+/// Settles one conflict, then reads the conflicts still open.
+// ADR: Sam-ADR-014
+fn settle_conflict(
+    store: &dyn Store,
+    identifier: &str,
+    conflict_id: &str,
+    choice: Choice,
+) -> Result<Vec<ConflictRowModel>, String> {
+    let conflict_id = ObjectId::parse_str(conflict_id).map_err(|error| error.to_string())?;
+    store.resolve_conflict(identifier, conflict_id, choice, None)?;
+    open_conflict_rows(store, identifier)
 }
 
 pub struct HubSyncer {
     pub hub: Arc<dyn Hub>,
     pub store: Arc<dyn Store>,
     pub git: Arc<dyn RepoGit>,
+    pub resolver: Arc<dyn ConflictResolver>,
 }
 
 impl Syncer for HubSyncer {
@@ -92,10 +173,20 @@ impl Syncer for HubSyncer {
             self.hub.as_ref(),
             self.store.as_ref(),
             self.git.as_ref(),
+            self.resolver.as_ref(),
             repositories,
             since,
             held,
         )
+    }
+
+    fn resolve_conflict(
+        &self,
+        identifier: &str,
+        conflict_id: &str,
+        choice: Choice,
+    ) -> Result<Vec<ConflictRowModel>, String> {
+        settle_conflict(self.store.as_ref(), identifier, conflict_id, choice)
     }
 }
 
@@ -135,6 +226,120 @@ fn record_of(adr: &HubAdr) -> HubAdrRecord {
         updated_by: adr.updated_by.clone(),
         created_at: adr.created_at.clone(),
         updated_at: adr.updated_at.clone(),
+    }
+}
+
+fn spec_record_of(spec: &HubSpec) -> HubSpecRecord {
+    HubSpecRecord {
+        spec_id: spec.spec_id.clone(),
+        title: spec.title.clone(),
+        content: spec.content.clone(),
+        created_by: spec.created_by.clone(),
+        created_at: spec.created_at.clone(),
+        updated_at: spec.updated_at.clone(),
+    }
+}
+
+fn concept_record_of(concept: &HubConcept) -> HubConceptRecord {
+    HubConceptRecord {
+        concept: concept.concept.clone(),
+        aliases: concept.aliases.clone(),
+        created_by: concept.created_by.clone(),
+        updated_by: concept.updated_by.clone(),
+        created_at: concept.created_at.clone(),
+        updated_at: concept.updated_at.clone(),
+    }
+}
+
+/// Asks the resolver about each newly recorded conflict until `deadline`; later ones are left
+/// open with a note. A conflict whose outcome cannot be stored stays open and only adds a
+/// notice; the others are still settled.
+///
+/// Returns: whether any outcome could not be stored.
+// ADR: Sam-ADR-014
+fn settle_conflicts(
+    store: &dyn Store,
+    resolver: &dyn ConflictResolver,
+    identifier: &str,
+    new_conflicts: &[ObjectId],
+    deadline: Instant,
+) -> bool {
+    if new_conflicts.is_empty() {
+        return false;
+    }
+    let Ok(open) = store.open_conflicts(identifier) else {
+        return true;
+    };
+    let mut failed = false;
+    for conflict in open.iter().filter(|c| new_conflicts.contains(&c.id)) {
+        let verdict = if Instant::now() >= deadline {
+            Verdict::Unresolved {
+                reason: BUDGET_USED_UP_REASON.to_owned(),
+            }
+        } else {
+            resolver.decide(conflict)
+        };
+        let stored = match verdict {
+            Verdict::Resolve { choice, reason } => {
+                store.resolve_conflict(identifier, conflict.id, choice, Some(&reason))
+            }
+            Verdict::Unresolved { reason } => {
+                store.note_conflict_reason(identifier, conflict.id, &reason)
+            }
+        };
+        failed |= stored.is_err();
+    }
+    failed
+}
+
+/// Applies what the pull returned for one repository: Specs and Concepts first, then ADRs,
+/// then settles the conflicts the ADRs raised.
+// ADR: Sam-ADR-014
+fn apply_page(
+    store: &dyn Store,
+    resolver: &dyn ConflictResolver,
+    repository: &SavedRepository,
+    page: &SyncPage,
+    deadline: Instant,
+    report: &mut CycleReport,
+) {
+    let identifier = repository.identifier.as_str();
+    let specs: Vec<HubSpecRecord> = page
+        .specs
+        .iter()
+        .filter(|spec| spec.project_id == repository.project_id)
+        .map(spec_record_of)
+        .collect();
+    if !specs.is_empty() && store.apply_specs(identifier, &specs).is_err() {
+        report.failures += 1;
+    }
+    let concepts: Vec<HubConceptRecord> = page
+        .concepts
+        .iter()
+        .filter(|concept| concept.project_id == repository.project_id)
+        .map(concept_record_of)
+        .collect();
+    if !concepts.is_empty() && store.apply_concepts(identifier, &concepts).is_err() {
+        report.failures += 1;
+    }
+    let records: Vec<HubAdrRecord> = page
+        .adrs
+        .iter()
+        .filter(|adr| adr.project_id == repository.project_id)
+        .map(record_of)
+        .collect();
+    if records.is_empty() {
+        return;
+    }
+    match store.apply(identifier, &records) {
+        Ok(outcome) => {
+            if settle_conflicts(store, resolver, identifier, &outcome.conflicts, deadline)
+                && !report.notices.iter().any(|n| n == CONFLICT_NOTICE)
+            {
+                report.notices.push(CONFLICT_NOTICE.to_owned());
+            }
+        }
+        Err(_) => report.failures += 1,
     }
 }
 
@@ -190,14 +395,40 @@ fn push_repository(
 }
 
 /// One Sync cycle over `repositories`: push first, so unsent local edits are not overwritten,
-/// then pull everything that changed on the hub since `since`.
+/// then pull everything that changed on the hub since `since`, and settle new conflicts.
 pub fn run_cycle(
     hub: &dyn Hub,
     store: &dyn Store,
     git: &dyn RepoGit,
+    resolver: &dyn ConflictResolver,
     repositories: &[SavedRepository],
     since: Option<&str>,
     held: &[String],
+) -> CycleReport {
+    run_cycle_within(
+        hub,
+        store,
+        git,
+        resolver,
+        repositories,
+        since,
+        held,
+        AGENT_BUDGET,
+    )
+}
+
+/// [`run_cycle`] with at most `agent_budget` spent asking the Agent about conflicts.
+// ADR: Sam-ADR-014
+#[allow(clippy::too_many_arguments)]
+fn run_cycle_within(
+    hub: &dyn Hub,
+    store: &dyn Store,
+    git: &dyn RepoGit,
+    resolver: &dyn ConflictResolver,
+    repositories: &[SavedRepository],
+    since: Option<&str>,
+    held: &[String],
+    agent_budget: Duration,
 ) -> CycleReport {
     let mut report = CycleReport::default();
     for repository in repositories {
@@ -215,18 +446,11 @@ pub fn run_cycle(
             }
         }
     }
+    let deadline = Instant::now() + agent_budget;
     match hub.pull(since) {
         Ok(page) => {
             for repository in repositories {
-                let records: Vec<HubAdrRecord> = page
-                    .adrs
-                    .iter()
-                    .filter(|adr| adr.project_id == repository.project_id)
-                    .map(record_of)
-                    .collect();
-                if !records.is_empty() && store.apply(&repository.identifier, &records).is_err() {
-                    report.failures += 1;
-                }
+                apply_page(store, resolver, repository, &page, deadline, &mut report);
             }
             report.synced_at = Some(page.synced_at);
         }
@@ -248,6 +472,9 @@ pub fn run_cycle(
                 })
                 .collect();
             report.summaries.push((repository.remote_url.clone(), adrs));
+        }
+        if let Ok(rows) = open_conflict_rows(store, &repository.identifier) {
+            report.conflicts.push((repository.remote_url.clone(), rows));
         }
     }
     report
@@ -330,9 +557,55 @@ impl Store for LocalDbStore {
             .block_on(self.db.mark_pushed(identifier, adr_id, updated_at_millis))
             .map_err(|e| e.to_string())
     }
-    fn apply(&self, identifier: &str, records: &[HubAdrRecord]) -> Result<usize, String> {
+    fn apply(&self, identifier: &str, records: &[HubAdrRecord]) -> Result<ApplyOutcome, String> {
         self.runtime
             .block_on(self.db.apply_hub_adrs(identifier, records))
+            .map_err(|e| e.to_string())
+    }
+    fn apply_specs(&self, identifier: &str, records: &[HubSpecRecord]) -> Result<usize, String> {
+        self.runtime
+            .block_on(self.db.apply_hub_specs(identifier, records))
+            .map_err(|e| e.to_string())
+    }
+    fn apply_concepts(
+        &self,
+        identifier: &str,
+        records: &[HubConceptRecord],
+    ) -> Result<usize, String> {
+        self.runtime
+            .block_on(self.db.apply_hub_concepts(identifier, records))
+            .map_err(|e| e.to_string())
+    }
+    fn open_conflicts(&self, identifier: &str) -> Result<Vec<ConflictDoc>, String> {
+        self.runtime
+            .block_on(self.db.open_conflicts(identifier))
+            .map_err(|e| e.to_string())
+    }
+    fn resolve_conflict(
+        &self,
+        identifier: &str,
+        conflict_id: ObjectId,
+        choice: Choice,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
+        self.runtime
+            .block_on(
+                self.db
+                    .resolve_conflict(identifier, conflict_id, choice, reason),
+            )
+            .map_err(|e| e.to_string())
+    }
+    fn note_conflict_reason(
+        &self,
+        identifier: &str,
+        conflict_id: ObjectId,
+        reason: &str,
+    ) -> Result<(), String> {
+        self.runtime
+            .block_on(
+                self.db
+                    .note_conflict_reason(identifier, conflict_id, reason),
+            )
             .map_err(|e| e.to_string())
     }
     fn pending_ids(&self, identifier: &str) -> Result<Vec<String>, String> {
@@ -394,19 +667,38 @@ impl RepoGit for SystemRepoGit {
 /// The shipped Syncer: real backend, Local DB and git. The Local DB opens on first use.
 pub struct RealSyncer {
     hub: Arc<ApiHub>,
+    resolver: Arc<dyn ConflictResolver>,
     backend: Result<adrhub_mcp::Backend, String>,
     store: std::sync::OnceLock<Result<Arc<LocalDbStore>, String>>,
 }
 
 impl RealSyncer {
-    pub fn new(base_url: Option<String>, provider: Arc<dyn TokenProvider>) -> Self {
+    pub fn new(
+        base_url: Option<String>,
+        provider: Arc<dyn TokenProvider>,
+        resolver: Arc<dyn ConflictResolver>,
+    ) -> Self {
         Self {
             hub: Arc::new(ApiHub { base_url, provider }),
+            resolver,
             backend: adrhub_mcp::Config::from_env()
                 .map(|config| config.backend)
                 .map_err(|error| error.to_string()),
             store: std::sync::OnceLock::new(),
         }
+    }
+}
+
+impl RealSyncer {
+    fn local_store(&self) -> Result<&Arc<LocalDbStore>, String> {
+        self.store
+            .get_or_init(|| {
+                self.backend
+                    .clone()
+                    .and_then(|backend| LocalDbStore::open(&backend).map(Arc::new))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -417,16 +709,12 @@ impl Syncer for RealSyncer {
         since: Option<&str>,
         held: &[String],
     ) -> CycleReport {
-        let store = self.store.get_or_init(|| {
-            self.backend
-                .clone()
-                .and_then(|backend| LocalDbStore::open(&backend).map(Arc::new))
-        });
-        match store {
+        match self.local_store() {
             Ok(store) => run_cycle(
                 self.hub.as_ref(),
                 store.as_ref(),
                 &SystemRepoGit,
+                self.resolver.as_ref(),
                 repositories,
                 since,
                 held,
@@ -437,13 +725,32 @@ impl Syncer for RealSyncer {
             },
         }
     }
+
+    fn resolve_conflict(
+        &self,
+        identifier: &str,
+        conflict_id: &str,
+        choice: Choice,
+    ) -> Result<Vec<ConflictRowModel>, String> {
+        settle_conflict(
+            self.local_store()?.as_ref(),
+            identifier,
+            conflict_id,
+            choice,
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
+    use adrhub_mcp::{AdrDoc, Choice, HubConceptRecord, HubSpecRecord, ObjectId};
+    use adrhub_sync_client::{HubConcept, HubSpec};
+    use serde_json::json;
+
     use super::*;
+    use crate::features::conflicts::Verdict;
 
     type Log = Arc<Mutex<Vec<String>>>;
 
@@ -474,6 +781,77 @@ mod tests {
         log: Log,
         unsent: Vec<&'static str>,
         pending: Vec<&'static str>,
+        conflicts: Vec<ConflictDoc>,
+        failing_resolutions: Vec<ObjectId>,
+    }
+
+    impl FakeStore {
+        fn new(log: Log, unsent: Vec<&'static str>, pending: Vec<&'static str>) -> Self {
+            Self {
+                log,
+                unsent,
+                pending,
+                conflicts: vec![],
+                failing_resolutions: vec![],
+            }
+        }
+    }
+
+    struct FakeResolver {
+        verdict: Verdict,
+        log: Log,
+    }
+
+    impl ConflictResolver for FakeResolver {
+        fn decide(&self, conflict: &ConflictDoc) -> Verdict {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("decide:{}", conflict.id));
+            self.verdict.clone()
+        }
+    }
+
+    fn timestamp() -> serde_json::Value {
+        json!({"$date": "2026-01-01T00:00:00Z"})
+    }
+
+    fn adr_doc(adr_id: &str) -> AdrDoc {
+        serde_json::from_value(json!({
+            "project_id": {"$oid": ObjectId::new().to_hex()},
+            "adr_id": adr_id,
+            "status": "accepted",
+            "title": "t",
+            "problem_statement": "",
+            "decisions_taken": "",
+            "alternate_decisions": "",
+            "consequences": "",
+            "affects": [],
+            "concepts": [],
+            "rules": [],
+            "spec": null,
+            "supersedes": [],
+            "superseded_by": null,
+            "created_by": "a",
+            "updated_by": "a",
+            "created_at": timestamp(),
+            "updated_at": timestamp(),
+            "pushed_at": null,
+        }))
+        .unwrap()
+    }
+
+    fn conflict_doc() -> ConflictDoc {
+        ConflictDoc {
+            id: ObjectId::new(),
+            project_id: ObjectId::new(),
+            hub: adr_doc("A"),
+            local: adr_doc("A"),
+            kind: adrhub_mcp::conflict::ConflictKind::SameIdDifferentContent,
+            state: adrhub_mcp::conflict::ConflictState::Open,
+            agent_reason: None,
+            created_at: serde_json::from_value(timestamp()).unwrap(),
+        }
     }
 
     fn unsent(adr_id: &str) -> UnsentAdr {
@@ -506,12 +884,64 @@ mod tests {
             self.log.lock().unwrap().push(format!("marked:{adr_id}"));
             Ok(true)
         }
-        fn apply(&self, identifier: &str, records: &[HubAdrRecord]) -> Result<usize, String> {
+        fn apply(
+            &self,
+            identifier: &str,
+            records: &[HubAdrRecord],
+        ) -> Result<ApplyOutcome, String> {
             self.log
                 .lock()
                 .unwrap()
                 .push(format!("apply:{identifier}:{}", records.len()));
+            Ok(ApplyOutcome {
+                changed: records.len(),
+                conflicts: self.conflicts.iter().map(|conflict| conflict.id).collect(),
+            })
+        }
+        fn apply_specs(&self, _: &str, records: &[HubSpecRecord]) -> Result<usize, String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("specs:{}", records.len()));
             Ok(records.len())
+        }
+        fn apply_concepts(&self, _: &str, records: &[HubConceptRecord]) -> Result<usize, String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("concepts:{}", records.len()));
+            Ok(records.len())
+        }
+        fn open_conflicts(&self, _: &str) -> Result<Vec<ConflictDoc>, String> {
+            Ok(self.conflicts.clone())
+        }
+        fn resolve_conflict(
+            &self,
+            _: &str,
+            conflict_id: ObjectId,
+            choice: Choice,
+            reason: Option<&str>,
+        ) -> Result<(), String> {
+            if self.failing_resolutions.contains(&conflict_id) {
+                return Err("disk full".into());
+            }
+            self.log.lock().unwrap().push(format!(
+                "resolve:{conflict_id}:{choice:?}:{}",
+                reason.unwrap_or_default()
+            ));
+            Ok(())
+        }
+        fn note_conflict_reason(
+            &self,
+            _: &str,
+            conflict_id: ObjectId,
+            reason: &str,
+        ) -> Result<(), String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("note:{conflict_id}:{reason}"));
+            Ok(())
         }
         fn pending_ids(&self, _: &str) -> Result<Vec<String>, String> {
             Ok(self.pending.iter().map(|id| (*id).to_owned()).collect())
@@ -576,9 +1006,35 @@ mod tests {
         }
     }
 
+    fn hub_spec(project_id: &str, spec_id: &str) -> HubSpec {
+        HubSpec {
+            project_id: project_id.into(),
+            spec_id: spec_id.into(),
+            title: "t".into(),
+            content: "c".into(),
+            created_by: "a".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    fn hub_concept(project_id: &str, concept: &str) -> HubConcept {
+        HubConcept {
+            project_id: project_id.into(),
+            concept: concept.into(),
+            aliases: vec![],
+            created_by: "a".into(),
+            updated_by: "a".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
     fn page(adrs: Vec<HubAdr>) -> Result<SyncPage, CallError> {
         Ok(SyncPage {
             adrs,
+            specs: Vec::new(),
+            concepts: Vec::new(),
             synced_at: "T9".into(),
         })
     }
@@ -605,12 +1061,50 @@ mod tests {
             pull,
             push_error,
         };
-        let store = FakeStore {
+        let store = FakeStore::new(log.clone(), unsent, pending);
+        let resolver = unresolving(&log);
+        let report = run_cycle(&hub, &store, &git, &resolver, &[repository()], since, &[]);
+        let entries = log.lock().unwrap().clone();
+        (report, entries)
+    }
+
+    fn unresolving(log: &Log) -> FakeResolver {
+        FakeResolver {
+            verdict: Verdict::Unresolved {
+                reason: "not sure".into(),
+            },
             log: log.clone(),
-            unsent,
-            pending,
+        }
+    }
+
+    /// Runs a cycle whose pull records `conflicts`; returns the report and the log.
+    fn run_with_conflicts(
+        conflicts: Vec<ConflictDoc>,
+        failing_resolutions: Vec<ObjectId>,
+        verdict: Verdict,
+    ) -> (CycleReport, Vec<String>) {
+        let log: Log = Arc::default();
+        let hub = FakeHub {
+            log: log.clone(),
+            pull: page(vec![hub_adr("p1", "A")]),
+            push_error: None,
         };
-        let report = run_cycle(&hub, &store, &git, &[repository()], since, &[]);
+        let mut store = FakeStore::new(log.clone(), vec![], vec![]);
+        store.conflicts = conflicts;
+        store.failing_resolutions = failing_resolutions;
+        let resolver = FakeResolver {
+            verdict,
+            log: log.clone(),
+        };
+        let report = run_cycle(
+            &hub,
+            &store,
+            &online(vec![]),
+            &resolver,
+            &[repository()],
+            None,
+            &[],
+        );
         let entries = log.lock().unwrap().clone();
         (report, entries)
     }
@@ -650,13 +1144,17 @@ mod tests {
             pull: page(vec![]),
             push_error: None,
         };
-        let store = FakeStore {
-            log: log.clone(),
-            unsent: vec!["A"],
-            pending: vec![],
-        };
+        let store = FakeStore::new(log.clone(), vec!["A"], vec![]);
         let held = [repository().remote_url];
-        run_cycle(&hub, &store, &online(vec![]), &[repository()], None, &held);
+        run_cycle(
+            &hub,
+            &store,
+            &online(vec![]),
+            &unresolving(&log),
+            &[repository()],
+            None,
+            &held,
+        );
         assert_eq!(*log.lock().unwrap(), ["pull:-"]);
     }
 
@@ -746,6 +1244,142 @@ mod tests {
             None,
         );
         assert_eq!(log, ["pull:-"]);
+    }
+
+    #[test]
+    fn cycle_applies_specs_and_concepts() {
+        let log: Log = Arc::default();
+        let hub = FakeHub {
+            log: log.clone(),
+            pull: Ok(SyncPage {
+                adrs: vec![hub_adr("p1", "A")],
+                specs: vec![hub_spec("p1", "S1"), hub_spec("other", "S2")],
+                concepts: vec![hub_concept("p1", "Timesheet")],
+                synced_at: "T9".into(),
+            }),
+            push_error: None,
+        };
+        let store = FakeStore::new(log.clone(), vec![], vec![]);
+        let report = run_cycle(
+            &hub,
+            &store,
+            &online(vec![]),
+            &unresolving(&log),
+            &[repository()],
+            None,
+            &[],
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["pull:-", "specs:1", "concepts:1", "apply:ID:1"]
+        );
+        assert_eq!(report.failures, 0);
+    }
+
+    #[test]
+    fn cycle_auto_resolves_when_agent_decides() {
+        let conflict = conflict_doc();
+        let id = conflict.id;
+        let (report, log) = run_with_conflicts(
+            vec![conflict],
+            vec![],
+            Verdict::Resolve {
+                choice: Choice::Theirs,
+                reason: "wording only".into(),
+            },
+        );
+        assert_eq!(
+            log,
+            [
+                "pull:-".to_owned(),
+                "apply:ID:1".to_owned(),
+                format!("decide:{id}"),
+                format!("resolve:{id}:Theirs:wording only"),
+            ]
+        );
+        assert!(report.notices.is_empty());
+    }
+
+    #[test]
+    fn cycle_leaves_conflict_open_when_agent_unresolved() {
+        let conflict = conflict_doc();
+        let id = conflict.id;
+        let (report, log) = run_with_conflicts(
+            vec![conflict],
+            vec![],
+            Verdict::Unresolved {
+                reason: "decisions differ".into(),
+            },
+        );
+        assert_eq!(
+            log[2..],
+            [
+                format!("decide:{id}"),
+                format!("note:{id}:decisions differ")
+            ]
+        );
+        assert!(report.notices.is_empty());
+    }
+
+    #[test]
+    fn cycle_stops_asking_the_agent_once_the_time_budget_is_used_up() {
+        let (first, second) = (conflict_doc(), conflict_doc());
+        let (first_id, second_id) = (first.id, second.id);
+        let log: Log = Arc::default();
+        let hub = FakeHub {
+            log: log.clone(),
+            pull: page(vec![hub_adr("p1", "A")]),
+            push_error: None,
+        };
+        let mut store = FakeStore::new(log.clone(), vec![], vec![]);
+        store.conflicts = vec![first, second];
+        let resolver = unresolving(&log);
+        let report = run_cycle_within(
+            &hub,
+            &store,
+            &online(vec![]),
+            &resolver,
+            &[repository()],
+            None,
+            &[],
+            Duration::ZERO,
+        );
+        let log = log.lock().unwrap().clone();
+        assert!(
+            !log.iter().any(|line| line.starts_with("decide:")),
+            "{log:?}"
+        );
+        for id in [first_id, second_id] {
+            assert!(
+                log.contains(&format!("note:{id}:{BUDGET_USED_UP_REASON}")),
+                "{log:?}"
+            );
+        }
+        assert!(report.notices.is_empty());
+    }
+
+    #[test]
+    fn cycle_leaves_conflict_open_when_agent_errors() {
+        let (first, second) = (conflict_doc(), conflict_doc());
+        let (first_id, second_id) = (first.id, second.id);
+        let (report, log) = run_with_conflicts(
+            vec![first, second],
+            vec![first_id],
+            Verdict::Resolve {
+                choice: Choice::Superseded,
+                reason: "newer".into(),
+            },
+        );
+        assert!(
+            log.contains(&format!("resolve:{second_id}:Superseded:newer")),
+            "the other conflict is still settled: {log:?}"
+        );
+        assert!(
+            !log.iter()
+                .any(|line| line.starts_with(&format!("resolve:{first_id}")))
+        );
+        assert_eq!(report.notices, [CONFLICT_NOTICE]);
+        assert_eq!(report.synced_at.as_deref(), Some("T9"));
     }
 
     #[test]

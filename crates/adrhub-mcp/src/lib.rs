@@ -2,6 +2,7 @@
 //! Glossary from the Local DB, over Streamable HTTP on localhost.
 
 mod config;
+pub mod conflict;
 mod db;
 mod error;
 mod guidance;
@@ -9,6 +10,7 @@ mod ids;
 mod project;
 pub mod reconciliation;
 mod render;
+pub mod seed_local;
 mod server;
 mod store;
 
@@ -25,9 +27,12 @@ pub use config::{
     default_local_db_path,
 };
 pub use db::{DbError, FileError};
+pub use mongodb::bson::oid::ObjectId;
 pub use reconciliation::{
-    AdrBrief, HubAdrRecord, LocalDb, PERMISSION_PROMPT_TOOL, TASK_HEADER, UnsentAdr,
+    AdrBrief, ApplyOutcome, Choice, HubAdrRecord, HubConceptRecord, HubSpecRecord, LocalDb,
+    PERMISSION_PROMPT_TOOL, TASK_HEADER, UnsentAdr,
 };
+pub use store::AdrDoc;
 
 /// Header carrying the checkout a Chat's connection is pinned to (ADR 0008): every tool call
 /// on that connection works on this Project only.

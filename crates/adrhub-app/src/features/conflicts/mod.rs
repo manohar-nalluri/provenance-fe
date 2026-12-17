@@ -5,6 +5,7 @@
 mod gate;
 mod hub;
 mod reconcile;
+mod resolver;
 #[cfg(test)]
 mod tests;
 
@@ -14,3 +15,4 @@ pub use reconcile::{
     adr_files, reconciliation_goal, same_id_conflicts, AdrFile, ChangedAdrsNotice, HubRecord, HubRecords,
     ReconcileError, Reconciliation, ADR_FOLDER,
 };
+pub use resolver::{AgentConflictResolver, ConflictResolver, UnavailableConflictResolver, Verdict};

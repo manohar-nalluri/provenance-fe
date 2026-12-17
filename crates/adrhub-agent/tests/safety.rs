@@ -185,3 +185,32 @@ fn chats_never_expire() {
     assert_eq!(agent.state(&chat.id), Some(ConversationState::Idle));
     assert!(chat.events.is_empty());
 }
+
+#[test]
+fn a_toolless_task_gets_no_tools_and_no_mcp_server_while_a_normal_task_is_unchanged() {
+    let driver = Arc::new(FakeDriver::new());
+    let agent = agent(&driver);
+    agent.start_toolless_task(project("shop"), "decide").unwrap();
+    agent.start_task(project("blog"), "reconcile").unwrap();
+    let launches = driver.launches();
+
+    let toolless = &launches[0];
+    assert_eq!(toolless.flag_value("--tools"), Some(""));
+    assert_eq!(toolless.flag_value("--allowedTools"), Some(""));
+    assert_eq!(toolless.flag_value("--mcp-config"), Some(r#"{"mcpServers":{}}"#));
+    assert_eq!(toolless.flag_value("--permission-prompt-tool"), Some("stdio"));
+
+    let normal = &launches[1];
+    assert_eq!(normal.flag_value("--tools"), Some("Read,Grep,Glob,AskUserQuestion"));
+    assert!(normal.flag_value("--allowedTools").unwrap().contains("mcp__adrhub"));
+    assert!(normal.flag_value("--mcp-config").unwrap().contains("adrhub"));
+    assert!(normal.flag_value("--permission-prompt-tool").unwrap().starts_with("mcp__adrhub__"));
+}
+
+#[test]
+fn a_toolless_task_is_still_one_per_project() {
+    let driver = Arc::new(FakeDriver::new());
+    let agent = agent(&driver);
+    agent.start_toolless_task(project("shop"), "one").unwrap();
+    assert_eq!(agent.start_toolless_task(project("shop"), "two").unwrap_err(), AgentError::TaskAlreadyRunning);
+}

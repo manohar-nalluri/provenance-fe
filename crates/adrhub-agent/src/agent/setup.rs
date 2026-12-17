@@ -69,6 +69,20 @@ impl Agent {
     }
 }
 
+/// A Task that can use no tool at all: no built-in tools, no MCP server, nothing pre-approved.
+/// Permission requests are denied by the app (Tasks never escalate), so it can only reply.
+pub(super) fn toolless_setup() -> PermissionSetup {
+    PermissionSetup {
+        tools: Some(vec![]),
+        allowed_tools: vec![],
+        permission_mode: "default".into(),
+        settings: "{}".into(),
+        mcp_config: json!({"mcpServers": {}}).to_string(),
+        permission_prompt: PermissionPrompt::Live,
+        system_prompt: None,
+    }
+}
+
 const READ_ONLY_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
 
 /// Reading inside the Project's folder plus every tool of the ADR Hub server.

@@ -5,18 +5,27 @@
 //! Main window: the Imported repositories on the left, the Selected
 //! repository's ADRs in the middle and the chat pane (`features::chat`) on the
 //! right. Every text of the left and middle panes comes from `MainWindowModel`;
-//! the conflicts card and the Conflicts tab show placeholder text from `mock`.
+//! the conflicts card and the Conflicts tab show the open conflicts of the Local DB.
 
 mod avatar;
+mod conflicts_view;
 pub mod mock;
 mod profile;
 
 pub use avatar::{cache_path, download as download_avatar, fetch_over_network};
+pub use conflicts_view::{
+    ConflictCardModel, ConflictRowModel, conflict_row, conflicts_tab_label,
+};
 pub use profile::Profile;
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use adrhub_git::redact_credentials;
+use adrhub_mcp::Choice;
 use adrhub_sync_client::AdrSummary;
 use gpui::{
     AnyElement, App, ClickEvent, FontWeight, IntoElement, Rgba, SharedString, Window, div,
@@ -116,19 +125,16 @@ pub struct AdrRowModel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConflictCardModel {
-    pub title: &'static str,
-    pub items: &'static [&'static str],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryPaneModel {
     pub name: String,
     pub remote_url: String,
     pub adr_count_label: String,
     pub tabs: Vec<TabModel>,
     pub adr_rows: Vec<AdrRowModel>,
-    pub conflict_card: ConflictCardModel,
+    /// `None` while the Project has no open conflicts.
+    pub conflict_card: Option<Box<ConflictCardModel>>,
+    /// Shown under the tabs while there is no conflict card.
+    pub conflicts_empty_text: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +187,7 @@ impl MainWindowModel {
                 tabs,
                 adr_rows,
                 conflict_card,
+                conflicts_empty_text,
             }) => {
                 texts.extend([name.as_str(), remote_url, adr_count_label]);
                 texts.extend(tabs.iter().map(|tab| tab.label.as_str()));
@@ -190,8 +197,20 @@ impl MainWindowModel {
                         texts.push(&row.affects);
                     }
                 }
-                texts.push(conflict_card.title);
-                texts.extend(conflict_card.items.iter().copied());
+                texts.extend(conflicts_empty_text.iter().copied());
+                if let Some(card) = conflict_card {
+                    texts.push(&card.title);
+                    for row in &card.rows {
+                        texts.extend([
+                            row.hub_title.as_str(),
+                            &row.local_title,
+                            &row.kind_text,
+                            conflicts_view::THEIRS_LABEL,
+                            conflicts_view::SUPERSEDED_LABEL,
+                        ]);
+                        texts.extend(row.agent_reason.as_deref());
+                    }
+                }
             }
         }
         texts
@@ -272,11 +291,12 @@ fn adr_count_label(count: usize) -> String {
 }
 
 // ADR: Sam-ADR-010
-fn tabs(counts: StatusCounts) -> Vec<TabModel> {
+// ADR: Sam-ADR-014
+fn tabs(counts: StatusCounts, conflict_count: usize) -> Vec<TabModel> {
     let tab = |label: String, active: bool| TabModel { label, active };
     vec![
         tab(format!("All {}", counts.all), true),
-        tab(mock::MOCK_CONFLICTS_TAB.to_owned(), false),
+        tab(conflicts_tab_label(conflict_count), false),
         tab(format!("Accepted {}", counts.accepted), false),
         tab(format!("Proposed {}", counts.proposed), false),
         tab(format!("Rejected {}", counts.rejected), false),
@@ -301,17 +321,23 @@ fn adr_row(adr: &AdrSummary) -> AdrRowModel {
     }
 }
 
-fn repository_pane(repository: &SavedRepository) -> RepositoryPaneModel {
+// ADR: Sam-ADR-014
+fn repository_pane(
+    repository: &SavedRepository,
+    conflicts: &[ConflictRowModel],
+    resolving: &HashSet<String>,
+) -> RepositoryPaneModel {
+    let conflict_card = conflicts_view::conflict_card_model(conflicts, resolving).map(Box::new);
     RepositoryPaneModel {
         name: repository_name(&repository.path),
         remote_url: redact_credentials(&repository.remote_url),
         adr_count_label: adr_count_label(repository.adrs.len()),
-        tabs: tabs(status_counts(&repository.adrs)),
+        tabs: tabs(status_counts(&repository.adrs), conflicts.len()),
         adr_rows: repository.adrs.iter().map(adr_row).collect(),
-        conflict_card: ConflictCardModel {
-            title: mock::MOCK_CONFLICTS_TITLE,
-            items: &mock::MOCK_CONFLICTS,
-        },
+        conflicts_empty_text: conflict_card
+            .is_none()
+            .then_some(conflicts_view::NO_CONFLICTS_LABEL),
+        conflict_card,
     }
 }
 
@@ -322,14 +348,19 @@ fn repository_pane(repository: &SavedRepository) -> RepositoryPaneModel {
 ///     repositories: The Imported repositories.
 ///     selected: Path of the Selected repository, if any.
 ///     home: The home folder, shown as `~`.
+///     conflicts: The open conflicts of the Selected repository's Project.
+///     resolving: Ids of the conflicts being resolved right now.
 ///
 /// Returns:
 ///     The model the render functions draw.
+// ADR: Sam-ADR-014
 pub fn main_window_model(
     profile: &Profile,
     repositories: &[SavedRepository],
     selected: Option<&Path>,
     home: Option<&Path>,
+    conflicts: &[ConflictRowModel],
+    resolving: &HashSet<String>,
 ) -> MainWindowModel {
     let rows = repository_rows(repositories, home);
     let left = LeftPanelModel {
@@ -346,7 +377,7 @@ pub fn main_window_model(
             .find(|repository| repository.path == selected)
     });
     let content = match selected_repository {
-        Some(repository) => MiddleContent::Repository(repository_pane(repository)),
+        Some(repository) => MiddleContent::Repository(repository_pane(repository, conflicts, resolving)),
         None if repositories.is_empty() => MiddleContent::Hint(EMPTY_STATE_LABEL),
         None => MiddleContent::Hint(NO_SELECTION_LABEL),
     };
@@ -666,8 +697,47 @@ fn adr_list_row(row: AdrRowModel) -> impl IntoElement {
         )
 }
 
+/// Runs with a conflict's id and the User's choice.
+pub type ResolveHandler = Rc<dyn Fn(String, Choice, &mut App)>;
+
+// ADR: Sam-ADR-014
+fn resolve_button(
+    label: &'static str,
+    selector: String,
+    id: (SharedString, usize),
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .debug_selector(move || selector)
+        .px_3()
+        .py_1()
+        .rounded_full()
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .when(enabled, |button| {
+            button
+                .bg(theme::pill())
+                .text_color(theme::pill_text())
+                .cursor_pointer()
+                .on_click(on_click)
+        })
+        .when(!enabled, |button| {
+            button.bg(theme::bg()).text_color(theme::muted())
+        })
+        .child(label)
+}
+
 // ADR: Sam-ADR-010
-fn conflict_card(model: ConflictCardModel) -> impl IntoElement {
+// ADR: Sam-ADR-014
+fn conflict_card(model: ConflictCardModel, on_resolve: ResolveHandler) -> impl IntoElement {
+    let ConflictCardModel {
+        title,
+        rows,
+        resolving,
+    } = model;
     div()
         .debug_selector(|| "conflict-card".to_owned())
         .flex()
@@ -682,20 +752,68 @@ fn conflict_card(model: ConflictCardModel) -> impl IntoElement {
             div()
                 .font_weight(FontWeight::BOLD)
                 .text_color(theme::danger_text())
-                .child(model.title),
+                .child(title),
         )
-        .children(
-            model
-                .items
-                .iter()
-                .map(|text| div().text_sm().text_color(theme::text()).child(*text)),
-        )
+        .children(rows.into_iter().enumerate().map(|(index, row)| {
+            let enabled = !resolving.contains(&row.id);
+            let agent_line = row.agent_line();
+            let button = |label, prefix: &'static str, choice| {
+                let on_resolve = on_resolve.clone();
+                let id = row.id.clone();
+                resolve_button(
+                    label,
+                    format!("conflict-{prefix}-{index}"),
+                    (SharedString::from(format!("conflict-{prefix}")), index),
+                    enabled,
+                    move |_, _, cx| on_resolve(id.clone(), choice, cx),
+                )
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .text_sm()
+                        .text_color(theme::text())
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(row.hub_title.clone()))
+                        .child(div().child(row.local_title.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::muted())
+                                .child(row.kind_text.clone()),
+                        )
+                        .when_some(agent_line, |column, line| {
+                            column.child(div().text_xs().text_color(theme::muted()).child(line))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .gap_2()
+                        .child(button(conflicts_view::THEIRS_LABEL, "theirs", Choice::Theirs))
+                        .child(button(
+                            conflicts_view::SUPERSEDED_LABEL,
+                            "superseded",
+                            Choice::Superseded,
+                        )),
+                )
+        }))
 }
 
+// ADR: Sam-ADR-014
 fn middle_pane(
     model: MiddlePaneModel,
     on_import: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     refresh: Option<(bool, impl Fn(&ClickEvent, &mut Window, &mut App) + 'static)>,
+    on_resolve: ResolveHandler,
 ) -> impl IntoElement {
     let pane = div()
         .flex_1()
@@ -775,6 +893,13 @@ fn middle_pane(
             .gap_2()
             .children(detail.tabs.into_iter().map(tab_pill)),
     )
+    .children(detail.conflicts_empty_text.map(|text| {
+        div()
+            .debug_selector(|| "no-conflicts".to_owned())
+            .text_sm()
+            .text_color(theme::muted())
+            .child(text)
+    }))
     .child(
         div()
             .id("adr-list")
@@ -786,7 +911,11 @@ fn middle_pane(
             .gap_2()
             .overflow_y_scroll()
             .children(detail.adr_rows.into_iter().map(adr_list_row))
-            .child(conflict_card(detail.conflict_card)),
+            .children(
+                detail
+                    .conflict_card
+                    .map(|card| conflict_card(*card, on_resolve)),
+            ),
     )
 }
 
@@ -803,6 +932,10 @@ fn middle_pane(
 ///     on_refresh: Runs when the User clicks Refresh.
 ///     on_sign_out: Runs when the User clicks Sign out.
 ///     chat: The chat pane, drawn on the right while any repository is imported.
+///     conflicts: The open conflicts of the Selected repository's Project.
+///     resolving: Ids of the conflicts being resolved right now.
+///     on_resolve: Runs with the conflict id and the User's choice.
+// ADR: Sam-ADR-014
 #[allow(clippy::too_many_arguments)]
 pub fn view(
     profile: &Profile,
@@ -815,12 +948,15 @@ pub fn view(
     on_refresh: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_sign_out: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     chat: Option<AnyElement>,
+    conflicts: &[ConflictRowModel],
+    resolving: &HashSet<String>,
+    on_resolve: ResolveHandler,
 ) -> impl IntoElement {
     let MainWindowModel {
         left,
         middle,
         show_chat,
-    } = main_window_model(profile, repositories, selected, home);
+    } = main_window_model(profile, repositories, selected, home, conflicts, resolving);
     let refresh = (!repositories.is_empty()).then_some((syncing, on_refresh));
     div()
         .size_full()
@@ -828,14 +964,14 @@ pub fn view(
         .bg(theme::bg())
         .text_color(theme::text())
         .child(left_panel(left, selected, on_select, on_sign_out))
-        .child(middle_pane(middle, on_import, refresh))
+        .child(middle_pane(middle, on_import, refresh, on_resolve))
         .children(chat.filter(|_| show_chat))
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         path::{Path, PathBuf},
         rc::Rc,
     };
@@ -969,8 +1105,6 @@ mod tests {
 
     #[test]
     fn every_mock_string_should_start_with_the_mock_prefix() {
-        let expected = 2 + MOCK_CONFLICTS.len();
-        assert_eq!(MOCK_VISIBLE_STRINGS.len(), expected);
         for text in MOCK_VISIBLE_STRINGS {
             assert!(text.starts_with("Mock:"), "{text:?}");
         }
@@ -978,7 +1112,14 @@ mod tests {
 
     #[test]
     fn empty_model_should_show_only_the_import_pill_and_the_hint_and_no_chat() {
-        let model = main_window_model(&Profile::new("sam@example.com"), &[], None, None);
+        let model = main_window_model(
+            &Profile::new("sam@example.com"),
+            &[],
+            None,
+            None,
+            &[],
+            &HashSet::new(),
+        );
         assert_eq!(model.middle.import_label, IMPORT_LABEL);
         assert_eq!(model.middle.content, MiddleContent::Hint(EMPTY_STATE_LABEL));
         assert!(!model.show_chat);
@@ -989,7 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn populated_model_should_hold_real_counts_and_rows_and_prefixed_mock_text() {
+    fn populated_model_should_hold_real_counts_and_rows_and_no_mock_text() {
         let folder = TempDir::new().unwrap();
         let repository = existing_repository(
             &folder,
@@ -1005,6 +1146,8 @@ mod tests {
             std::slice::from_ref(&repository),
             Some(&repository.path),
             Some(folder.path()),
+            &[],
+            &HashSet::new(),
         );
 
         assert_eq!(model.left.repository_count, "1");
@@ -1023,7 +1166,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 ("All 3", true),
-                (MOCK_CONFLICTS_TAB, false),
+                ("Conflicts", false),
                 ("Accepted 1", false),
                 ("Proposed 1", false),
                 ("Rejected 0", false),
@@ -1042,18 +1185,10 @@ mod tests {
         assert_eq!(pane.adr_rows[1].status_label, "Proposed");
         assert_eq!(pane.adr_rows[1].affects, "");
         assert_eq!(pane.adr_rows[2].status, AdrStatus::Superseded);
-        assert_eq!(pane.conflict_card.title, MOCK_CONFLICTS_TITLE);
+        assert_eq!(pane.conflict_card, None);
+        assert_eq!(pane.conflicts_empty_text, Some("No open conflicts"));
         assert!(model.show_chat);
 
-        let mock_texts: Vec<&str> = model
-            .texts()
-            .into_iter()
-            .filter(|text| text.contains("Mock"))
-            .collect();
-        assert_eq!(mock_texts.len(), MOCK_VISIBLE_STRINGS.len());
-        for text in mock_texts {
-            assert!(text.starts_with("Mock:"), "{text:?}");
-        }
         assert!(!model.texts().contains(&EMPTY_STATE_LABEL));
         assert!(!model.texts().contains(&MISSING_FOLDER_LABEL));
         assert_nothing_forbidden(&model);
@@ -1068,6 +1203,8 @@ mod tests {
             std::slice::from_ref(&repository),
             Some(&repository.path),
             None,
+            &[],
+            &HashSet::new(),
         );
         assert!(model.texts().contains(&MISSING_FOLDER_LABEL));
         assert!(model.texts().iter().all(|text| !text.contains("secret")));
@@ -1076,7 +1213,14 @@ mod tests {
     #[test]
     fn no_selection_should_ask_to_select_and_keep_the_chat() {
         let repositories = [saved("/r/app", vec![adr("APP-ADR-001", "accepted", &[])])];
-        let model = main_window_model(&Profile::new("sam@example.com"), &repositories, None, None);
+        let model = main_window_model(
+            &Profile::new("sam@example.com"),
+            &repositories,
+            None,
+            None,
+            &[],
+            &HashSet::new(),
+        );
         assert_eq!(
             model.middle.content,
             MiddleContent::Hint(NO_SELECTION_LABEL)
@@ -1093,6 +1237,8 @@ mod tests {
             &repositories,
             Some(Path::new("/r/zzz")),
             None,
+            &[],
+            &HashSet::new(),
         );
         assert_eq!(
             model.middle.content,
@@ -1108,12 +1254,16 @@ mod tests {
         refreshes: Rc<Cell<usize>>,
         profile: Profile,
         sign_outs: Rc<Cell<usize>>,
+        conflicts: Vec<ConflictRowModel>,
+        resolving: HashSet<String>,
+        resolved: Rc<RefCell<Vec<(String, Choice)>>>,
     }
 
     impl Render for Harness {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let imports = self.imports.clone();
             let sign_outs = self.sign_outs.clone();
+            let resolved = self.resolved.clone();
             view(
                 &self.profile,
                 &self.repositories,
@@ -1134,6 +1284,9 @@ mod tests {
                         .h_full()
                         .into_any_element(),
                 ),
+                &self.conflicts,
+                &self.resolving,
+                Rc::new(move |id, choice, _| resolved.borrow_mut().push((id, choice))),
             )
         }
     }
@@ -1164,6 +1317,9 @@ mod tests {
             refreshes: refresh_counter,
             profile: Profile::new("sam@example.com"),
             sign_outs: Rc::new(Cell::new(0)),
+            conflicts: Vec::new(),
+            resolving: HashSet::new(),
+            resolved: Rc::default(),
         });
         (imports, refreshes, cx)
     }
@@ -1182,6 +1338,9 @@ mod tests {
             refreshes: Rc::new(Cell::new(0)),
             profile,
             sign_outs: counter,
+            conflicts: Vec::new(),
+            resolving: HashSet::new(),
+            resolved: Rc::default(),
         });
         (sign_outs, cx)
     }
@@ -1315,10 +1474,104 @@ mod tests {
         let chat = cx.debug_bounds("chat-pane").unwrap();
         let url = cx.debug_bounds("remote-url").unwrap();
         assert!(cx.debug_bounds("adr-list").is_some());
-        assert!(cx.debug_bounds("conflict-card").is_some());
+        assert!(cx.debug_bounds("conflict-card").is_none());
+        assert!(cx.debug_bounds("no-conflicts").is_some());
         assert!(cx.debug_bounds("middle-hint").is_none());
         assert!(pill.right() <= chat.left(), "{pill:?} overlaps {chat:?}");
         assert!(url.right() <= pill.left(), "{url:?} overlaps {pill:?}");
         assert!(url.size.height < px(30.0), "{url:?} wraps onto more lines");
+    }
+
+    fn row(id: &str, reason: Option<&str>) -> ConflictRowModel {
+        ConflictRowModel {
+            id: id.to_owned(),
+            hub_title: format!("ADR_{id}: Hub"),
+            local_title: "Local".to_owned(),
+            kind_text: "Same ADR, different content".to_owned(),
+            agent_reason: reason.map(str::to_owned),
+        }
+    }
+
+    type Resolved = Rc<RefCell<Vec<(String, Choice)>>>;
+
+    fn open_with_conflicts<'a>(
+        cx: &'a mut TestAppContext,
+        conflicts: Vec<ConflictRowModel>,
+        resolving: &[&str],
+    ) -> (Resolved, &'a mut VisualTestContext) {
+        let resolved = Resolved::default();
+        let shared = resolved.clone();
+        let resolving = resolving.iter().map(|id| (*id).to_owned()).collect();
+        let (_, cx) = cx.add_window_view(|_, _| Harness {
+            repositories: vec![saved("/r/app", vec![])],
+            selected: Some(PathBuf::from("/r/app")),
+            imports: Rc::default(),
+            syncing: false,
+            refreshes: Rc::default(),
+            profile: Profile::new("sam@example.com"),
+            sign_outs: Rc::default(),
+            conflicts,
+            resolving,
+            resolved: shared,
+        });
+        (resolved, cx)
+    }
+
+    #[test]
+    fn the_pane_should_show_the_open_conflicts_in_the_tab_and_the_card() {
+        let repositories = [saved("/r/app", vec![])];
+        let rows = [row("aa", Some("unsure")), row("bb", None)];
+        let model = main_window_model(
+            &Profile::new("sam@example.com"),
+            &repositories,
+            Some(Path::new("/r/app")),
+            None,
+            &rows,
+            &HashSet::new(),
+        );
+        let MiddleContent::Repository(pane) = &model.middle.content else {
+            panic!("expected the repository pane");
+        };
+        assert_eq!(pane.tabs[1].label, "Conflicts 2");
+        let card = pane.conflict_card.as_ref().unwrap();
+        assert_eq!(card.title, "2 conflicts need you");
+        assert_eq!(pane.conflicts_empty_text, None);
+        let texts = model.texts();
+        for expected in ["ADR_aa: Hub", "Local", "Same ADR, different content", "unsure"] {
+            assert!(texts.contains(&expected), "{expected}");
+        }
+        assert_nothing_forbidden(&model);
+    }
+
+    #[gpui::test]
+    fn theirs_and_superseded_should_report_the_matching_choice(cx: &mut TestAppContext) {
+        let (resolved, cx) = open_with_conflicts(cx, vec![row("aa", None), row("bb", None)], &[]);
+        assert!(cx.debug_bounds("conflict-card").is_some());
+        assert!(cx.debug_bounds("no-conflicts").is_none());
+        let theirs = cx.debug_bounds("conflict-theirs-0").unwrap();
+        cx.simulate_click(theirs.center(), Modifiers::none());
+        let superseded = cx.debug_bounds("conflict-superseded-1").unwrap();
+        cx.simulate_click(superseded.center(), Modifiers::none());
+        assert_eq!(
+            *resolved.borrow(),
+            [
+                ("aa".to_owned(), Choice::Theirs),
+                ("bb".to_owned(), Choice::Superseded)
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn buttons_of_a_row_being_resolved_should_ignore_clicks(cx: &mut TestAppContext) {
+        let (resolved, cx) =
+            open_with_conflicts(cx, vec![row("aa", None), row("bb", None)], &["aa"]);
+        for selector in ["conflict-theirs-0", "conflict-superseded-0"] {
+            let button = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(button.center(), Modifiers::none());
+        }
+        assert!(resolved.borrow().is_empty());
+        let other = cx.debug_bounds("conflict-theirs-1").unwrap();
+        cx.simulate_click(other.center(), Modifiers::none());
+        assert_eq!(*resolved.borrow(), [("bb".to_owned(), Choice::Theirs)]);
     }
 }

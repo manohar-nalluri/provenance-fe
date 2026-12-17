@@ -7,9 +7,15 @@
 //! At launch the Session is restored silently; the sign-in screen appears
 //! unless that works.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+};
 
 use adrhub_agent::ProjectId;
+use adrhub_mcp::Choice;
 use adrhub_git::{GitRunner, SystemGit, normalize_remote_url, redact_credentials};
 use adrhub_sync_client::RejectReason;
 use gpui::{
@@ -23,7 +29,7 @@ use crate::{
     features::{
         auth::{Auth, EndReason, LoginView, SessionEvent},
         chat::{self, ChatPane, ChatStore},
-        conflicts::GateStatus,
+        conflicts::{ConflictResolver, GateStatus, UnavailableConflictResolver},
         home,
         repo_import::{
             self, ApiLinker, ImportEvent, ImportModel, ImportView, ImportViewEvent, LinkState, Linker,
@@ -125,6 +131,10 @@ struct Root {
     chat: Option<Entity<ChatPane>>,
     /// Who is signed in, for the profile card; `None` while signed out.
     profile: Option<home::Profile>,
+    /// Open conflicts per repository, keyed by Remote URL; refreshed after every Sync.
+    conflicts: HashMap<String, Vec<home::ConflictRowModel>>,
+    /// Ids of the conflicts whose resolution is running.
+    resolving: HashSet<String>,
 }
 
 fn home_folder() -> Option<PathBuf> {
@@ -231,7 +241,19 @@ fn is_linking(model: &ImportModel) -> bool {
         .any(|candidate| candidate.link == LinkState::Linking)
 }
 
+// ADR: Sam-ADR-014
+/// The Agent-backed resolver, or one that leaves conflicts open when the Agent did not start.
+fn conflict_resolver(cx: &App) -> Arc<dyn ConflictResolver> {
+    match cx.try_global::<AgentServices>() {
+        Some(services) => services.conflict_resolver.clone(),
+        None => Arc::new(UnavailableConflictResolver {
+            reason: "the Agent is not available".to_owned(),
+        }),
+    }
+}
+
 impl Root {
+    // ADR: Sam-ADR-014
     fn new(cx: &mut Context<Self>) -> Self {
         let (tx, rx) = async_channel::unbounded();
         let auth = match Auth::new(move |event| {
@@ -262,7 +284,11 @@ impl Root {
                 base_url: backend_url(),
                 provider: auth.token_provider(),
             }),
-            syncer: Arc::new(RealSyncer::new(backend_url(), auth.token_provider())),
+            syncer: Arc::new(RealSyncer::new(
+                backend_url(),
+                auth.token_provider(),
+                conflict_resolver(cx),
+            )),
             end_session: Arc::new(move |reason| {
                 let auth = rejecting.clone();
                 std::thread::spawn(move || auth.report_rejected(reason));
@@ -303,6 +329,8 @@ impl Root {
             sync_timer: None,
             chat: None,
             profile: None,
+            conflicts: HashMap::new(),
+            resolving: HashSet::new(),
         }
     }
 
@@ -488,6 +516,7 @@ impl Root {
         .detach();
     }
 
+    // ADR: Sam-ADR-014
     fn finish_sync(
         &mut self,
         owner: SharedString,
@@ -515,6 +544,9 @@ impl Root {
             if changed {
                 self.save_saved();
             }
+            for (remote_url, rows) in report.conflicts {
+                self.conflicts.insert(remote_url, rows);
+            }
             if let (Some(synced_at), Some(directory)) = (&report.synced_at, &self.data_directory)
                 && let Err(message) = position::save(directory, &owner, synced_at)
             {
@@ -525,8 +557,75 @@ impl Root {
             } else if report.failures > 0 {
                 self.add_notice(FAILURE_NOTICE.into());
             }
+            for notice in report.notices {
+                self.add_notice(notice.into());
+            }
             if std::mem::take(&mut self.resync_full) {
                 self.start_sync(true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Settles one conflict of the Selected repository off the UI thread. The row's buttons stay
+    /// disabled until it finishes; a failure shows one notice.
+    // ADR: Sam-ADR-014
+    fn resolve_conflict(&mut self, conflict_id: String, choice: Choice, cx: &mut Context<Self>) {
+        let Screen::SignedIn {
+            selected: Some(path),
+            ..
+        } = &self.screen
+        else {
+            return;
+        };
+        let Some(repository) = self.saved.iter().find(|repository| &repository.path == path) else {
+            return;
+        };
+        let Some(services) = &self.services else {
+            return;
+        };
+        if !self.resolving.insert(conflict_id.clone()) {
+            return;
+        }
+        let syncer = services.syncer.clone();
+        let identifier = repository.identifier.clone();
+        let remote_url = repository.remote_url.clone();
+        let generation = self.sync_generation;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let id = conflict_id.clone();
+            let outcome = cx
+                .background_spawn(async move {
+                    syncer.resolve_conflict(&identifier, &conflict_id, choice)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.finish_resolution(generation, id, remote_url, outcome, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ADR: Sam-ADR-014
+    fn finish_resolution(
+        &mut self,
+        generation: u64,
+        conflict_id: String,
+        remote_url: String,
+        outcome: Result<Vec<home::ConflictRowModel>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.sync_generation {
+            return;
+        }
+        self.resolving.remove(&conflict_id);
+        match outcome {
+            Ok(rows) => {
+                self.conflicts.insert(remote_url, rows);
+            }
+            Err(message) => {
+                self.add_notice(format!("Could not settle the conflict: {message}").into());
             }
         }
         cx.notify();
@@ -727,6 +826,8 @@ impl Root {
         self.syncing = false;
         self.sync_generation += 1;
         self.saved.clear();
+        self.conflicts.clear();
+        self.resolving.clear();
         self.saved_owner = None;
         self.storage = Storage::Unavailable;
         self.notices.clear();
@@ -789,6 +890,7 @@ fn notice_stack(notices: &[SharedString], cx: &mut Context<Root>) -> impl IntoEl
 }
 
 impl Render for Root {
+    // ADR: Sam-ADR-014
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match &self.screen {
             Screen::Restoring => centered("Checking your session…").into_any_element(),
@@ -805,6 +907,15 @@ impl Render for Root {
                     .profile
                     .clone()
                     .unwrap_or_else(|| home::Profile::new(email.to_string()));
+                let selected_conflicts = selected
+                    .as_deref()
+                    .and_then(|path| self.saved.iter().find(|repository| repository.path == path))
+                    .and_then(|repository| self.conflicts.get(&repository.remote_url))
+                    .map_or(&[][..], Vec::as_slice);
+                let root = cx.entity();
+                let on_resolve: home::ResolveHandler = Rc::new(move |id, choice, cx| {
+                    root.update(cx, |this, cx| this.resolve_conflict(id, choice, cx))
+                });
                 let main_window = home::view(
                     &profile,
                     &self.saved,
@@ -820,6 +931,9 @@ impl Render for Root {
                         }
                     }),
                     self.chat.clone().map(|chat| chat.into_any_element()),
+                    selected_conflicts,
+                    &self.resolving,
+                    on_resolve,
                 );
                 div()
                     .size_full()
@@ -921,9 +1035,26 @@ mod tests {
         reply: Result<LinkedProject, CallError>,
         calls: AtomicUsize,
         since_seen: Mutex<Vec<Option<String>>>,
+        open_conflicts: Mutex<Vec<home::ConflictRowModel>>,
+        resolve_outcome: Mutex<Result<Vec<home::ConflictRowModel>, String>>,
+        resolutions: Mutex<Vec<(String, String, Choice)>>,
     }
 
     impl Syncer for FakeSyncer {
+        fn resolve_conflict(
+            &self,
+            identifier: &str,
+            conflict_id: &str,
+            choice: Choice,
+        ) -> Result<Vec<home::ConflictRowModel>, String> {
+            self.resolutions.lock().unwrap().push((
+                identifier.to_owned(),
+                conflict_id.to_owned(),
+                choice,
+            ));
+            self.resolve_outcome.lock().unwrap().clone()
+        }
+
         fn run(
             &self,
             repositories: &[SavedRepository],
@@ -940,6 +1071,15 @@ mod tests {
                     summaries: repositories
                         .iter()
                         .map(|repository| (repository.remote_url.clone(), project.adrs.clone()))
+                        .collect(),
+                    conflicts: repositories
+                        .iter()
+                        .map(|repository| {
+                            (
+                                repository.remote_url.clone(),
+                                self.open_conflicts.lock().unwrap().clone(),
+                            )
+                        })
                         .collect(),
                     synced_at: Some(format!("t{call}")),
                     ..CycleReport::default()
@@ -1001,6 +1141,9 @@ mod tests {
             reply: reply_for_syncer,
             calls: AtomicUsize::new(0),
             since_seen: Mutex::new(Vec::new()),
+            open_conflicts: Mutex::new(Vec::new()),
+            resolve_outcome: Mutex::new(Ok(Vec::new())),
+            resolutions: Mutex::new(Vec::new()),
         });
         let rejected = Arc::new(Mutex::new(Vec::new()));
         let recorder = rejected.clone();
@@ -1861,6 +2004,114 @@ mod tests {
     fn sync_and_settle(setup: &Setup, cx: &mut TestAppContext) {
         setup.root.update(cx, |root, cx| root.sync_now(cx));
         cx.run_until_parked();
+    }
+
+    fn conflict_row(id: &str) -> home::ConflictRowModel {
+        home::ConflictRowModel {
+            id: id.to_owned(),
+            hub_title: format!("ADR_{id}: Hub"),
+            local_title: "Local".to_owned(),
+            kind_text: "Same ADR, different content".to_owned(),
+            agent_reason: None,
+        }
+    }
+
+    fn conflict_ids(setup: &Setup, cx: &mut TestAppContext) -> Vec<String> {
+        setup.root.read_with(cx, |root, _| {
+            root.conflicts
+                .get("git@bitbucket.org:team/a.git")
+                .map(|rows| rows.iter().map(|row| row.id.clone()).collect())
+                .unwrap_or_default()
+        })
+    }
+
+    #[gpui::test]
+    fn sync_should_load_the_open_conflicts_of_each_repository(cx: &mut TestAppContext) {
+        let setup = signed_in_with_one_saved(cx, project_with(vec![adr("fresh")]));
+        *setup.syncer.open_conflicts.lock().unwrap() = vec![conflict_row("aa"), conflict_row("bb")];
+        sync_and_settle(&setup, cx);
+        assert_eq!(conflict_ids(&setup, cx), ["aa", "bb"]);
+        setup.syncer.open_conflicts.lock().unwrap().clear();
+        sync_and_settle(&setup, cx);
+        assert!(conflict_ids(&setup, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn resolving_should_disable_the_row_run_the_choice_and_refresh_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        let setup = signed_in_with_one_saved(cx, project_with(vec![adr("fresh")]));
+        *setup.syncer.open_conflicts.lock().unwrap() = vec![conflict_row("aa"), conflict_row("bb")];
+        *setup.syncer.resolve_outcome.lock().unwrap() = Ok(vec![conflict_row("bb")]);
+        sync_and_settle(&setup, cx);
+
+        setup.root.update(cx, |root, cx| {
+            root.resolve_conflict("aa".to_owned(), Choice::Superseded, cx);
+            root.resolve_conflict("aa".to_owned(), Choice::Theirs, cx);
+        });
+        setup
+            .root
+            .read_with(cx, |root, _| assert!(root.resolving.contains("aa")));
+        cx.run_until_parked();
+
+        assert_eq!(
+            *setup.syncer.resolutions.lock().unwrap(),
+            [("A".to_owned(), "aa".to_owned(), Choice::Superseded)]
+        );
+        assert_eq!(conflict_ids(&setup, cx), ["bb"]);
+        setup.root.read_with(cx, |root, _| {
+            assert!(root.resolving.is_empty());
+            assert!(root.notices.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_resolution_should_show_one_notice_and_enable_the_buttons_again(
+        cx: &mut TestAppContext,
+    ) {
+        let setup = signed_in_with_one_saved(cx, project_with(vec![adr("fresh")]));
+        *setup.syncer.open_conflicts.lock().unwrap() = vec![conflict_row("aa")];
+        *setup.syncer.resolve_outcome.lock().unwrap() = Err("conflict is not open".to_owned());
+        sync_and_settle(&setup, cx);
+        for _ in 0..2 {
+            setup.root.update(cx, |root, cx| {
+                root.resolve_conflict("aa".to_owned(), Choice::Theirs, cx)
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(conflict_ids(&setup, cx), ["aa"]);
+        setup.root.read_with(cx, |root, _| {
+            assert!(root.resolving.is_empty());
+            assert_eq!(root.notices.len(), 1);
+            assert!(root.notices[0].contains("conflict is not open"));
+        });
+    }
+
+    #[gpui::test]
+    fn resolving_without_a_selected_repository_should_do_nothing(cx: &mut TestAppContext) {
+        let setup = setup(cx);
+        sign_in(&setup, cx);
+        setup.root.update(cx, |root, cx| {
+            root.resolve_conflict("aa".to_owned(), Choice::Theirs, cx)
+        });
+        cx.run_until_parked();
+        assert!(setup.syncer.resolutions.lock().unwrap().is_empty());
+        setup
+            .root
+            .read_with(cx, |root, _| assert!(root.resolving.is_empty()));
+    }
+
+    #[gpui::test]
+    fn a_resolution_finishing_after_sign_out_should_be_ignored(cx: &mut TestAppContext) {
+        let setup = signed_in_with_one_saved(cx, project_with(vec![adr("fresh")]));
+        setup.root.update(cx, |root, cx| {
+            root.resolve_conflict("aa".to_owned(), Choice::Theirs, cx);
+            root.end_signed_in_state(cx);
+        });
+        cx.run_until_parked();
+        setup.root.read_with(cx, |root, _| {
+            assert!(root.conflicts.is_empty() && root.notices.is_empty());
+        });
     }
 
     fn saved_adrs(setup: &Setup, cx: &mut TestAppContext) -> Vec<String> {

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::Backend,
+    conflict,
     db::{Db, DbError, FileError},
     project, store,
 };
@@ -40,6 +41,13 @@ pub enum Outcome {
     },
     /// Left out of the Local DB; the file stays in the repo.
     NotImported,
+    // ADR: Sam-ADR-014
+    /// A Sync conflict resolved: `choice` is `theirs` or `superseded`; `new_adr_id` is the
+    /// record created from the local content (Superseded only).
+    ConflictResolved {
+        choice: String,
+        new_adr_id: Option<String>,
+    },
 }
 
 /// One entry of a Task's change log.
@@ -100,6 +108,16 @@ pub struct Record {
     pub superseded_by: Option<String>,
 }
 
+/// How a Sync conflict is resolved.
+// ADR: Sam-ADR-014
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// Keep the hub's record.
+    Theirs,
+    /// Keep the hub's record and re-create the local content as a new record Superseding it.
+    Superseded,
+}
+
 /// A Decision Record the hub has not accepted yet, with every field `PUT` sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsentAdr {
@@ -153,6 +171,44 @@ pub struct HubAdrRecord {
     pub updated_at: String,
 }
 
+/// A Spec received from the hub (`GET /sync`).
+// ADR: Sam-ADR-014
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubSpecRecord {
+    pub spec_id: String,
+    pub title: String,
+    pub content: String,
+    pub created_by: String,
+    /// RFC 3339.
+    pub created_at: String,
+    /// RFC 3339.
+    pub updated_at: String,
+}
+
+/// A Concept received from the hub (`GET /sync`).
+// ADR: Sam-ADR-014
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubConceptRecord {
+    pub concept: String,
+    pub aliases: Vec<String>,
+    pub created_by: String,
+    pub updated_by: String,
+    /// RFC 3339.
+    pub created_at: String,
+    /// RFC 3339.
+    pub updated_at: String,
+}
+
+/// What applying hub Decision Records did.
+// ADR: Sam-ADR-014
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyOutcome {
+    /// How many records were stored.
+    pub changed: usize,
+    /// Ids of the conflicts newly recorded; the local records they concern are untouched.
+    pub conflicts: Vec<ObjectId>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LocalDbError {
     #[error("{0}")]
@@ -161,8 +217,16 @@ pub enum LocalDbError {
     NotLinked(String),
     #[error("`{0}` is not a status (pending, accepted, rejected or superseded)")]
     UnknownStatus(String),
+    #[error("the hub's Concept `{0}` collides with a different local Concept's name or Alias")]
+    ConceptClash(String),
     #[error("the hub sent an invalid record `{0}`")]
     InvalidHubRecord(String),
+    // ADR: Sam-ADR-014
+    #[error("the conflict is already resolved")]
+    ConflictNotOpen,
+    // ADR: Sam-ADR-014
+    #[error("no such conflict in this Project")]
+    ConflictNotFound,
     #[error("the Local DB could not be reached: {0}")]
     Db(#[from] DbError),
 }
@@ -288,15 +352,24 @@ impl LocalDb {
     }
 
     /// Stores records received from the hub for the linked Project `identifier`, marked as
-    /// pushed. Records with unsent local changes are kept as they are. Returns how many records
-    /// changed.
+    /// pushed. A record that conflicts with local ones is not stored: a conflict is recorded for
+    /// each local record it conflicts with, and the local records stay as they are.
+    ///
+    /// Records are applied one at a time, without a transaction: an error leaves the earlier
+    /// records applied and skips the rest, and a retry is safe because every write is
+    /// idempotent. `conflicts` lists only the conflicts newly recorded by this call.
+    // ADR: Sam-ADR-014
     pub async fn apply_hub_adrs(
         &self,
         identifier: &str,
         records: &[HubAdrRecord],
-    ) -> Result<usize, LocalDbError> {
+    ) -> Result<ApplyOutcome, LocalDbError> {
         let project = self.project_of(identifier).await?;
-        let mut changed = 0;
+        let resolved = store::resolved_pairs(&self.db, project.id).await?;
+        let mut outcome = ApplyOutcome {
+            changed: 0,
+            conflicts: Vec::new(),
+        };
         for record in records {
             let invalid = || LocalDbError::InvalidHubRecord(record.adr_id.clone());
             let doc = store::AdrDoc {
@@ -322,11 +395,216 @@ impl LocalDb {
                     .map_err(|_| invalid())?,
                 pushed_at: None,
             };
-            if store::upsert_hub_adr(&self.db, project.id, &doc).await? {
-                changed += 1;
+            // Re-read per record: an earlier hub record may have just been stored.
+            let local = store::all_adrs(&self.db, project.id).await?;
+            let mut found = conflict::detect_all(&doc, &local);
+            found.retain(|(_, local_adr)| {
+                !resolved.contains(&(
+                    doc.adr_id.clone(),
+                    local_adr.adr_id.clone(),
+                    doc.updated_at.timestamp_millis(),
+                    local_adr.updated_at.timestamp_millis(),
+                ))
+            });
+            if found.is_empty() {
+                if store::upsert_hub_adr(&self.db, project.id, &doc).await? {
+                    outcome.changed += 1;
+                }
+                continue;
+            }
+            for (kind, local_adr) in found {
+                let conflict = conflict::ConflictDoc {
+                    id: ObjectId::new(),
+                    project_id: project.id,
+                    hub: doc.clone(),
+                    local: local_adr,
+                    kind,
+                    state: conflict::ConflictState::Open,
+                    agent_reason: None,
+                    created_at: DateTime::now(),
+                };
+                if store::insert_conflict(&self.db, &conflict).await? {
+                    outcome.conflicts.push(conflict.id);
+                }
             }
         }
-        Ok(changed)
+        Ok(outcome)
+    }
+
+    /// Stores Specs received from the hub for the linked Project `identifier`, marked as pushed;
+    /// the hub's version wins. Returns how many Specs were stored.
+    ///
+    /// Applied one at a time, without a transaction: an error leaves the earlier Specs applied
+    /// and skips the rest; a retry is safe because every write is idempotent.
+    // ADR: Sam-ADR-014
+    pub async fn apply_hub_specs(
+        &self,
+        identifier: &str,
+        records: &[HubSpecRecord],
+    ) -> Result<usize, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        for record in records {
+            let invalid = || LocalDbError::InvalidHubRecord(record.spec_id.clone());
+            let doc = store::SpecDoc {
+                project_id: project.id,
+                spec_id: record.spec_id.clone(),
+                title: record.title.clone(),
+                content: record.content.clone(),
+                created_by: record.created_by.clone(),
+                created_at: DateTime::parse_rfc3339_str(&record.created_at)
+                    .map_err(|_| invalid())?,
+                updated_at: DateTime::parse_rfc3339_str(&record.updated_at)
+                    .map_err(|_| invalid())?,
+                pushed_at: None,
+            };
+            store::upsert_hub_spec(&self.db, project.id, &doc).await?;
+        }
+        Ok(records.len())
+    }
+
+    /// Stores Concepts received from the hub for the linked Project `identifier`, marked as
+    /// pushed; the hub's version wins. A name or Alias another local Concept already has is an
+    /// error. Returns how many Concepts were stored.
+    ///
+    /// Applied one at a time, without a transaction: an error leaves the earlier Concepts
+    /// applied and skips the rest; a retry is safe because every write is idempotent.
+    // ADR: Sam-ADR-014
+    pub async fn apply_hub_concepts(
+        &self,
+        identifier: &str,
+        records: &[HubConceptRecord],
+    ) -> Result<usize, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        for record in records {
+            let invalid = || LocalDbError::InvalidHubRecord(record.concept.clone());
+            let mut doc = store::ConceptDoc::new(
+                project.id,
+                &record.created_by,
+                &record.concept,
+                &record.aliases,
+            );
+            if doc.concept.is_empty() {
+                return Err(invalid());
+            }
+            doc.updated_by = record.updated_by.clone();
+            doc.created_at =
+                DateTime::parse_rfc3339_str(&record.created_at).map_err(|_| invalid())?;
+            doc.updated_at =
+                DateTime::parse_rfc3339_str(&record.updated_at).map_err(|_| invalid())?;
+            store::upsert_hub_concept(&self.db, project.id, &doc)
+                .await
+                .map_err(|e| match e {
+                    store::ConceptError::Db(e) => LocalDbError::Db(e),
+                    store::ConceptError::Taken { .. } => {
+                        LocalDbError::ConceptClash(record.concept.clone())
+                    }
+                    _ => invalid(),
+                })?;
+        }
+        Ok(records.len())
+    }
+
+    /// The linked Project `identifier`'s unresolved conflicts, oldest first.
+    // ADR: Sam-ADR-014
+    pub async fn open_conflicts(
+        &self,
+        identifier: &str,
+    ) -> Result<Vec<conflict::ConflictDoc>, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(store::open_conflicts(&self.db, project.id).await?)
+    }
+
+    /// Records why the Agent left an open conflict of the linked Project `identifier` unresolved.
+    // ADR: Sam-ADR-014
+    pub async fn note_conflict_reason(
+        &self,
+        identifier: &str,
+        conflict_id: ObjectId,
+        reason: &str,
+    ) -> Result<(), LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        store::find_conflict(&self.db, conflict_id)
+            .await?
+            .filter(|found| found.project_id == project.id)
+            .ok_or(LocalDbError::ConflictNotFound)?;
+        store::set_conflict_reason(&self.db, conflict_id, reason).await?;
+        Ok(())
+    }
+
+    /// Resolves an open conflict of the linked Project `identifier`.
+    ///
+    /// Either way the hub's record is stored as received (marked pushed), replacing a local
+    /// record with the same ID. With [`Choice::Superseded`] on a same-ID conflict a new unsent
+    /// record is created from the local content, Superseding the hub's; on an overlap conflict
+    /// the unsent local record is updated in place to Supersede the hub's. Either way the next
+    /// push sends it. The conflict is marked resolved last, so a failure leaves it open
+    /// and the resolution can be retried.
+    // ADR: Sam-ADR-014
+    pub async fn resolve_conflict(
+        &self,
+        identifier: &str,
+        conflict_id: ObjectId,
+        choice: Choice,
+        reason: Option<&str>,
+    ) -> Result<(), LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        let conflict = store::find_conflict(&self.db, conflict_id)
+            .await?
+            .filter(|found| found.project_id == project.id)
+            .ok_or(LocalDbError::ConflictNotFound)?;
+        if conflict.state != conflict::ConflictState::Open {
+            return Err(LocalDbError::ConflictNotOpen);
+        }
+        store::upsert_hub_adr(&self.db, project.id, &conflict.hub).await?;
+        let (state, choice_name, new_adr_id) = match choice {
+            Choice::Theirs => (conflict::ConflictState::ResolvedTheirs, "theirs", None),
+            Choice::Superseded => {
+                let new_adr_id = match &conflict.kind {
+                    conflict::ConflictKind::SameIdDifferentContent => Some(
+                        store::insert_superseding_copy(
+                            &self.db,
+                            project.id,
+                            &conflict.local,
+                            &conflict.hub.adr_id,
+                        )
+                        .await?
+                        .adr_id,
+                    ),
+                    conflict::ConflictKind::OverlappingAffects { local_adr_id } => {
+                        store::add_superseded_target(
+                            &self.db,
+                            project.id,
+                            local_adr_id,
+                            &conflict.hub.adr_id,
+                        )
+                        .await?;
+                        None
+                    }
+                };
+                (
+                    conflict::ConflictState::ResolvedSuperseded,
+                    "superseded",
+                    new_adr_id,
+                )
+            }
+        };
+        record(
+            &self.db,
+            &LogEntry {
+                task: format!("conflict:{conflict_id}"),
+                project_id: project.id,
+                file: conflict.hub.adr_id.clone(),
+                outcome: Outcome::ConflictResolved {
+                    choice: choice_name.to_owned(),
+                    new_adr_id,
+                },
+                reason: reason.unwrap_or_default().to_owned(),
+                at: DateTime::now(),
+            },
+        )
+        .await?;
+        store::set_conflict_state(&self.db, conflict_id, state).await?;
+        Ok(())
     }
 
     /// Every record of the linked Project `identifier`, as the Main window lists them.
@@ -402,10 +680,19 @@ mod sync_tests {
     async fn applied_hub_records_should_be_stored_as_pushed_and_upserted_not_duplicated() {
         let (_dir, db) = linked_db().await;
         let first = [record("A_ADR_001_x", "pending", "one")];
-        assert_eq!(db.apply_hub_adrs(IDENTIFIER, &first).await.unwrap(), 1);
+        assert_eq!(
+            db.apply_hub_adrs(IDENTIFIER, &first).await.unwrap().changed,
+            1
+        );
         assert!(db.unsent_adrs(IDENTIFIER).await.unwrap().is_empty());
         let changed = [record("A_ADR_001_x", "accepted", "renamed")];
-        assert_eq!(db.apply_hub_adrs(IDENTIFIER, &changed).await.unwrap(), 1);
+        assert_eq!(
+            db.apply_hub_adrs(IDENTIFIER, &changed)
+                .await
+                .unwrap()
+                .changed,
+            1
+        );
         let ids = db.pending_adr_ids(IDENTIFIER).await.unwrap();
         assert!(ids.is_empty(), "status was updated by the second apply");
     }
@@ -438,7 +725,7 @@ mod sync_tests {
     }
 
     #[tokio::test]
-    async fn a_pull_should_not_overwrite_a_record_with_unsent_local_changes() {
+    async fn apply_hub_adrs_records_conflict_instead_of_skipping_unsent() {
         let (_dir, db) = linked_db().await;
         db.apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "pending", "t")])
             .await
@@ -446,14 +733,447 @@ mod sync_tests {
         db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted")
             .await
             .unwrap();
-        let changed = db
+        let outcome = db
             .apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "rejected", "hub")])
             .await
             .unwrap();
-        assert_eq!(changed, 0);
+        assert_eq!(outcome.changed, 0);
+        assert_eq!(outcome.conflicts.len(), 1);
         assert_eq!(
             db.unsent_adrs(IDENTIFIER).await.unwrap()[0].status,
             "accepted"
+        );
+        let open = db.open_conflicts(IDENTIFIER).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, outcome.conflicts[0]);
+        assert_eq!(open[0].hub.title, "hub");
+        let again = db
+            .apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "rejected", "hub")])
+            .await
+            .unwrap();
+        assert!(
+            again.conflicts.is_empty(),
+            "an open pair is not recorded twice"
+        );
+        assert_eq!(db.open_conflicts(IDENTIFIER).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_noted_reason_is_kept_on_a_conflict_that_stays_open() {
+        let (_dir, db) = linked_db().await;
+        db.apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "pending", "t")])
+            .await
+            .unwrap();
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted")
+            .await
+            .unwrap();
+        let outcome = db
+            .apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "rejected", "hub")])
+            .await
+            .unwrap();
+        let conflict_id = outcome.conflicts[0];
+        db.note_conflict_reason(IDENTIFIER, conflict_id, "decisions differ")
+            .await
+            .unwrap();
+        let open = db.open_conflicts(IDENTIFIER).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].agent_reason.as_deref(), Some("decisions differ"));
+        let missing = db
+            .note_conflict_reason(IDENTIFIER, ObjectId::new(), "x")
+            .await;
+        assert!(matches!(missing, Err(LocalDbError::ConflictNotFound)));
+    }
+
+    #[tokio::test]
+    async fn apply_hub_adrs_marks_an_identical_unsent_record_pushed() {
+        let (_dir, db) = linked_db().await;
+        db.apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "pending", "t")])
+            .await
+            .unwrap();
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted")
+            .await
+            .unwrap();
+        let outcome = db
+            .apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "accepted", "t")])
+            .await
+            .unwrap();
+        assert_eq!(outcome.changed, 1);
+        assert!(outcome.conflicts.is_empty());
+        assert!(db.unsent_adrs(IDENTIFIER).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn apply_hub_adrs_still_applies_non_conflicting() {
+        let (_dir, db) = linked_db().await;
+        db.apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "pending", "t")])
+            .await
+            .unwrap();
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted")
+            .await
+            .unwrap();
+        let mut other = record("A_ADR_002_y", "pending", "other");
+        other.affects = vec!["docs/".into()];
+        let outcome = db
+            .apply_hub_adrs(
+                IDENTIFIER,
+                &[record("A_ADR_001_x", "rejected", "hub"), other],
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.changed, 1);
+        assert_eq!(outcome.conflicts.len(), 1);
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn apply_hub_adrs_records_one_conflict_per_overlapping_local_record() {
+        let (_dir, db) = linked_db().await;
+        let mut first = record("A_ADR_002_y", "accepted", "y");
+        first.affects = vec!["src/".into()];
+        first.rules = vec!["rule y".into()];
+        let mut second = record("A_ADR_003_z", "accepted", "z");
+        second.affects = vec!["lib/".into()];
+        second.rules = vec!["rule z".into()];
+        db.apply_hub_adrs(IDENTIFIER, &[first, second])
+            .await
+            .unwrap();
+        for local_id in ["A_ADR_002_y", "A_ADR_003_z"] {
+            db.set_status(IDENTIFIER, local_id, "accepted")
+                .await
+                .unwrap();
+        }
+        let mut hub = record("A_ADR_001_x", "accepted", "x");
+        hub.affects = vec!["src/".into(), "lib/".into()];
+        hub.rules = vec!["rule x".into()];
+        let outcome = db.apply_hub_adrs(IDENTIFIER, &[hub]).await.unwrap();
+        assert_eq!(outcome.changed, 0);
+        assert_eq!(outcome.conflicts.len(), 2);
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap().len(), 2);
+    }
+
+    async fn same_id_conflict(db: &LocalDb) -> ObjectId {
+        db.apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "pending", "t")])
+            .await
+            .unwrap();
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted")
+            .await
+            .unwrap();
+        db.apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "rejected", "hub")])
+            .await
+            .unwrap()
+            .conflicts[0]
+    }
+
+    fn overlapping_hub() -> HubAdrRecord {
+        let mut hub = record("A_ADR_002_y", "accepted", "hub two");
+        hub.rules = vec!["hub rule".into()];
+        hub
+    }
+
+    async fn overlap_conflict(db: &LocalDb) -> ObjectId {
+        let mut local = record("A_ADR_001_x", "accepted", "local one");
+        local.rules = vec!["local rule".into()];
+        db.apply_hub_adrs(IDENTIFIER, &[local]).await.unwrap();
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted")
+            .await
+            .unwrap();
+        db.apply_hub_adrs(IDENTIFIER, &[overlapping_hub()])
+            .await
+            .unwrap()
+            .conflicts[0]
+    }
+
+    async fn stored(db: &LocalDb, adr_id: &str) -> Option<store::AdrDoc> {
+        let project = db.project_of(IDENTIFIER).await.unwrap();
+        store::find_adr(&db.db, project.id, adr_id).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn theirs_replaces_same_id_local_with_hub() {
+        let (_dir, db) = linked_db().await;
+        let id = same_id_conflict(&db).await;
+        db.resolve_conflict(IDENTIFIER, id, Choice::Theirs, Some("hub is right"))
+            .await
+            .unwrap();
+        let adr = stored(&db, "A_ADR_001_x").await.unwrap();
+        assert_eq!(adr.title, "hub");
+        assert_eq!(adr.status, store::Status::Rejected);
+        assert!(adr.pushed_at.is_some());
+        assert!(db.unsent_adrs(IDENTIFIER).await.unwrap().is_empty());
+        assert!(db.open_conflicts(IDENTIFIER).await.unwrap().is_empty());
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn theirs_keeps_local_when_ids_differ() {
+        let (_dir, db) = linked_db().await;
+        let id = overlap_conflict(&db).await;
+        db.resolve_conflict(IDENTIFIER, id, Choice::Theirs, None)
+            .await
+            .unwrap();
+        let local = stored(&db, "A_ADR_001_x").await.unwrap();
+        assert_eq!(local.title, "local one");
+        let hub = stored(&db, "A_ADR_002_y").await.unwrap();
+        assert!(hub.pushed_at.is_some());
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn superseded_creates_new_adr_superseding_hub_one() {
+        let (_dir, db) = linked_db().await;
+        let id = same_id_conflict(&db).await;
+        db.resolve_conflict(IDENTIFIER, id, Choice::Superseded, Some("mine wins"))
+            .await
+            .unwrap();
+        let hub = stored(&db, "A_ADR_001_x").await.unwrap();
+        assert_eq!(hub.title, "hub");
+        assert!(hub.pushed_at.is_some());
+        let unsent = db.unsent_adrs(IDENTIFIER).await.unwrap();
+        assert_eq!(unsent.len(), 1);
+        assert_ne!(unsent[0].adr_id, "A_ADR_001_x");
+        assert!(unsent[0].adr_id.contains("_ADR_"));
+        assert!(unsent[0].adr_id.ends_with("_x"));
+        assert_eq!(unsent[0].supersedes, vec!["A_ADR_001_x"]);
+        assert_eq!(unsent[0].status, "accepted");
+        assert_eq!(unsent[0].title, "t");
+        assert_eq!(unsent[0].superseded_by, None);
+    }
+
+    #[tokio::test]
+    async fn superseded_on_overlap_updates_the_unsent_local_in_place() {
+        let (_dir, db) = linked_db().await;
+        let id = overlap_conflict(&db).await;
+        db.resolve_conflict(IDENTIFIER, id, Choice::Superseded, None)
+            .await
+            .unwrap();
+        assert!(
+            stored(&db, "A_ADR_002_y")
+                .await
+                .unwrap()
+                .pushed_at
+                .is_some()
+        );
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap().len(), 2);
+        let unsent = db.unsent_adrs(IDENTIFIER).await.unwrap();
+        assert_eq!(unsent.len(), 1);
+        assert_eq!(unsent[0].adr_id, "A_ADR_001_x");
+        assert_eq!(unsent[0].title, "local one");
+        assert_eq!(unsent[0].rules, vec!["local rule"]);
+        assert_eq!(unsent[0].supersedes, vec!["A_ADR_002_y"]);
+        assert!(matches!(
+            db.resolve_conflict(IDENTIFIER, id, Choice::Superseded, None)
+                .await,
+            Err(LocalDbError::ConflictNotOpen)
+        ));
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn overlap_with_a_pushed_local_is_not_a_conflict() {
+        let (_dir, db) = linked_db().await;
+        let mut local = record("A_ADR_001_x", "accepted", "local one");
+        local.rules = vec!["local rule".into()];
+        db.apply_hub_adrs(IDENTIFIER, &[local]).await.unwrap();
+        let outcome = db
+            .apply_hub_adrs(IDENTIFIER, &[overlapping_hub()])
+            .await
+            .unwrap();
+        assert!(outcome.conflicts.is_empty());
+        assert_eq!(outcome.changed, 1);
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn edited_local_after_resolution_is_not_overwritten_by_the_same_hub_record() {
+        let (_dir, db) = linked_db().await;
+        let id = same_id_conflict(&db).await;
+        db.resolve_conflict(IDENTIFIER, id, Choice::Theirs, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted")
+            .await
+            .unwrap();
+        let again = db
+            .apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "rejected", "hub")])
+            .await
+            .unwrap();
+        assert_eq!(again.conflicts.len(), 1);
+        assert_eq!(again.changed, 0);
+        assert_eq!(
+            stored(&db, "A_ADR_001_x").await.unwrap().status,
+            store::Status::Accepted
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_twice_returns_conflict_not_open() {
+        let (_dir, db) = linked_db().await;
+        let id = same_id_conflict(&db).await;
+        db.resolve_conflict(IDENTIFIER, id, Choice::Theirs, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.resolve_conflict(IDENTIFIER, id, Choice::Superseded, None)
+                .await,
+            Err(LocalDbError::ConflictNotOpen)
+        ));
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_unknown_conflict_is_not_found() {
+        let (_dir, db) = linked_db().await;
+        assert!(matches!(
+            db.resolve_conflict(IDENTIFIER, ObjectId::new(), Choice::Theirs, None)
+                .await,
+            Err(LocalDbError::ConflictNotFound)
+        ));
+        assert!(matches!(
+            db.resolve_conflict(
+                "github.com/other/repo",
+                ObjectId::new(),
+                Choice::Theirs,
+                None
+            )
+            .await,
+            Err(LocalDbError::NotLinked(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolving_a_conflict_of_another_project_is_not_found() {
+        let (_dir, db) = linked_db().await;
+        let id = same_id_conflict(&db).await;
+        db.link_project("github.com/other/repo").await.unwrap();
+        assert!(matches!(
+            db.resolve_conflict("github.com/other/repo", id, Choice::Theirs, None)
+                .await,
+            Err(LocalDbError::ConflictNotFound)
+        ));
+        assert_eq!(db.open_conflicts(IDENTIFIER).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resolution_is_logged_with_reason() {
+        let (_dir, db) = linked_db().await;
+        let id = same_id_conflict(&db).await;
+        db.resolve_conflict(IDENTIFIER, id, Choice::Superseded, Some("mine wins"))
+            .await
+            .unwrap();
+        let log = db.change_log(&format!("conflict:{id}")).await.unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].reason, "mine wins");
+        assert_eq!(log[0].file, "A_ADR_001_x");
+        assert!(matches!(
+            &log[0].outcome,
+            Outcome::ConflictResolved { choice, new_adr_id: Some(_), .. } if choice == "superseded"
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolved_pair_is_not_detected_again() {
+        let (_dir, db) = linked_db().await;
+        let id = overlap_conflict(&db).await;
+        db.resolve_conflict(IDENTIFIER, id, Choice::Theirs, None)
+            .await
+            .unwrap();
+        let again = db
+            .apply_hub_adrs(IDENTIFIER, &[overlapping_hub()])
+            .await
+            .unwrap();
+        assert!(again.conflicts.is_empty());
+        assert_eq!(again.changed, 1);
+        assert!(db.open_conflicts(IDENTIFIER).await.unwrap().is_empty());
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn resolved_superseded_pair_is_not_detected_again_and_nothing_is_duplicated() {
+        let (_dir, db) = linked_db().await;
+        let id = overlap_conflict(&db).await;
+        db.resolve_conflict(IDENTIFIER, id, Choice::Superseded, None)
+            .await
+            .unwrap();
+        let again = db
+            .apply_hub_adrs(IDENTIFIER, &[overlapping_hub()])
+            .await
+            .unwrap();
+        assert!(again.conflicts.is_empty());
+        assert!(db.open_conflicts(IDENTIFIER).await.unwrap().is_empty());
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn changed_hub_record_after_resolution_is_detected_again() {
+        let (_dir, db) = linked_db().await;
+        let id = overlap_conflict(&db).await;
+        db.resolve_conflict(IDENTIFIER, id, Choice::Theirs, None)
+            .await
+            .unwrap();
+        let mut newer = overlapping_hub();
+        newer.title = "hub two edited".into();
+        newer.updated_at = "2026-12-18T10:00:00Z".into();
+        let again = db.apply_hub_adrs(IDENTIFIER, &[newer]).await.unwrap();
+        assert_eq!(again.conflicts.len(), 1);
+        assert_eq!(db.open_conflicts(IDENTIFIER).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn superseded_copy_is_created_once_when_resolution_is_retried() {
+        let (_dir, db) = linked_db().await;
+        let id = same_id_conflict(&db).await;
+        let project = db.project_of(IDENTIFIER).await.unwrap();
+        let conflict = store::find_conflict(&db.db, id).await.unwrap().unwrap();
+        let first = store::insert_superseding_copy(
+            &db.db,
+            project.id,
+            &conflict.local,
+            &conflict.hub.adr_id,
+        )
+        .await
+        .unwrap();
+        db.resolve_conflict(IDENTIFIER, id, Choice::Superseded, None)
+            .await
+            .unwrap();
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap().len(), 2);
+        let log = db.change_log(&format!("conflict:{id}")).await.unwrap();
+        assert!(matches!(
+            &log[0].outcome,
+            Outcome::ConflictResolved { new_adr_id: Some(found), .. } if *found == first.adr_id
+        ));
+    }
+
+    #[tokio::test]
+    async fn superseded_copy_keeps_local_supersedes_without_duplicates() {
+        let (_dir, db) = linked_db().await;
+        let mut local = record("A_ADR_001_x", "accepted", "local one");
+        local.rules = vec!["local rule".into()];
+        local.supersedes = vec!["A_ADR_000_w".into(), "A_ADR_002_y".into()];
+        db.apply_hub_adrs(IDENTIFIER, &[local]).await.unwrap();
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted")
+            .await
+            .unwrap();
+        let mut hub = overlapping_hub();
+        hub.supersedes = vec![];
+        let outcome = db.apply_hub_adrs(IDENTIFIER, &[hub]).await.unwrap();
+        // A local that already supersedes the hub record is not a conflict; use another record.
+        assert!(outcome.conflicts.is_empty());
+        let project = db.project_of(IDENTIFIER).await.unwrap();
+        let local = store::find_adr(&db.db, project.id, "A_ADR_001_x")
+            .await
+            .unwrap()
+            .unwrap();
+        let copy = store::insert_superseding_copy(&db.db, project.id, &local, "A_ADR_002_y")
+            .await
+            .unwrap();
+        assert_eq!(copy.supersedes, vec!["A_ADR_000_w", "A_ADR_002_y"]);
+        let other = store::insert_superseding_copy(&db.db, project.id, &local, "A_ADR_009_z")
+            .await
+            .unwrap();
+        assert_eq!(
+            other.supersedes,
+            vec!["A_ADR_000_w", "A_ADR_002_y", "A_ADR_009_z"]
         );
     }
 
@@ -491,6 +1211,120 @@ mod sync_tests {
         bad_date.updated_at = "not a date".into();
         assert!(matches!(
             db.apply_hub_adrs(IDENTIFIER, &[bad_date]).await,
+            Err(LocalDbError::InvalidHubRecord(_))
+        ));
+        assert!(matches!(
+            db.apply_hub_adrs("github.com/other/repo", &[]).await,
+            Err(LocalDbError::NotLinked(_))
+        ));
+    }
+
+    fn spec(spec_id: &str, title: &str) -> HubSpecRecord {
+        HubSpecRecord {
+            spec_id: spec_id.into(),
+            title: title.into(),
+            content: "body".into(),
+            created_by: "sam@example.com".into(),
+            created_at: "2026-12-17T10:00:00Z".into(),
+            updated_at: "2026-12-17T10:00:00Z".into(),
+        }
+    }
+
+    fn concept(name: &str, aliases: &[&str]) -> HubConceptRecord {
+        HubConceptRecord {
+            concept: name.into(),
+            aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+            created_by: "sam@example.com".into(),
+            updated_by: "sam@example.com".into(),
+            created_at: "2026-12-17T10:00:00Z".into(),
+            updated_at: "2026-12-17T10:00:00Z".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_hub_specs_overwrites_local() {
+        let (_dir, db) = linked_db().await;
+        assert_eq!(
+            db.apply_hub_specs(IDENTIFIER, &[spec("A_SPEC_001_x", "one")])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.apply_hub_specs(IDENTIFIER, &[spec("A_SPEC_001_x", "two")])
+                .await
+                .unwrap(),
+            1
+        );
+        let project = db.project_of(IDENTIFIER).await.unwrap();
+        let stored = store::find_spec(&db.db, project.id, "A_SPEC_001_x")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.title, "two");
+        assert!(stored.pushed_at.is_some());
+        let all: Vec<store::SpecDoc> = match &db.db {
+            Db::File(f) => f.read(|d| d.all(store::SPECS, Some(project.id))).unwrap(),
+            Db::Mongo(_) => unreachable!(),
+        };
+        assert_eq!(all.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn apply_hub_specs_rejects_bad_date() {
+        let (_dir, db) = linked_db().await;
+        let mut bad = spec("A_SPEC_001_x", "one");
+        bad.created_at = "yesterday".into();
+        assert!(matches!(
+            db.apply_hub_specs(IDENTIFIER, &[bad]).await,
+            Err(LocalDbError::InvalidHubRecord(_))
+        ));
+        assert!(matches!(
+            db.apply_hub_specs("github.com/other/repo", &[]).await,
+            Err(LocalDbError::NotLinked(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn apply_hub_concepts_overwrites_and_keeps_key_uniqueness() {
+        let (_dir, db) = linked_db().await;
+        assert_eq!(
+            db.apply_hub_concepts(IDENTIFIER, &[concept("Timesheet", &["time log"])])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.apply_hub_concepts(IDENTIFIER, &[concept("timesheet", &["hours"])])
+                .await
+                .unwrap(),
+            1
+        );
+        let project = db.project_of(IDENTIFIER).await.unwrap();
+        let stored = store::concepts(&db.db, project.id).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].aliases, vec!["hours"]);
+        assert!(stored[0].pushed_at.is_some());
+
+        let clash = db
+            .apply_hub_concepts(IDENTIFIER, &[concept("Payroll", &["Hours"])])
+            .await;
+        assert!(matches!(clash, Err(LocalDbError::ConceptClash(_))));
+        assert_eq!(store::concepts(&db.db, project.id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn apply_hub_concepts_rejects_bad_date_and_empty_name() {
+        let (_dir, db) = linked_db().await;
+        let mut bad = concept("Timesheet", &[]);
+        bad.updated_at = "nope".into();
+        assert!(matches!(
+            db.apply_hub_concepts(IDENTIFIER, &[bad]).await,
+            Err(LocalDbError::InvalidHubRecord(_))
+        ));
+        assert!(matches!(
+            db.apply_hub_concepts(IDENTIFIER, &[concept("  ", &[])])
+                .await,
             Err(LocalDbError::InvalidHubRecord(_))
         ));
     }

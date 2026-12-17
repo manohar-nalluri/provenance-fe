@@ -10,6 +10,7 @@
 //!   created at launch if it isn't there (`ADRHUB_LOCAL_DB` moves it);
 //! - `conversations/`: Conversation records, so Chats and waiting Tasks survive a quit;
 //! - `answers/`: Answers handed to the question hook (owner-only, removed once used);
+//! - `conflict-resolver/`: the empty folder the Agent runs in when it settles a Sync conflict;
 //! - `waiting/`: what each waiting Task had seen, for the changed-files notice;
 //! - `initial-upload-gate.json`: which Projects' Initial Uploads are held.
 
@@ -27,7 +28,10 @@ use adrhub_agent::{
     driver::SystemDriver, records::JsonFileRecordStore, Agent, AgentConfig, AgentError, HookCommand, McpServer,
 };
 
-use crate::features::conflicts::{ChangedAdrsNotice, InitialUploadGate, LocalDbRecords, Reconciliation};
+use crate::features::conflicts::{
+    AgentConflictResolver, ChangedAdrsNotice, ConflictResolver, InitialUploadGate, LocalDbRecords, Reconciliation,
+    UnavailableConflictResolver,
+};
 
 /// How often waiting Tasks are checked against Claude Code's history cleanup.
 const EXPIRY_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -36,6 +40,8 @@ pub struct AgentServices {
     pub agent: Agent,
     pub gate: Arc<InitialUploadGate>,
     pub reconciliation: Arc<Reconciliation>,
+    /// Settles Sync conflicts with the Agent (Sam-ADR-014).
+    pub conflict_resolver: Arc<dyn ConflictResolver>,
     /// Keeps the embedded ADR Hub server running, when the app started it.
     server: Option<EmbeddedServer>,
 }
@@ -108,18 +114,36 @@ impl AgentServices {
         let reconciliation = Arc::new(Reconciliation::new(agent.clone(), hub, gate.clone()));
         reconciliation.reattach();
 
+        let conflict_resolver = conflict_resolver(&agent, data_dir);
+
         let ticker = agent.clone();
         thread::Builder::new().name("agent-expiry".into()).spawn(move || loop {
             thread::sleep(EXPIRY_CHECK_EVERY);
             ticker.tick();
         })?;
 
-        Ok(Self { agent, gate, reconciliation, server })
+        Ok(Self { agent, gate, reconciliation, conflict_resolver, server })
     }
 
     /// Whether the app runs the ADR Hub server itself (rather than using one already running).
     pub fn runs_server(&self) -> bool {
         self.server.is_some()
+    }
+}
+
+/// The Agent-backed conflict resolver; when its empty working folder cannot be created, one that
+/// leaves every conflict open, so the rest of the Agent still starts.
+// ADR: Sam-ADR-014
+fn conflict_resolver(agent: &Agent, data_dir: &Path) -> Arc<dyn ConflictResolver> {
+    let workspace = data_dir.join("conflict-resolver");
+    match fs::create_dir_all(&workspace) {
+        Ok(()) => Arc::new(AgentConflictResolver::new(agent.clone(), workspace)),
+        Err(error) => {
+            eprintln!("provenance: conflicts cannot be settled by the Agent: {error}");
+            Arc::new(UnavailableConflictResolver {
+                reason: format!("the Agent's working folder could not be created: {error}"),
+            })
+        }
     }
 }
 
@@ -151,6 +175,19 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn an_unusable_resolver_folder_should_not_stop_the_agent_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("conflict-resolver"), "a file, not a folder").unwrap();
+        let config = adrhub_mcp::Config {
+            backend: adrhub_mcp::Backend::File(dir.path().join("local.db")),
+            port: 0,
+            git_global_config: None,
+        };
+        let services = AgentServices::start_with(dir.path(), config).unwrap();
+        assert!(services.runs_server());
+    }
 
     #[test]
     fn starting_runs_the_adr_hub_server_and_a_private_answers_folder() {

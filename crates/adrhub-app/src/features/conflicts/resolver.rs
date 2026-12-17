@@ -1,0 +1,555 @@
+// ADR: Sam-ADR-014
+//! Asks the Agent to settle a Sync conflict: it reads both records and answers with one JSON
+//! object. Anything it cannot decide, or any failure, leaves the conflict open for the User.
+
+use std::{
+    fmt::Write as _,
+    path::PathBuf,
+    thread,
+    time::{Duration, Instant},
+};
+
+use adrhub_agent::{Agent, ConversationEvent, ConversationState, Project, ProjectId};
+use adrhub_mcp::{AdrDoc, Choice, conflict::ConflictDoc, conflict::ConflictKind};
+use async_channel::TryRecvError;
+use serde_json::Value;
+
+/// How long the Agent has to answer before the conflict is left open.
+pub const AGENT_WAIT: Duration = Duration::from_secs(120);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const RESOLVER_PROJECT: &str = "conflict-resolver";
+
+/// What the resolver decided about one conflict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Resolve { choice: Choice, reason: String },
+    Unresolved { reason: String },
+}
+
+/// Decides Sync conflicts. Called from the Sync thread, never the UI thread.
+pub trait ConflictResolver: Send + Sync {
+    fn decide(&self, conflict: &ConflictDoc) -> Verdict;
+}
+
+/// Leaves every conflict open, saying why; used when the Agent is not available.
+pub struct UnavailableConflictResolver {
+    pub reason: String,
+}
+
+impl ConflictResolver for UnavailableConflictResolver {
+    fn decide(&self, _: &ConflictDoc) -> Verdict {
+        Verdict::Unresolved {
+            reason: self.reason.clone(),
+        }
+    }
+}
+
+/// Runs one headless Task per conflict through `Agent::start_toolless_task`. What is enforced:
+/// the Task is launched with no built-in tools, nothing pre-approved and no MCP server, and any
+/// permission request is denied, so it can only reply with text. It also runs in an empty
+/// folder. Everything it needs is in its prompt. What is not enforced: the reply itself is
+/// untrusted text, so the safety net in [`guard_wording_only`] limits what it can auto-resolve.
+pub struct AgentConflictResolver {
+    agent: Agent,
+    workspace: PathBuf,
+    wait: Duration,
+}
+
+impl AgentConflictResolver {
+    /// Args:
+    ///     agent: the app's Agent.
+    ///     workspace: an existing empty folder the Task runs in.
+    pub fn new(agent: Agent, workspace: PathBuf) -> Self {
+        Self {
+            agent,
+            workspace,
+            wait: AGENT_WAIT,
+        }
+    }
+
+    pub fn with_wait(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
+    }
+
+    // ADR: Sam-ADR-014
+    fn ask(&self, prompt: &str) -> Result<String, String> {
+        let project = Project {
+            id: ProjectId(RESOLVER_PROJECT.into()),
+            working_folder: self.workspace.clone(),
+        };
+        let started = self
+            .agent
+            .start_toolless_task(project, prompt)
+            .map_err(|error| format!("the Agent could not start: {error}"))?;
+        let deadline = Instant::now() + self.wait;
+        let mut text = String::new();
+        let outcome = loop {
+            if Instant::now() >= deadline {
+                break Err("the Agent did not answer in time".to_owned());
+            }
+            match started.events.try_recv() {
+                Ok(ConversationEvent::TextDelta(delta)) => text.push_str(&delta),
+                Ok(ConversationEvent::TurnEnded { interrupted: false }) => break Ok(text),
+                Ok(ConversationEvent::TurnEnded { interrupted: true }) => {
+                    break Err("the Agent was interrupted".to_owned());
+                }
+                Ok(ConversationEvent::QuestionsAsked(_)) => {
+                    break Err("the Agent asked a question instead of deciding".to_owned());
+                }
+                Ok(ConversationEvent::Error(message)) => {
+                    break Err(format!("the Agent failed: {message}"));
+                }
+                Ok(ConversationEvent::StateChanged(
+                    state @ (ConversationState::Failed { .. }
+                    | ConversationState::Cancelled
+                    | ConversationState::Expired),
+                )) => break Err(format!("the Agent stopped: {state:?}")),
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => thread::sleep(POLL_INTERVAL),
+                Err(TryRecvError::Closed) => {
+                    break Err("the Agent stopped before answering".to_owned());
+                }
+            }
+        };
+        if outcome.is_err() {
+            let _ = self.agent.cancel(&started.id);
+        }
+        outcome
+    }
+}
+
+impl ConflictResolver for AgentConflictResolver {
+    // ADR: Sam-ADR-014
+    fn decide(&self, conflict: &ConflictDoc) -> Verdict {
+        match self.ask(&conflict_prompt(conflict)) {
+            Ok(reply) => guard_wording_only(parse_verdict(&reply), conflict),
+            Err(reason) => Verdict::Unresolved { reason },
+        }
+    }
+}
+
+// ADR: Sam-ADR-014
+fn describe(adr: &AdrDoc) -> String {
+    let mut text = String::new();
+    let _ = writeln!(text, "ADR ID: {}", adr.adr_id);
+    let _ = writeln!(text, "Status: {}", adr.status.as_str());
+    let _ = writeln!(text, "Title: {}", adr.title);
+    let _ = writeln!(text, "Problem statement: {}", adr.problem_statement);
+    let _ = writeln!(text, "Decisions taken: {}", adr.decisions_taken);
+    let _ = writeln!(text, "Alternate decisions: {}", adr.alternate_decisions);
+    let _ = writeln!(text, "Consequences: {}", adr.consequences);
+    let _ = writeln!(text, "Concepts: {}", adr.concepts.join(", "));
+    let _ = writeln!(text, "Affects: {}", adr.affects.join(", "));
+    let _ = writeln!(text, "Rules: {}", adr.rules.join(" | "));
+    let _ = writeln!(text, "Spec: {}", adr.spec.as_deref().unwrap_or("none"));
+    let _ = writeln!(text, "Created by: {}", adr.created_by);
+    let _ = writeln!(text, "Supersedes: {}", adr.supersedes.join(", "));
+    let _ = writeln!(
+        text,
+        "Superseded by: {}",
+        adr.superseded_by.as_deref().unwrap_or("none")
+    );
+    text
+}
+
+// ADR: Sam-ADR-014
+fn same_set(left: &[String], right: &[String]) -> bool {
+    let left: std::collections::BTreeSet<&String> = left.iter().collect();
+    let right: std::collections::BTreeSet<&String> = right.iter().collect();
+    left == right
+}
+
+/// Downgrades `theirs` to unresolved when the records differ in status, affects, rules or
+/// concepts, so only wording-only differences are settled without the User. Other verdicts
+/// pass through.
+// ADR: Sam-ADR-014
+pub fn guard_wording_only(verdict: Verdict, conflict: &ConflictDoc) -> Verdict {
+    if !matches!(
+        verdict,
+        Verdict::Resolve {
+            choice: Choice::Theirs,
+            ..
+        }
+    ) {
+        return verdict;
+    }
+    let (hub, local) = (&conflict.hub, &conflict.local);
+    let differing: Vec<&str> = [
+        ("status", hub.status != local.status),
+        ("affects", !same_set(&hub.affects, &local.affects)),
+        ("rules", !same_set(&hub.rules, &local.rules)),
+        ("concepts", !same_set(&hub.concepts, &local.concepts)),
+    ]
+    .into_iter()
+    .filter_map(|(name, differs)| differs.then_some(name))
+    .collect();
+    if differing.is_empty() {
+        verdict
+    } else {
+        Verdict::Unresolved {
+            reason: format!("differs beyond wording: {}", differing.join(", ")),
+        }
+    }
+}
+
+/// The prompt for one conflict: both records, why they conflict, and the reply format.
+// ADR: Sam-ADR-014
+pub fn conflict_prompt(conflict: &ConflictDoc) -> String {
+    let why = match &conflict.kind {
+        ConflictKind::SameIdDifferentContent => {
+            "they have the same ADR ID but different content".to_owned()
+        }
+        ConflictKind::OverlappingAffects { local_adr_id } => format!(
+            "the hub record and the local record {local_adr_id} affect overlapping files with different Rules"
+        ),
+    };
+    format!(
+        "Two Decision Records conflict: {why}. Decide how to settle it. Everything you need is below.\n\n\
+         === Hub record (from the team) ===\n{}\n\
+         === Local record (not yet sent to the hub) ===\n{}\n\
+         Choose one:\n\
+         - \"theirs\": keep the hub record. Use it when the differences are wording only.\n\
+         - \"superseded\": keep the hub record and re-create the local content as a new record that \
+         Supersedes it. Use it only when the local record clearly supersedes the hub record.\n\
+         - \"unresolved\": leave it to the User. Use it for any real disagreement on Decisions, \
+         Rules, Affects or status unless one clearly supersedes the other.\n\n\
+         Reply with exactly one JSON object and nothing else: \
+         {{\"decision\":\"theirs\"|\"superseded\"|\"unresolved\",\"reason\":\"one short sentence\"}}",
+        describe(&conflict.hub),
+        describe(&conflict.local),
+    )
+}
+
+/// Reads the Agent's reply: the last JSON object in it that has a `decision`. Anything else,
+/// including an unknown decision, is [`Verdict::Unresolved`] with a reason saying so.
+// ADR: Sam-ADR-014
+pub fn parse_verdict(reply: &str) -> Verdict {
+    let unresolved = |reason: String| Verdict::Unresolved { reason };
+    let object = reply
+        .match_indices('{')
+        .filter_map(|(start, _)| {
+            serde_json::Deserializer::from_str(&reply[start..])
+                .into_iter::<Value>()
+                .next()?
+                .ok()
+        })
+        .rfind(|value| value.get("decision").is_some());
+    let Some(object) = object else {
+        return unresolved("the Agent did not reply with a decision".to_owned());
+    };
+    let reason = object
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let decision = object
+        .get("decision")
+        .and_then(Value::as_str)
+        .map(|decision| decision.trim().to_ascii_lowercase());
+    match decision.as_deref() {
+        Some("theirs") => Verdict::Resolve {
+            choice: Choice::Theirs,
+            reason,
+        },
+        Some("superseded") => Verdict::Resolve {
+            choice: Choice::Superseded,
+            reason,
+        },
+        Some("unresolved") if reason.is_empty() => {
+            unresolved("the Agent left it to the User".to_owned())
+        }
+        Some("unresolved") => unresolved(reason),
+        Some(other) => unresolved(format!("the Agent gave an unknown decision \"{other}\"")),
+        None => unresolved("the Agent's decision was not text".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use adrhub_agent::{
+        AgentConfig, HookCommand, McpServer,
+        fake::{FakeDriver, FakeScript},
+    };
+    use adrhub_mcp::{ObjectId, conflict::ConflictState};
+    use serde_json::json;
+
+    use super::*;
+
+    fn adr_doc(adr_id: &str, title: &str) -> AdrDoc {
+        let timestamp = json!({"$date": "2026-01-01T00:00:00Z"});
+        serde_json::from_value(json!({
+            "project_id": {"$oid": ObjectId::new().to_hex()},
+            "adr_id": adr_id, "status": "accepted", "title": title,
+            "problem_statement": "", "decisions_taken": "use postgres",
+            "alternate_decisions": "", "consequences": "",
+            "affects": ["src/db"], "concepts": [], "rules": [], "spec": null,
+            "supersedes": [], "superseded_by": null,
+            "created_by": "a", "updated_by": "a",
+            "created_at": timestamp, "updated_at": timestamp, "pushed_at": null,
+        }))
+        .unwrap()
+    }
+
+    fn conflict() -> ConflictDoc {
+        ConflictDoc {
+            id: ObjectId::new(),
+            project_id: ObjectId::new(),
+            hub: adr_doc("A", "hub title"),
+            local: adr_doc("A", "local title"),
+            kind: ConflictKind::SameIdDifferentContent,
+            state: ConflictState::Open,
+            agent_reason: None,
+            created_at: serde_json::from_value(json!({"$date": "2026-01-01T00:00:00Z"})).unwrap(),
+        }
+    }
+
+    fn resolver(script: FakeScript, wait: Duration) -> (AgentConflictResolver, Arc<FakeDriver>) {
+        let driver = Arc::new(FakeDriver::new());
+        driver.push_script(script);
+        let mcp = McpServer {
+            url: "http://127.0.0.1:7419/mcp".into(),
+            task_header: adrhub_mcp::TASK_HEADER.into(),
+            project_header: adrhub_mcp::PROJECT_HEADER.into(),
+            permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
+        };
+        let mut config = AgentConfig::new(driver.clone(), mcp);
+        config.program = "claude".into();
+        config.hook = HookCommand {
+            program: "/app/provenance".into(),
+            args: vec!["agent-hook".into()],
+        };
+        config.answers_dir = tempfile::tempdir().unwrap().keep();
+        let agent = Agent::new(config).unwrap();
+        let workspace = tempfile::tempdir().unwrap().keep();
+        (
+            AgentConflictResolver::new(agent, workspace).with_wait(wait),
+            driver,
+        )
+    }
+
+    fn reply_lines(text: &str) -> Vec<String> {
+        vec![
+            json!({"type": "stream_event", "event": {"type": "content_block_delta",
+                "delta": {"type": "text_delta", "text": text}}})
+            .to_string(),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": text})
+                .to_string(),
+        ]
+    }
+
+    fn theirs() -> Verdict {
+        Verdict::Resolve {
+            choice: Choice::Theirs,
+            reason: "wording".into(),
+        }
+    }
+
+    #[test]
+    fn theirs_passes_through_when_only_wording_differs() {
+        let mut conflict = conflict();
+        conflict.local.title = "other wording".into();
+        conflict.local.decisions_taken = "reworded".into();
+        assert_eq!(guard_wording_only(theirs(), &conflict), theirs());
+    }
+
+    #[test]
+    fn theirs_is_downgraded_when_a_deciding_field_differs() {
+        type Change = fn(&mut ConflictDoc);
+        let changes: [(&str, Change); 4] = [
+            ("status", |c| {
+                c.local.status = serde_json::from_value(json!("rejected")).unwrap()
+            }),
+            ("affects", |c| c.local.affects = vec!["src/other".into()]),
+            ("rules", |c| c.local.rules = vec!["new rule".into()]),
+            ("concepts", |c| c.local.concepts = vec!["Timesheet".into()]),
+        ];
+        for (field, change) in changes {
+            let mut conflict = conflict();
+            change(&mut conflict);
+            match guard_wording_only(theirs(), &conflict) {
+                Verdict::Unresolved { reason } => {
+                    assert!(reason.starts_with("differs beyond wording:"), "{reason}");
+                    assert!(reason.contains(field), "{reason}");
+                }
+                other => panic!("{field}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn superseded_and_unresolved_are_not_second_guessed() {
+        let mut conflict = conflict();
+        conflict.local.rules = vec!["new rule".into()];
+        let superseded = Verdict::Resolve {
+            choice: Choice::Superseded,
+            reason: "newer".into(),
+        };
+        assert_eq!(
+            guard_wording_only(superseded.clone(), &conflict),
+            superseded
+        );
+        let unresolved = Verdict::Unresolved { reason: "x".into() };
+        assert_eq!(
+            guard_wording_only(unresolved.clone(), &conflict),
+            unresolved
+        );
+    }
+
+    #[test]
+    fn the_prompt_shows_every_field_that_decides_equality() {
+        let mut conflict = conflict();
+        conflict.local.spec = Some("SPEC-9".into());
+        conflict.local.concepts = vec!["Timesheet".into()];
+        conflict.local.created_by = "someone-else".into();
+        conflict.local.supersedes = vec!["B".into()];
+        let prompt = conflict_prompt(&conflict);
+        for needle in [
+            "Concepts: Timesheet",
+            "Spec: SPEC-9",
+            "Created by: someone-else",
+            "Supersedes: B",
+        ] {
+            assert!(prompt.contains(needle), "{needle}");
+        }
+    }
+
+    #[test]
+    fn the_resolver_task_is_started_without_tools() {
+        let script = FakeScript::new()
+            .on_user_message(reply_lines(r#"{"decision":"unresolved","reason":"x"}"#));
+        let (resolver, driver) = resolver(script, Duration::from_secs(10));
+        resolver.decide(&conflict());
+        let launch = &driver.launches()[0];
+        assert_eq!(launch.flag_value("--allowedTools"), Some(""));
+        assert_eq!(launch.flag_value("--tools"), Some(""));
+        assert_eq!(
+            launch.flag_value("--mcp-config"),
+            Some(r#"{"mcpServers":{}}"#)
+        );
+    }
+
+    #[test]
+    fn the_prompt_shows_both_records_and_why_they_conflict() {
+        let prompt = conflict_prompt(&conflict());
+        assert!(prompt.contains("hub title") && prompt.contains("local title"));
+        assert!(prompt.contains("same ADR ID"));
+        assert!(prompt.contains("\"decision\""));
+    }
+
+    #[test]
+    fn the_agent_resolver_turns_the_agents_reply_into_a_verdict() {
+        let script = FakeScript::new().on_user_message(reply_lines(
+            r#"{"decision":"theirs","reason":"wording only"}"#,
+        ));
+        let (resolver, driver) = resolver(script, Duration::from_secs(10));
+        assert_eq!(
+            resolver.decide(&conflict()),
+            Verdict::Resolve {
+                choice: Choice::Theirs,
+                reason: "wording only".into()
+            }
+        );
+        assert!(driver.written(0)[0].contains("Hub record"));
+    }
+
+    #[test]
+    fn the_agent_resolver_leaves_the_conflict_open_when_the_agent_fails() {
+        let script = FakeScript::new().on_user_message(vec![]).then_exit(1);
+        let (resolver, _) = resolver(script, Duration::from_secs(10));
+        assert!(matches!(
+            resolver.decide(&conflict()),
+            Verdict::Unresolved { reason } if reason.contains("Agent")
+        ));
+    }
+
+    #[test]
+    fn the_agent_resolver_leaves_the_conflict_open_when_the_agent_does_not_answer_in_time() {
+        let script = FakeScript::new().on_user_message(vec![]);
+        let (resolver, _) = resolver(script, Duration::from_millis(100));
+        assert!(matches!(
+            resolver.decide(&conflict()),
+            Verdict::Unresolved { reason } if reason.contains("in time")
+        ));
+    }
+
+    #[test]
+    fn the_agent_resolver_leaves_the_conflict_open_when_the_reply_is_not_a_decision() {
+        let script = FakeScript::new().on_user_message(reply_lines("I think they are the same."));
+        let (resolver, _) = resolver(script, Duration::from_secs(10));
+        assert!(matches!(
+            resolver.decide(&conflict()),
+            Verdict::Unresolved { .. }
+        ));
+    }
+
+    #[test]
+    fn agent_reply_parsing_rejects_garbage() {
+        for reply in [
+            "",
+            "no idea",
+            "{",
+            "{\"decision\":",
+            "[1,2]",
+            "{\"reason\":\"x\"}",
+        ] {
+            assert!(
+                matches!(parse_verdict(reply), Verdict::Unresolved { .. }),
+                "{reply:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_reply_parsing_rejects_an_unknown_decision() {
+        let verdict = parse_verdict(r#"{"decision":"mine","reason":"x"}"#);
+        assert!(matches!(verdict, Verdict::Unresolved { reason } if reason.contains("mine")));
+    }
+
+    #[test]
+    fn agent_reply_parsing_finds_json_inside_extra_text_and_ignores_case() {
+        let verdict = parse_verdict(
+            "Sure {not json}. Here: {\"decision\":\"THEIRS\",\"reason\":\"same meaning\"} done.",
+        );
+        assert_eq!(
+            verdict,
+            Verdict::Resolve {
+                choice: Choice::Theirs,
+                reason: "same meaning".into()
+            }
+        );
+    }
+
+    #[test]
+    fn agent_reply_parsing_maps_each_decision() {
+        assert_eq!(
+            parse_verdict(r#"{"decision":"superseded","reason":"newer"}"#),
+            Verdict::Resolve {
+                choice: Choice::Superseded,
+                reason: "newer".into()
+            }
+        );
+        assert_eq!(
+            parse_verdict(r#"{"decision":"unresolved","reason":"differ"}"#),
+            Verdict::Unresolved {
+                reason: "differ".into()
+            }
+        );
+    }
+
+    #[test]
+    fn agent_reply_parsing_uses_the_last_decision_and_tolerates_a_missing_reason() {
+        let verdict =
+            parse_verdict(r#"{"decision":"theirs","reason":"a"} then {"decision":"superseded"}"#);
+        assert!(matches!(
+            verdict,
+            Verdict::Resolve {
+                choice: Choice::Superseded,
+                ..
+            }
+        ));
+    }
+}
