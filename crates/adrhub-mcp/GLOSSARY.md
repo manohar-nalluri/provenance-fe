@@ -1,0 +1,102 @@
+# ADR Hub MCP server
+
+The local MCP server that lets a coding **Agent** read and write the **Decision Records**, **Specs** and **Concepts** of the **Project** it is working in, from the **Local DB** only.
+
+## Language
+
+### Records
+
+**Decision Record**:
+One architecture decision of a **Project**: its problem, the decision taken, the alternatives, the consequences, the **Rules** it imposes and the paths it **Affects**. Called an ADR.
+_Avoid_: ADR file, decision doc
+
+**ADR ID**:
+The name of a **Decision Record**, shaped `<Author Hash>_ADR_<Number>_<Functional Name>`. Unique within a **Project** and cited in code comments.
+_Avoid_: ADR number, filename
+
+**Author Hash**:
+A short, stable stand-in for the author's email that appears in **ADR IDs** and **Spec IDs**, so the email itself never appears in code.
+_Avoid_: username, user id
+
+**Functional Name**:
+The part of an **ADR ID** or **Spec ID** that says what the record is about. The only part of the ID the **Agent** chooses.
+_Avoid_: agent name, slug
+
+**Spec**:
+A description of what a feature must do, written after the interview and referenced by the **Decision Records** that came out of it.
+_Avoid_: spec file, design doc
+
+**Spec ID**:
+The name of a **Spec**, shaped `<Author Hash>_Spec_<Number>_<Functional Name>`.
+
+**Rules**:
+The short, checkable statements a **Decision Record** imposes on code.
+
+**Affects**:
+The repo-relative files and folders a **Decision Record** governs.
+_Avoid_: effects, scope
+
+### Concepts
+
+**Concept**:
+A named idea of the **Project**'s domain that **Decision Records** are tagged with, such as tax rounding.
+_Avoid_: tag, topic, keyword
+
+**Alias**:
+Another name an **Agent** may use for a **Concept**.
+_Avoid_: synonym
+
+**Concept Glossary**:
+The **Project**'s list of **Concepts** and their **Aliases**, kept in the **Local DB**.
+_Avoid_: glossary (ambiguous with this file)
+
+### Lifecycle
+
+**Pending**:
+A **Decision Record** whose work is not yet merged into the global hub.
+_Avoid_: proposed, draft
+
+**Accepted**:
+A **Decision Record** whose work is merged into the global hub.
+
+**Rejected**:
+A **Decision Record** whose work was not merged. Kept so its reasoning stays visible.
+
+**Superseded**:
+A **Decision Record** that a newer one has replaced.
+
+**Supersede**:
+To replace one or more **Decision Records** with a new one at the moment the new one is created. The only way a **Decision Record** ever changes. **Specs** are never Superseded.
+_Avoid_: version, update, edit, override
+
+**Supersede Chain**:
+A **Decision Record** together with every record it replaced and every record that replaced it.
+_Avoid_: version history
+
+### Retrieval
+
+**Lookup by ID**:
+Fetching a **Decision Record** by the **ADR ID** cited in a code comment. Always answers with the latest record in its **Supersede Chain**.
+
+**Lookup by Concept**:
+Fetching the **Decision Records** tagged with a **Concept**, after resolving an **Alias** to it.
+
+**Lookup by Files**:
+The fallback: fetching every **Decision Record** whose **Affects** cover the files being changed.
+
+**Default Results**:
+The **Pending** and **Accepted** **Decision Records** a lookup returns unless **Rejected** or **Superseded** ones are asked for.
+
+### Context
+
+**Project**:
+The repository the **Agent** is working in, identified by its git remote.
+_Avoid_: repo name, workspace
+
+**Local DB**:
+The MongoDB on the developer's laptop that holds the **Project**'s **Decision Records**, **Specs** and **Concept Glossary**. Kept in sync with the global hub by the Mac app, never by this server.
+_Avoid_: cache, local storage
+
+**Agent**:
+A coding assistant (Claude Code, Cursor, …) connected to this server.
+_Avoid_: model, LLM, bot
