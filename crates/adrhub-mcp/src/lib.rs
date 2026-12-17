@@ -1,0 +1,95 @@
+//! ADR Hub MCP server: gives coding Agents the Project's Decision Records, Specs and Concept
+//! Glossary from the Local DB, over Streamable HTTP on localhost.
+
+mod config;
+mod error;
+mod guidance;
+mod ids;
+mod project;
+mod render;
+mod server;
+mod store;
+
+use std::{net::SocketAddr, sync::Arc};
+
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+pub use config::{Config, ConfigError, DEFAULT_MONGO_DB, DEFAULT_MONGO_URI, DEFAULT_PORT};
+
+/// Browser origins allowed to reach the server; requests without an `Origin` (Agents) pass.
+const ALLOWED_ORIGINS: [&str; 6] = [
+    "http://localhost:*",
+    "https://localhost:*",
+    "http://127.0.0.1:*",
+    "https://127.0.0.1:*",
+    "http://[::1]:*",
+    "https://[::1]:*",
+];
+
+/// A server started by [`start`]. Stops when [`RunningServer::shutdown`] is called.
+pub struct RunningServer {
+    addr: SocketAddr,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl RunningServer {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn shutdown(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Waits until the server stops.
+    pub async fn wait(self) -> std::io::Result<()> {
+        self.task
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("could not read the listening address: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("could not configure the MongoDB client: {0}")]
+    Mongo(#[from] mongodb::error::Error),
+}
+
+/// Starts serving MCP at `/mcp` on `listener`. The MongoDB client connects lazily, so the
+/// server starts even when the Local DB is down; tools then report it.
+pub async fn start(config: Config, listener: TcpListener) -> Result<RunningServer, StartError> {
+    let addr = listener.local_addr()?;
+    let client = mongodb::Client::with_uri_str(&config.mongo_uri).await?;
+    let shared = Arc::new(server::Shared {
+        db: client.database(&config.mongo_db),
+        git_global_config: config.git_global_config.clone(),
+        indexes: Default::default(),
+    });
+
+    let cancel = CancellationToken::new();
+    let http_config = StreamableHttpServerConfig::default()
+        .with_allowed_origins(ALLOWED_ORIGINS)
+        .with_cancellation_token(cancel.child_token());
+    let service: StreamableHttpService<server::AdrHub, LocalSessionManager> =
+        StreamableHttpService::new(
+            move || Ok(server::AdrHub::new(shared.clone())),
+            Default::default(),
+            http_config,
+        );
+    let router = axum::Router::new().route_service("/mcp", service);
+
+    let shutdown = cancel.clone();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move { shutdown.cancelled_owned().await })
+            .await
+    });
+    Ok(RunningServer { addr, cancel, task })
+}
