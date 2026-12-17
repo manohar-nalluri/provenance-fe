@@ -4,7 +4,7 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] UnknownConcept with unknown tags and close matches; nothing written on refusal
 - [x] Alias tags stored as the Concept's name, de-duplicated

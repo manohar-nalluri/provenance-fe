@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Field and index on all three collections; old records read as empty
 - [x] Created records (all tools, including imports) have empty `pushed_at`

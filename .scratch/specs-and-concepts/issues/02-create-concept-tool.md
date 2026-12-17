@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Tool registered with optional `repo_path`, validated limits, returns the created Concept
 - [x] ConceptExists for a name matching an existing Concept (any case/spacing); AliasTaken for a name or Alias owned elsewhere

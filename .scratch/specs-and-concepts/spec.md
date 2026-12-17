@@ -1,6 +1,6 @@
 # Spec: Specs and Concepts in the Local DB and MCP server
 
-Status: ready-for-agent
+Status: done
 
 Companion spec for the hub: `provenance-be/.scratch/specs-and-concepts/spec.md`.
 

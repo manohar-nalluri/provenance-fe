@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] One-time rename `glossary` → `concepts` at startup; backfill `keys[]`; drop old collation index; pre-existing collisions warned, not fatal
 - [x] Unique (project_id, keys) index; duplicate-key errors map to AliasTaken
