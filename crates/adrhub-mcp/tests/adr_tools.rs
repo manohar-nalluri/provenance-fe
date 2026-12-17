@@ -320,3 +320,32 @@ fn the_permission_prompt_tool_denies_everything() {
     assert_eq!(decision["behavior"], "deny");
     assert!(decision["message"].as_str().unwrap().contains("Bash"));
 }
+
+#[test]
+fn the_server_process_writes_to_the_store_shared_with_the_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = |extra: &[&str]| {
+        let mut a: Vec<String> = ["--data-dir", dir.path().to_str().unwrap(), "--project", "git@github.com:acme/shop.git"]
+            .map(String::from)
+            .to_vec();
+        a.extend(extra.iter().map(|s| s.to_string()));
+        a
+    };
+    let task = adrhub_mcp::server_from_args(args(&["--task", "task-9"])).unwrap();
+    call(&task, "create_adr", json!({"id":"Sam_ADR_040","title":"t","affects":[],"body":"b","reason":"why"}));
+
+    // The app opens the same folder and sees the ADR and the change log.
+    let app = adrhub_store::FileStore::new(dir.path());
+    assert!(app.get(&project(), &AdrRef::local("Sam_ADR_040")).unwrap().is_some());
+    assert_eq!(app.changes("task-9").unwrap()[0].why, "why");
+
+    // A later server process (e.g. after a resume) still sees it.
+    let again = adrhub_mcp::server_from_args(args(&[])).unwrap();
+    assert_eq!(call(&again, "read_adr", json!({"origin":"local","id":"Sam_ADR_040"}))["title"], "t");
+}
+
+#[test]
+fn the_server_refuses_to_start_without_a_data_folder() {
+    let err = adrhub_mcp::server_from_args(["--project".to_string(), "p".into()]).err().unwrap();
+    assert!(err.contains("--data-dir"), "{err}");
+}

@@ -1,7 +1,11 @@
 //! Local storage for ADRs and for the record of what each Task did to them.
 //!
-//! Only interfaces and in-memory implementations exist for now; the real local store
-//! (Sam-ADR-001) will implement the same traits.
+//! Only interfaces, in-memory implementations and a JSON-file stand-in exist for now;
+//! the real local store (Sam-ADR-001) will implement the same traits.
+
+mod file;
+
+pub use file::FileStore;
 
 use std::{
     collections::{BTreeMap, HashMap},

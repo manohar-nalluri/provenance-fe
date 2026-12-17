@@ -140,14 +140,14 @@ impl AdrToolServer {
     }
 
     fn create(&self, args: CreateArgs) -> ToolResult {
-        let reference = AdrRef { origin: Origin::Local, id: AdrId(args.id.clone()) };
+        let reference = AdrRef { origin: Origin::Local, id: args.id.clone() };
         if self.store.get(&self.project, &reference)?.is_some() {
             return Err(ToolError(format!("local ADR {} already exists", args.id)));
         }
         let adr = Adr {
             project: self.project.clone(),
             origin: Origin::Local,
-            id: AdrId(args.id),
+            id: args.id,
             title: args.title,
             status: args.status.unwrap_or(Status::Pending),
             affects: args.affects,
@@ -196,7 +196,7 @@ impl AdrToolServer {
     }
 
     fn reject(&self, args: RejectArgs) -> ToolResult {
-        let reference = AdrRef { origin: Origin::Local, id: AdrId(args.id) };
+        let reference = AdrRef { origin: Origin::Local, id: args.id };
         let mut adr = self.fetch(&reference)?.adr;
         let before = adr.status;
         adr.status = Status::Rejected;
@@ -227,33 +227,35 @@ impl AdrToolServer {
     }
 }
 
-/// Serve on stdin/stdout: `--project <Project Identifier> [--task <Conversation id>]`.
-///
-/// Until the real local store exists this serves an empty in-memory store, which is
-/// enough for the Agent to connect and for the permission prompt tool to work.
-pub fn run_stdio(args: impl IntoIterator<Item = String>) -> io::Result<()> {
-    let mut project = None;
+/// Build the server from its command line:
+/// `--data-dir <dir> --project <Project Identifier> [--task <Conversation id>]`.
+/// The data folder holds the store shared with the app (see [`adrhub_store::FileStore`]).
+pub fn server_from_args(args: impl IntoIterator<Item = String>) -> Result<AdrToolServer, String> {
+    let (mut project, mut data_dir) = (None, None);
     let mut caller = Caller::Chat;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--project" => project = args.next(),
-            "--task" => caller = Caller::Task { conversation_id: args.next().unwrap_or_default() },
-            other => eprintln!("adrhub-mcp: ignoring unknown argument {other}"),
+            "--data-dir" => data_dir = args.next(),
+            "--task" => caller = Caller::Task { conversation_id: args.next().ok_or("--task needs a value")? },
+            other => return Err(format!("unknown argument {other}")),
         }
     }
-    let server = AdrToolServer::new(
-        Arc::new(adrhub_store::InMemoryAdrStore::new()),
-        Arc::new(adrhub_store::InMemoryTaskJournal::new()),
-        ProjectId(project.unwrap_or_default()),
-        caller,
-    );
+    let project = project.ok_or("missing --project")?;
+    let store = Arc::new(adrhub_store::FileStore::new(data_dir.ok_or("missing --data-dir")?));
+    Ok(AdrToolServer::new(store.clone(), store, ProjectId(project), caller))
+}
+
+/// Serve on stdin/stdout; see [`server_from_args`] for the arguments.
+pub fn run_stdio(args: impl IntoIterator<Item = String>) -> io::Result<()> {
+    let server = server_from_args(args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     server.serve(io::stdin().lock(), io::stdout().lock())
 }
 
 #[derive(Deserialize)]
 struct CreateArgs {
-    id: String,
+    id: AdrId,
     title: String,
     #[serde(default)]
     status: Option<Status>,
@@ -273,7 +275,7 @@ struct SupersedeArgs {
 
 #[derive(Deserialize)]
 struct RejectArgs {
-    id: String,
+    id: AdrId,
     reason: String,
 }
 
