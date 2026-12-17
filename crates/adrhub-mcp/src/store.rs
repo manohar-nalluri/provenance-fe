@@ -1179,22 +1179,6 @@ async fn adrs_with_status(
     })
 }
 
-/// The Project's Decision Records with one of `statuses`, tagged with `concept` (compared as
-/// `concept_key`), oldest first.
-pub async fn adrs_by_concept(
-    db: &Db,
-    project_id: ObjectId,
-    concept: &str,
-    statuses: &[Status],
-) -> Result<Vec<AdrDoc>, DbError> {
-    let key = concept_key(concept);
-    let all = adrs_with_status(db, project_id, statuses).await?;
-    Ok(all
-        .into_iter()
-        .filter(|a| a.concepts.iter().any(|c| concept_key(c) == key))
-        .collect())
-}
-
 /// The Project's Decision Records with one of `statuses` whose Affects cover any of `paths`
 /// (repo-relative), each once, oldest first.
 pub async fn adrs_for_files(

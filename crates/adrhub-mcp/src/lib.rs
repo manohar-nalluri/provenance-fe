@@ -16,6 +16,7 @@ mod render;
 pub mod seed_local;
 pub mod rule_check;
 mod server;
+pub(crate) mod search;
 mod store;
 
 use std::{net::SocketAddr, sync::Arc};
@@ -31,6 +32,10 @@ pub use config::{
     default_local_db_path,
 };
 pub use db::{DbError, FileError};
+pub use search::{
+    ContextChoice, DEFAULT_CONTEXT_MODEL, IndexLocation, ModelChoice, SearchSettings,
+    default_claude_program, default_models_dir,
+};
 pub use mongodb::bson::oid::ObjectId;
 pub use reconciliation::{
     AdrBrief, ApplyOutcome, Choice, HubAdrRecord, HubConceptRecord, HubSpecRecord, LocalDb,
@@ -93,7 +98,12 @@ pub async fn start(config: Config, listener: TcpListener) -> Result<RunningServe
         db: db::Db::open(&config.backend).await?,
         git_global_config: config.git_global_config.clone(),
         prepared: Default::default(),
+        search: search::SearchEngine::new(&config.search, &config.backend),
     });
+    // Load the search models now (downloading them the first time), so the first search
+    // need not wait for them.
+    let warming = shared.clone();
+    tokio::spawn(async move { warming.search.warm().await });
     // Ready the Local DB now (renaming an old `glossary`, building indexes); if MongoDB is
     // down, the first tool call tries again.
     let preparing = shared.clone();

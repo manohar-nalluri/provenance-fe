@@ -73,23 +73,36 @@ async fn setup() -> Setup {
 }
 
 #[tokio::test]
-async fn lookup_by_concept_name_returns_the_records_tagged_with_it() {
+async fn lookup_by_concept_ranks_the_tagged_records_first_and_marks_them() {
     let Setup { env, sam } = setup().await;
     let agent = env.connect().await;
     let a = create(&agent, &sam, "a", &["Tax Rounding", "Invoicing"]).await;
-    let _b = create(&agent, &sam, "b", &["Currency"]).await;
+    let b = create(&agent, &sam, "b", &["Currency"]).await;
     let c = create(&agent, &sam, "c", &["Tax Rounding"]).await;
 
     let text = by_concept(&agent, &sam, json!({ "concept": "Tax Rounding" }))
         .await
         .ok();
 
-    assert_eq!(listed_ids(&text), [a.clone(), c.clone()], "{text}");
-    // Each line shows the record's status and title.
-    assert!(
-        text.contains(&format!("- `{a}` · pending · Title of a")),
-        "{text}"
-    );
+    // Semantic: the untagged record about the same thing is found too, after the tagged ones.
+    let ids = listed_ids(&text);
+    let mut first_two = ids[..2].to_vec();
+    first_two.sort();
+    let mut tagged = vec![a.clone(), c.clone()];
+    tagged.sort();
+    assert_eq!((first_two, &ids[2..]), (tagged, &[b.clone()][..]), "{text}");
+    // Each line shows the record's status, title and relevance, and whether it is tagged.
+    let line = |id: &str| {
+        text.lines()
+            .find(|l| l.starts_with(&format!("- `{id}`")))
+            .unwrap_or_else(|| panic!("no line for {id} in {text}"))
+            .to_owned()
+    };
+    assert!(line(&a).starts_with(&format!("- `{a}` · pending · Title of a · relevance ")), "{text}");
+    assert!(line(&a).ends_with(" · tagged"), "{text}");
+    assert!(!line(&b).ends_with(" · tagged"), "{text}");
+    // Under each line, the part of the record that matched.
+    assert!(text.contains("  Problem statement: ") || text.contains("  Decisions taken: "), "{text}");
 }
 
 #[tokio::test]
@@ -107,6 +120,8 @@ async fn an_unknown_concept_is_an_error_naming_the_known_concepts() {
         err.contains("Invoicing") && err.contains("Tax Rounding"),
         "{err}"
     );
+    // Free-text search is the way to look for an idea that is not a Concept.
+    assert!(err.contains("search_adrs"), "{err}");
 }
 
 async fn add_aliases(
@@ -157,7 +172,8 @@ async fn an_alias_finds_the_same_records_ignoring_case_and_spaces() {
     let text = by_concept(&agent, &sam, json!({ "concept": "  rounding MODE " }))
         .await
         .ok();
-    assert_eq!(listed_ids(&text), [a], "{text}");
+    assert_eq!(listed_ids(&text)[0], a, "{text}");
+    assert!(text.starts_with("Decision Records about Tax Rounding in"), "{text}");
 }
 
 #[tokio::test]

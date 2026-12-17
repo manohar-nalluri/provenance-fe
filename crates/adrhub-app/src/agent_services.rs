@@ -248,6 +248,7 @@ mod tests {
             backend: adrhub_mcp::Backend::File(dir.path().join("local.db")),
             port: 0,
             git_global_config: None,
+            search: adrhub_mcp::SearchSettings::for_tests(),
         };
         let services = AgentServices::start_with(dir.path(), config).unwrap();
         assert!(services.runs_server());
@@ -261,6 +262,7 @@ mod tests {
             backend: adrhub_mcp::Backend::File(local_db.clone()),
             port: 0,
             git_global_config: None,
+            search: adrhub_mcp::SearchSettings::for_tests(),
         };
         let services = AgentServices::start_with(dir.path(), config).unwrap();
         assert!(local_db.is_file(), "the Local DB file is created at launch");

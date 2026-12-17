@@ -48,6 +48,8 @@ pub struct Config {
     /// Overrides git's global config file for the git commands the server runs
     /// (`GIT_CONFIG_GLOBAL`). `None` uses the developer's normal git config.
     pub git_global_config: Option<PathBuf>,
+    /// How Semantic Search runs (`search_adrs`, `get_adrs_by_concept`).
+    pub search: crate::search::SearchSettings,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,6 +89,7 @@ impl Config {
             backend,
             port,
             git_global_config: None,
+            search: crate::search::SearchSettings::from_env(),
         })
     }
 }

@@ -72,6 +72,34 @@ pub fn adr_lines(adrs: &[AdrDoc]) -> String {
         .collect()
 }
 
+/// Search results, one `- \`ID\` · status · title · relevance 0.93` line each (plus `· tagged`
+/// for records tagged with `tagged`), the part that matched under it, then any notes.
+pub fn search_results(found: &crate::search::Found, tagged: Option<&str>) -> String {
+    let tagged = tagged.map(crate::store::concept_key);
+    let mut out = String::new();
+    for hit in &found.hits {
+        let a = &hit.adr;
+        let _ = write!(out, "- `{}` · {} · {}", a.adr_id, a.status.as_str(), a.title);
+        if let Some(relevance) = hit.relevance {
+            let _ = write!(out, " · relevance {relevance:.2}");
+        }
+        if tagged
+            .as_ref()
+            .is_some_and(|key| a.concepts.iter().any(|c| crate::store::concept_key(c) == *key))
+        {
+            out.push_str(" · tagged");
+        }
+        out.push('\n');
+        if let Some((label, excerpt)) = hit.matched.as_ref().filter(|(_, e)| !e.is_empty()) {
+            let _ = writeln!(out, "  {label}: {excerpt}");
+        }
+    }
+    for note in &found.notes {
+        let _ = write!(out, "\nNote: {note}\n");
+    }
+    out
+}
+
 /// The history of a Supersede Chain from its latest record (`tip`): an indented outline of
 /// it and every record it Supersedes, directly or not, oldest first (each record is listed
 /// after the records it Supersedes, which are indented one level deeper), with the `asked`

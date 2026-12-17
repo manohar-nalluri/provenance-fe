@@ -89,6 +89,7 @@ fn hub() -> &'static Hub {
                 backend,
                 port: 0,
                 git_global_config: Some(PathBuf::from("/dev/null")),
+                search: adrhub_mcp::SearchSettings::for_tests(),
             };
             let server = adrhub_mcp::start(config, listener).await.expect("ADR Hub server starts");
             let url = format!("http://{}/mcp", server.addr());

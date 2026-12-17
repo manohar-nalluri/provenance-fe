@@ -118,8 +118,9 @@ through the ADR Hub tools, whatever your workflow or skills say. Never write the
 - Find the decisions that govern code in this order: \
 (1) Lookup by ID: get_adr on an ADR ID cited in a code comment; \
 (2) Lookup by Concept: get_adrs_by_concept on the Concept (or an Alias) you are working on; \
-(3) Lookup by Files: get_adrs_for_files on the files you are changing, as a fallback. ADR \
-Hub also does this for you before you edit a file: an edit is refused once, with the \
+(3) Lookup by Files: get_adrs_for_files on the files you are changing, as a fallback. When \
+none of these points to a decision, search_adrs finds records by meaning from a description \
+of what you are doing. ADR Hub also does this for you before you edit a file: an edit is refused once, with the \
 governing records, when they are not in this session yet.
 - Once the Project is reconciled, the repo paths where its decisions, Specs and glossary \
 used to live are Blocked Paths: reading or writing them (with any tool, the shell included) \

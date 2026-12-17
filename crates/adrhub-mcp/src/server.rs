@@ -27,6 +27,7 @@ use crate::{
     PROJECT_HEADER,
     render,
     rule_check::{self, CheckStatus, RuleCheck},
+    search::{self, SearchEngine},
     store::{self, NewAdr, NewSpec, Status},
 };
 
@@ -36,6 +37,8 @@ pub(crate) struct Shared {
     pub git_global_config: Option<PathBuf>,
     /// Set once [`store::prepare`] has readied the Local DB; retried on the next call if it failed.
     pub prepared: tokio::sync::OnceCell<()>,
+    /// Semantic Search over the Local DB's Decision Records.
+    pub search: SearchEngine,
 }
 
 impl Shared {
@@ -224,6 +227,29 @@ pub struct ByConceptArgs {
     /// A Concept name or one of its Aliases (see get_concepts); case and surrounding spaces
     /// are ignored.
     pub concept: String,
+    /// How many records to return, most relevant first: 10 if omitted, at most 25.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Also return Rejected records, e.g. to learn why an approach was turned down.
+    #[serde(default)]
+    pub include_rejected: bool,
+    /// Also return Superseded records, e.g. to see older decisions.
+    #[serde(default)]
+    pub include_superseded: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SearchAdrsArgs {
+    /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
+    /// your client advertises MCP roots.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// What the decisions you are looking for are about, in your own words: a question, the
+    /// change you are about to make, or a few terms. Need not use the records' wording.
+    pub query: String,
+    /// How many records to return, most relevant first: 10 if omitted, at most 25.
+    #[serde(default)]
+    pub limit: Option<u32>,
     /// Also return Rejected records, e.g. to learn why an approach was turned down.
     #[serde(default)]
     pub include_rejected: bool,
@@ -795,8 +821,13 @@ impl AdrHub {
     }
 
     #[tool(
-        description = "Fetch the Decision Records tagged with a Concept, by its name or an Alias. \
-        Use during an interview to align a new decision with earlier ones on the same topic."
+        description = "Find the Decision Records about a Concept, by its name or an Alias, most \
+        relevant first. Semantic: the Concept and its Aliases are searched by meaning (keyword \
+        and embedding retrieval, fused and reranked), so records about the idea are found even \
+        when not tagged with it; records tagged with it are marked and ranked up. Each result \
+        shows its relevance (0 to 1) and the part that matched; low-relevance ones may be \
+        unrelated. Use during an interview to align a new decision with earlier ones on the \
+        same topic."
     )]
     async fn get_adrs_by_concept(
         &self,
@@ -805,6 +836,24 @@ impl AdrHub {
         extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(respond(self.by_concept(args, &Caller::new(peer, &extensions)).await))
+    }
+
+    #[tool(
+        description = "Search the Project's Decision Records by meaning: describe what you are \
+        looking for in your own words (a question, the change you are about to make) and get \
+        the most relevant records first. Hybrid retrieval: keyword (BM25) and embedding \
+        similarity over every part of every record, fused, then reranked by a cross-encoder. \
+        Each result shows its relevance (0 to 1) and the part that matched; low-relevance ones \
+        may be unrelated. Use when no code comment cites an ADR ID and you don't know the \
+        Concept, then get_adr for the ones that matter."
+    )]
+    async fn search_adrs(
+        &self,
+        Parameters(args): Parameters<SearchAdrsArgs>,
+        peer: Peer<RoleServer>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(self.search(args, &Caller::new(peer, &extensions)).await))
     }
 
     #[tool(
@@ -1543,25 +1592,55 @@ impl AdrHub {
         args: ByConceptArgs,
         caller: &Caller,
     ) -> Result<String, ToolError> {
+        let limit = search_limit(args.limit)?;
         let ctx = self.resolve(args.repo_path.as_deref(), caller).await?;
         let project = &ctx.repo.identifier;
-        let concept = self.known_concept(&ctx, &args.concept).await?.concept;
-        let adrs = store::adrs_by_concept(
-            self.db(),
-            ctx.project_id,
-            &concept,
-            &store::result_statuses(args.include_rejected, args.include_superseded),
-        )
-        .await?;
-        if adrs.is_empty() {
+        let known = self.known_concept(&ctx, &args.concept).await?;
+        let concept = known.concept.clone();
+        // The Concept with its Aliases: every name the team uses for the idea.
+        let query = if known.aliases.is_empty() {
+            concept.clone()
+        } else {
+            format!("{concept} (also called {})", known.aliases.join(", "))
+        };
+        let statuses = store::result_statuses(args.include_rejected, args.include_superseded);
+        let request = search::Request {
+            query: &query,
+            tagged: Some(&concept),
+            statuses: &statuses,
+            limit,
+        };
+        let found = self.shared.search.search(self.db(), ctx.project_id, &request).await?;
+        if found.hits.is_empty() {
             return Ok(format!(
-                "No matching Decision Records tagged {concept} in {project}. Pass \
+                "No matching Decision Records about {concept} in {project}. Pass \
                  include_rejected or include_superseded to see Rejected or Superseded ones."
             ));
         }
         Ok(format!(
-            "Decision Records tagged {concept} in {project}:\n\n{}",
-            render::adr_lines(&adrs)
+            "Decision Records about {concept} in {project}, most relevant first (`tagged` marks \
+             records tagged {concept}):\n\n{}",
+            render::search_results(&found, Some(&concept))
+        ))
+    }
+
+    async fn search(&self, args: SearchAdrsArgs, caller: &Caller) -> Result<String, ToolError> {
+        let query = required("query", args.query)?;
+        let limit = search_limit(args.limit)?;
+        let ctx = self.resolve(args.repo_path.as_deref(), caller).await?;
+        let project = &ctx.repo.identifier;
+        let statuses = store::result_statuses(args.include_rejected, args.include_superseded);
+        let request = search::Request { query: &query, tagged: None, statuses: &statuses, limit };
+        let found = self.shared.search.search(self.db(), ctx.project_id, &request).await?;
+        if found.hits.is_empty() {
+            return Ok(format!(
+                "No matching Decision Records in {project}. Pass include_rejected or \
+                 include_superseded to see Rejected or Superseded ones."
+            ));
+        }
+        Ok(format!(
+            "Decision Records in {project} most relevant to \"{query}\", most relevant first:\n\n{}",
+            render::search_results(&found, None)
         ))
     }
 }
@@ -1720,6 +1799,23 @@ impl AdrHub {
 const DEFAULT_LIST_LIMIT: usize = 20;
 /// The most records a list tool shows, whatever `limit` asks for.
 const MAX_LIST_LIMIT: usize = 50;
+
+/// How many records a search tool returns unless `limit` says otherwise.
+const DEFAULT_SEARCH_LIMIT: usize = 10;
+/// The most records a search tool returns: as many as are reranked.
+const MAX_SEARCH_LIMIT: usize = 25;
+
+/// A search tool's `limit`: the default when omitted, capped at the maximum, never zero.
+fn search_limit(limit: Option<u32>) -> Result<usize, ToolError> {
+    match limit {
+        None => Ok(DEFAULT_SEARCH_LIMIT),
+        Some(0) => Err(ToolError::Invalid(format!(
+            "`limit` must be at least 1 (at most {MAX_SEARCH_LIMIT}); omit it for \
+             {DEFAULT_SEARCH_LIMIT}."
+        ))),
+        Some(n) => Ok(usize::try_from(n).map_or(MAX_SEARCH_LIMIT, |n| n.min(MAX_SEARCH_LIMIT))),
+    }
+}
 
 /// A list tool's `limit`: the default when omitted, capped at the maximum, never zero.
 fn list_limit(limit: Option<u32>) -> Result<usize, ToolError> {

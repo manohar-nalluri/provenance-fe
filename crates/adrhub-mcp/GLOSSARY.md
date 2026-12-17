@@ -79,10 +79,25 @@ _Avoid_: version history
 Fetching a **Decision Record** by the **ADR ID** cited in a code comment. Always answers with the latest record in its **Supersede Chain**.
 
 **Lookup by Concept**:
-Fetching the **Decision Records** tagged with a **Concept**, after resolving an **Alias** to it.
+Finding the **Decision Records** about a **Concept**, after resolving an **Alias** to it, by **Semantic Search** on the **Concept** and its **Aliases**; records tagged with it are marked and ranked up.
 
 **Lookup by Files**:
 The fallback: fetching every **Decision Record** whose **Affects** cover the files being changed. Run by the **Enforcement Hooks** before an edit, for the records not already in the **Agent**'s context (ADR 0014).
+
+**Semantic Search**:
+Finding **Decision Records** by meaning rather than exact words: `search_adrs` for a free-text query, and **Lookup by Concept** for a **Concept** and its **Aliases**. Keyword and embedding retrieval over **Sections**, fused, then reranked (ADR 0015).
+_Avoid_: vector search, keyword search
+
+**Section**:
+One searchable part of a **Decision Record** (its problem, decision, alternatives, consequences or **Rules**), indexed under the record's title and **Concepts**.
+_Avoid_: chunk
+
+**Context**:
+One or two sentences, written by a model that read the whole **Decision Record**, placing a **Section** in it; indexed with the **Section**.
+
+**Search Index**:
+The file, beside the **Local DB**, that holds every **Section** for **Semantic Search**. Derived from the **Local DB** and brought up to date on every search; safe to delete.
+_Avoid_: cache, vector DB
 
 **Default Results**:
 The **Pending** and **Accepted** **Decision Records** a lookup returns unless **Rejected** or **Superseded** ones are asked for.

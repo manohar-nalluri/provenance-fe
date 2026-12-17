@@ -65,7 +65,8 @@ pub enum ToolError {
     SpecNotFound { id: String, project: String },
     #[error(
         "No Concept or Alias named `{concept}` in {project}. Known Concepts: {known}. Retry \
-         with one of these (get_concepts also lists their Aliases)."
+         with one of these (get_concepts also lists their Aliases), or use search_adrs to find \
+         records by any words."
     )]
     UnknownConcept {
         concept: String,
@@ -138,6 +139,11 @@ pub enum ToolError {
          Hub is running and its Local DB is reachable."
     )]
     Db(#[from] crate::db::DbError),
+    #[error(
+        "Semantic search failed ({0}). list_adrs (by keyword or Concept) and get_adrs_for_files \
+         still work; ask the developer to check the ADR Hub logs."
+    )]
+    Search(#[from] crate::search::SearchError),
     #[error(
         "The Local DB could not be readied for this version of ADR Hub ({0}), so nothing was \
          written. Reading still works. Ask the developer to check the ADR Hub logs and the \

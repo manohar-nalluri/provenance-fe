@@ -68,7 +68,8 @@ The Project must already exist in the Local DB's `projects` collection. Linking 
 | `get_adr`             | Fetch a record by the ADR ID cited in a code comment (follows Supersedes to the latest) |
 | `get_adr_history`     | See a record's whole Supersede Chain as a tree                     |
 | `get_concepts`        | List the Project's Concepts and their Aliases                      |
-| `get_adrs_by_concept` | Fetch the records tagged with a Concept or Alias                   |
+| `get_adrs_by_concept` | Find the records about a Concept or Alias by meaning (tagged ones marked and ranked up) |
+| `search_adrs`         | Find records by meaning from a free-text question or change description |
 | `get_adrs_for_files`  | Fetch the records whose Affects cover files you are about to change |
 | `list_adrs`           | Get one-line summaries, filtered by keyword, Concept, status or `mine` |
 | `create_adr`          | Record a new decision (Pending) citing its Spec, optionally Superseding older ones |
@@ -140,3 +141,23 @@ cargo test -p adrhub-mcp
 ```
 
 To point the tests at another Mongo, set `TEST_MONGO_URI`.
+
+## Semantic Search
+
+`search_adrs` and `get_adrs_by_concept` use hybrid retrieval (ADR 0015):
+
+1. Every record is split into Sections (problem, decision, alternatives, consequences, Rules), each indexed under its record's title and Concepts in `search-index.db` next to the Local DB. The index is derived and safe to delete.
+2. **Contextual Retrieval:** in the background, `claude -p` writes a one- or two-sentence Context for each Section, placing it in its record; it is indexed with the Section. The first search of a new record uses it without Contexts.
+3. A query is ranked by **BM25** (SQLite FTS5, Porter stemming) and by **embedding similarity** (BGE-small-en-v1.5 via sqlite-vec), fused per record with **Reciprocal Rank Fusion** (k = 60); for a Concept, the records tagged with it are a third ranking.
+4. The top 25 are **reranked** by a cross-encoder (Jina Reranker v1 Turbo), which reads the query with each record and its best Section's Context.
+
+The models run on the CPU through ONNX (fastembed) and are downloaded from Hugging Face on first start, about 210 MB. Settings:
+
+| Variable | Default |
+| --- | --- |
+| `ADRHUB_MODELS_DIR` | `~/Library/Application Support/Provenance/models` |
+| `ADRHUB_SEARCH_INDEX` | `search-index.db` beside the Local DB |
+| `ADRHUB_CONTEXT_MODEL` | `claude-opus-5-5` (`haiku` is faster and cheaper) |
+| `ADRHUB_SEARCH_CONTEXT` | on; `off` indexes without Contexts |
+
+If the models cannot load, search falls back to BM25 alone and says so. `cargo test -p adrhub-mcp -- --ignored` runs the checks against the real models and `claude`.

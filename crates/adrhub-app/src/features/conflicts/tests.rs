@@ -444,6 +444,7 @@ impl RealHub {
                 backend: backend.clone(),
                 port: 0,
                 git_global_config: Some("/dev/null".into()),
+                search: adrhub_mcp::SearchSettings::for_tests(),
             };
             adrhub_mcp::start(config, listener).await.unwrap()
         });

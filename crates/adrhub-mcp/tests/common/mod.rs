@@ -147,6 +147,7 @@ impl TestEnv {
             port: 0,
             // Keep the developer's own ~/.gitconfig (and its user.email) out of the tests.
             git_global_config: Some(PathBuf::from("/dev/null")),
+            search: adrhub_mcp::SearchSettings::for_tests(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

@@ -138,6 +138,7 @@ async fn every_tool_is_the_specs_and_says_when_to_use_it() {
             "list_specs",
             "permission_prompt",
             "record_blocked_paths",
+            "search_adrs",
             "skip_adr_file",
         ]
     );
