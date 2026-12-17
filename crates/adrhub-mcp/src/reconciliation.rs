@@ -31,7 +31,12 @@ pub const PERMISSION_PROMPT_TOOL: &str = "permission_prompt";
 pub enum Outcome {
     /// Imported as a new record in `status`, Superseding the listed records (if any), or
     /// itself Superseded by a record already in ADR Hub.
-    Imported { adr_id: String, status: String, supersedes: Vec<String>, superseded_by: Option<String> },
+    Imported {
+        adr_id: String,
+        status: String,
+        supersedes: Vec<String>,
+        superseded_by: Option<String>,
+    },
     /// Left out of the Local DB; the file stays in the repo.
     NotImported,
 }
@@ -51,11 +56,17 @@ pub struct LogEntry {
 }
 
 pub(crate) async fn record(db: &Database, entry: &LogEntry) -> Result<(), mongodb::error::Error> {
-    db.collection::<LogEntry>(RECONCILIATION_LOG).insert_one(entry).await.map(|_| ())
+    db.collection::<LogEntry>(RECONCILIATION_LOG)
+        .insert_one(entry)
+        .await
+        .map(|_| ())
 }
 
 /// A Task's change log, oldest first.
-pub(crate) async fn entries(db: &Database, task: &str) -> Result<Vec<LogEntry>, mongodb::error::Error> {
+pub(crate) async fn entries(
+    db: &Database,
+    task: &str,
+) -> Result<Vec<LogEntry>, mongodb::error::Error> {
     db.collection::<LogEntry>(RECONCILIATION_LOG)
         .find(doc! { "task": task })
         .sort(doc! { "at": 1, "_id": 1 })
@@ -94,7 +105,10 @@ impl LocalDb {
     /// Connects lazily, like the server: nothing is contacted until the first call.
     pub async fn connect(mongo_uri: &str, mongo_db: &str) -> Result<Self, mongodb::error::Error> {
         let client = mongodb::Client::with_uri_str(mongo_uri).await?;
-        Ok(Self { db: client.database(mongo_db), git_global_config: None })
+        Ok(Self {
+            db: client.database(mongo_db),
+            git_global_config: None,
+        })
     }
 
     /// Read git settings from `path` instead of the User's global git config (for tests).

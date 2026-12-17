@@ -66,6 +66,8 @@ async fn setup() -> Setup {
     let mut env = TestEnv::new().await;
     env.link_project(PROJECT).await;
     let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    env.create_concepts(&sam, &["Widgets", "Tax Rounding", "Currency"])
+        .await;
     Setup { env, sam }
 }
 
@@ -309,6 +311,7 @@ async fn mine_lists_only_the_callers_records() {
     env.link_project(PROJECT).await;
     let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
     let kim = env.repo(Some(ORIGIN), Some("kim@example.com"));
+    env.create_concepts(&sam, &["Widgets"]).await;
     let agent = env.connect().await;
     let sams = create(&agent, &sam, "a", json!({})).await;
     let kims = create(&agent, &kim, "b", json!({})).await;

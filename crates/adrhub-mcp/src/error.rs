@@ -68,11 +68,33 @@ pub enum ToolError {
         known: String,
     },
     #[error(
+        "Not a Concept or Alias in this Project: {unknown}, so nothing was created. {close} Tag \
+         the record with an existing Concept or one of its Aliases (get_concepts lists them), \
+         or, if it really is a new idea, add it first with create_concept and retry."
+    )]
+    UnknownTags { unknown: String, close: String },
+    #[error(
         "`{alias}` already names the Concept `{owner}`, so no Aliases were added. One name can \
          mean only one Concept: tag records with `{owner}` if that is what you mean, or choose \
          a different Alias."
     )]
     AliasTaken { alias: String, owner: String },
+    #[error(
+        "`{name}` is already the Concept `{owner}`, so nothing was created. Tag records with \
+         `{owner}`; if teammates call it something else, use add_aliases on `{owner}`."
+    )]
+    ConceptExists { name: String, owner: String },
+    #[error(
+        "`{name}` already names the Concept `{owner}`, so nothing was created. One name can \
+         mean only one Concept: tag records with `{owner}` if that is what you mean, or choose \
+         a different name."
+    )]
+    NameTaken { name: String, owner: String },
+    #[error(
+        "`{concept}` would have more than {max} Aliases, so none were added. Add only the \
+         names teammates really use."
+    )]
+    TooManyAliases { concept: String, max: usize },
     #[error(
         "Decision Record `{0}` in `supersedes` was not found in this Project, so nothing was \
          created. Check the ADR ID (get_adr or list_adrs) and try again."
@@ -105,6 +127,12 @@ pub enum ToolError {
          (or its MongoDB) is running."
     )]
     Db(#[from] mongodb::error::Error),
+    #[error(
+        "The Local DB could not be readied for this version of ADR Hub ({0}), so nothing was \
+         written. Reading still works. Ask the developer to check the ADR Hub logs and MongoDB \
+         permissions, then try again."
+    )]
+    NotPrepared(mongodb::error::Error),
 }
 
 /// Turns a tool's outcome into what the Agent receives.
@@ -126,6 +154,25 @@ impl From<crate::store::CreateError> for ToolError {
             }
             crate::store::CreateError::SpecMissing(id) => ToolError::CitedSpecMissing(id),
             crate::store::CreateError::ReplacerMissing(id) => ToolError::ReplacerMissing(id),
+            crate::store::CreateError::UnknownConcepts { unknown, close } => {
+                ToolError::UnknownTags {
+                    unknown: backticked(&unknown),
+                    close: if close.is_empty() {
+                        "No existing Concept is close.".to_owned()
+                    } else {
+                        format!("Closest existing Concepts: {}.", backticked(&close))
+                    },
+                }
+            }
         }
     }
+}
+
+/// `names` as "`A`, `B`".
+fn backticked(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|n| format!("`{n}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }

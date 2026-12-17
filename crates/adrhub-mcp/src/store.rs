@@ -1,5 +1,4 @@
-//! Local DB access. Collections and fields follow the hub's schema (provenance-be); `glossary`
-//! uses the shape proposed to the backend developer.
+//! Local DB access. Collections and fields follow the hub's schema (provenance-be).
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -9,16 +8,24 @@ use std::{
 use futures_util::TryStreamExt;
 use mongodb::{
     ClientSession, Database, IndexModel,
-    bson::{DateTime, Document, doc, oid::ObjectId},
+    bson::{Bson, DateTime, Document, doc, oid::ObjectId},
     error::{ErrorKind, TRANSIENT_TRANSACTION_ERROR, WriteFailure},
-    options::{Collation, CollationStrength, IndexOptions},
+    options::IndexOptions,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::ids;
 
 pub const PROJECTS: &str = "projects";
-pub const GLOSSARY: &str = "glossary";
+/// The Concept Glossary (hub name).
+pub const CONCEPTS: &str = "concepts";
+/// Where earlier versions kept the Concept Glossary; renamed to [`CONCEPTS`] by [`prepare`].
+const LEGACY_GLOSSARY: &str = "glossary";
+
+/// Longest Concept name or Alias, in characters after normalization (the hub's limit).
+pub const MAX_CONCEPT_CHARS: usize = 100;
+/// Most Aliases one Concept may have (the hub's limit).
+pub const MAX_ALIASES: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectDoc {
@@ -27,16 +34,75 @@ pub struct ProjectDoc {
     pub identifier: String,
 }
 
-/// One Concept of a Project and its Aliases.
+/// One Concept of a Project and its Aliases, as stored in `concepts`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConceptDoc {
     pub project_id: ObjectId,
     pub concept: String,
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// `concept_key` of the name, then of every Alias. The unique (`project_id`, `keys`) index
+    /// makes names and Aliases one namespace per Project: no key may appear in two Concepts.
+    #[serde(default)]
+    pub keys: Vec<String>,
     pub created_by: String,
+    /// Who last added Aliases (the creator until then).
+    #[serde(default)]
+    pub updated_by: String,
     pub created_at: DateTime,
     pub updated_at: DateTime,
+    /// When the hub accepted this Concept as it is now; empty (null, or missing on records
+    /// written before the field) until then. The MCP server only ever empties it; the sync
+    /// loop sets it. Specs and Decision Records carry the same marker.
+    #[serde(default)]
+    pub pushed_at: Option<DateTime>,
+}
+
+impl ConceptDoc {
+    /// A new Concept named `name` (tidied) with `aliases` (tidied), created by `email` now and
+    /// not yet pushed to the hub.
+    pub fn new(project_id: ObjectId, email: &str, name: &str, aliases: &[String]) -> Self {
+        let concept = tidy_concept(name);
+        // Aliases that repeat the name or each other (ignoring case and spacing) are dropped.
+        let mut seen = vec![concept_key(&concept)];
+        let aliases: Vec<String> = aliases
+            .iter()
+            .map(|a| tidy_concept(a))
+            .filter(|a| {
+                let key = concept_key(a);
+                !seen.contains(&key) && {
+                    seen.push(key);
+                    true
+                }
+            })
+            .collect();
+        let now = DateTime::now();
+        ConceptDoc {
+            project_id,
+            keys: concept_keys(&concept, &aliases),
+            concept,
+            aliases,
+            created_by: email.to_owned(),
+            updated_by: email.to_owned(),
+            created_at: now,
+            updated_at: now,
+            pushed_at: None,
+        }
+    }
+}
+
+/// The `keys` of a Concept: `concept_key` of its name, then of each Alias, without repeats.
+fn concept_keys<S: AsRef<str>>(name: &str, aliases: &[S]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::with_capacity(aliases.len() + 1);
+    for key in std::iter::once(name)
+        .chain(aliases.iter().map(AsRef::as_ref))
+        .map(concept_key)
+    {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
 }
 
 pub async fn find_project(
@@ -54,7 +120,7 @@ pub async fn concepts(
     project_id: ObjectId,
 ) -> Result<Vec<ConceptDoc>, mongodb::error::Error> {
     let mut concepts: Vec<ConceptDoc> = db
-        .collection::<ConceptDoc>(GLOSSARY)
+        .collection::<ConceptDoc>(CONCEPTS)
         .find(doc! { "project_id": project_id })
         .await?
         .try_collect()
@@ -123,13 +189,25 @@ pub struct AdrDoc {
     pub updated_by: String,
     pub created_at: DateTime,
     pub updated_at: DateTime,
+    /// When the hub accepted this record; see [`ConceptDoc::pushed_at`].
+    #[serde(default)]
+    pub pushed_at: Option<DateTime>,
 }
 
 /// Creates the indexes the server relies on. Idempotent. An index the backend already made
 /// with other options is left as it is.
-pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
+async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
     let unique = || IndexOptions::builder().unique(true);
+    // What the sync loop has yet to push: `pushed_at` null or missing, per Project.
+    let unsent = || {
+        IndexModel::builder()
+            .keys(doc! { "project_id": 1, "pushed_at": 1 })
+            .build()
+    };
     let indexes = [
+        (SPECS, unsent()),
+        (CONCEPTS, unsent()),
+        (ADRS, unsent()),
         (
             ADRS,
             IndexModel::builder()
@@ -145,19 +223,10 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> 
                 .build(),
         ),
         (
-            GLOSSARY,
+            CONCEPTS,
             IndexModel::builder()
-                .keys(doc! { "project_id": 1, "concept": 1 })
-                .options(
-                    unique()
-                        .collation(
-                            Collation::builder()
-                                .locale("en")
-                                .strength(CollationStrength::Secondary)
-                                .build(),
-                        )
-                        .build(),
-                )
+                .keys(doc! { "project_id": 1, "keys": 1 })
+                .options(unique().build())
                 .build(),
         ),
     ];
@@ -171,8 +240,283 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> 
             Err(e) if matches!(command_code(&e), Some(85 | 86)) => {
                 tracing::warn!("keeping the existing index on {collection}: {e}");
             }
+            Err(e) if collection == CONCEPTS && command_code(&e) == Some(11000) => {
+                warn_colliding_concepts(db).await?;
+            }
             Err(e) => return Err(e),
         }
+    }
+    Ok(())
+}
+
+/// Readies the Local DB for this version: renames an old `glossary` to `concepts` (or, if
+/// both exist, merges it in), backfills `keys` (and `updated_by`) on Concepts written before
+/// them, creates the indexes, then drops
+/// the old case-insensitive index on the Concept name once the unique `keys` index replaces
+/// it. Idempotent; run once at startup. Concepts that already collide are reported, not
+/// fixed, and the server keeps running.
+pub async fn prepare(db: &Database) -> Result<(), mongodb::error::Error> {
+    rename_legacy_glossary(db).await?;
+    backfill_concept_keys(db).await?;
+    merge_legacy_glossary(db).await?;
+    ensure_indexes(db).await?;
+    drop_concept_name_index(db).await
+}
+
+async fn rename_legacy_glossary(db: &Database) -> Result<(), mongodb::error::Error> {
+    let names = db
+        .list_collection_names()
+        .filter(doc! { "name": { "$in": [LEGACY_GLOSSARY, CONCEPTS] } })
+        .await?;
+    if !names.iter().any(|n| n == LEGACY_GLOSSARY) || names.iter().any(|n| n == CONCEPTS) {
+        return Ok(());
+    }
+    let rename = doc! {
+        "renameCollection": format!("{}.{LEGACY_GLOSSARY}", db.name()),
+        "to": format!("{}.{CONCEPTS}", db.name()),
+    };
+    match db.client().database("admin").run_command(rename).await {
+        Ok(_) => {
+            tracing::info!("renamed the `{LEGACY_GLOSSARY}` collection to `{CONCEPTS}`");
+            Ok(())
+        }
+        // Another server renamed it first (26: source gone, 48: target exists).
+        Err(e) if matches!(command_code(&e), Some(26 | 48)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+async fn backfill_concept_keys(db: &Database) -> Result<(), mongodb::error::Error> {
+    let concepts = db.collection::<Document>(CONCEPTS);
+    let old: Vec<Document> = concepts
+        .find(doc! { "keys": { "$exists": false } })
+        .await?
+        .try_collect()
+        .await?;
+    for concept in old {
+        let (Ok(id), Ok(name)) = (concept.get_object_id("_id"), concept.get_str("concept")) else {
+            tracing::warn!("skipping a Concept without an _id or name: {concept}");
+            continue;
+        };
+        let aliases: Vec<&str> = concept
+            .get_array("aliases")
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        let mut set = doc! { "keys": concept_keys(name, &aliases) };
+        if !concept.contains_key("updated_by")
+            && let Ok(creator) = concept.get_str("created_by")
+        {
+            set.insert("updated_by", creator);
+        }
+        concepts
+            .update_one(doc! { "_id": id }, doc! { "$set": set })
+            .await?;
+    }
+    Ok(())
+}
+
+/// Merges an old `glossary` left beside `concepts` (an older server wrote to it after the
+/// rename, or the rename raced) into `concepts`, then drops it. A glossary Concept whose name
+/// matches a Concept's (as [`concept_key`]) adds its Aliases to it; any other becomes a new
+/// Concept. A name or Alias another Concept already has is skipped with a warning, so one name
+/// still means one Concept. Idempotent: re-merging adds nothing, and the drop ends it.
+async fn merge_legacy_glossary(db: &Database) -> Result<(), mongodb::error::Error> {
+    let names = db
+        .list_collection_names()
+        .filter(doc! { "name": LEGACY_GLOSSARY })
+        .await?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    let glossary = db.collection::<Document>(LEGACY_GLOSSARY);
+    let concepts = db.collection::<Document>(CONCEPTS);
+    let old: Vec<Document> = glossary.find(doc! {}).await?.try_collect().await?;
+    for entry in old {
+        let (Ok(project_id), Ok(name)) =
+            (entry.get_object_id("project_id"), entry.get_str("concept"))
+        else {
+            tracing::warn!(
+                "not merging a `{LEGACY_GLOSSARY}` Concept without a Project or name: {entry}"
+            );
+            continue;
+        };
+        let name = tidy_concept(name);
+        let aliases: Vec<String> = entry
+            .get_array("aliases")
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(tidy_concept)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let known: Vec<Document> = concepts
+            .find(doc! { "project_id": project_id })
+            .await?
+            .try_collect()
+            .await?;
+        let keys_of = |c: &Document| -> Vec<String> {
+            c.get_array("keys")
+                .map(|k| {
+                    k.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let owner_of = |key: &str| {
+            known
+                .iter()
+                .find(|c| keys_of(c).iter().any(|k| k == key))
+                .and_then(|c| c.get_str("concept").ok())
+        };
+        let target = known.iter().find(|c| {
+            c.get_str("concept")
+                .is_ok_and(|n| concept_key(n) == concept_key(&name))
+        });
+        if target.is_none()
+            && let Some(owner) = owner_of(&concept_key(&name))
+        {
+            tracing::warn!(
+                "not merging the old Concept `{name}`: it is already an Alias of `{owner}`"
+            );
+            continue;
+        }
+        // The Aliases to add: not already this Concept's, and not another Concept's.
+        let mut have: Vec<String> = target.map(keys_of).unwrap_or_default();
+        have.push(concept_key(&name));
+        let mut add = Vec::new();
+        for alias in aliases {
+            let key = concept_key(&alias);
+            if have.contains(&key) {
+                continue;
+            }
+            if let Some(owner) = owner_of(&key) {
+                tracing::warn!(
+                    "not merging the Alias `{alias}` of the old Concept `{name}`: it already \
+                     names `{owner}`"
+                );
+                continue;
+            }
+            have.push(key);
+            add.push(alias);
+        }
+        let written = match target {
+            Some(target) => {
+                if add.is_empty() {
+                    continue;
+                }
+                let keys: Vec<String> = add.iter().map(|a| concept_key(a)).collect();
+                let id = target.get("_id").cloned().unwrap_or(Bson::Null);
+                concepts
+                    .update_one(
+                        doc! { "_id": id },
+                        doc! {
+                            "$push": { "aliases": { "$each": &add } },
+                            "$addToSet": { "keys": { "$each": keys } },
+                            "$set": { "updated_at": DateTime::now(), "pushed_at": Bson::Null },
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+            }
+            None => {
+                let mut merged = entry.clone();
+                merged.remove("_id");
+                if !merged.contains_key("updated_by")
+                    && let Ok(creator) = entry.get_str("created_by")
+                {
+                    merged.insert("updated_by", creator);
+                }
+                merged.insert("keys", concept_keys(&name, &add));
+                merged.insert("concept", name.as_str());
+                merged.insert("aliases", add);
+                concepts.insert_one(merged).await.map(|_| ())
+            }
+        };
+        match written {
+            Ok(()) => {}
+            // Another server merged the same names first.
+            Err(e) if command_code(&e) == Some(11000) => {
+                tracing::warn!("not merging the old Concept `{name}`: {e}");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    glossary.drop().await?;
+    tracing::info!("merged the `{LEGACY_GLOSSARY}` collection into `{CONCEPTS}`");
+    Ok(())
+}
+
+/// Drops the old case-insensitive unique index on (`project_id`, `concept`) that guarded
+/// Concept names before `keys`, but only once the unique (`project_id`, `keys`) index is built:
+/// until then (old Concepts collide) the old index is the only guard left. An index on the
+/// same fields without the old collation is not ours to drop.
+async fn drop_concept_name_index(db: &Database) -> Result<(), mongodb::error::Error> {
+    let concepts = db.collection::<Document>(CONCEPTS);
+    let indexes: Vec<IndexModel> = match concepts.list_indexes().await {
+        Ok(cursor) => cursor.try_collect().await?,
+        // No collection yet, so no index.
+        Err(e) if command_code(&e) == Some(26) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let keys_built = indexes.iter().any(|i| {
+        i.keys == doc! { "project_id": 1, "keys": 1 }
+            && i.options.as_ref().and_then(|o| o.unique) == Some(true)
+    });
+    if !keys_built {
+        return Ok(());
+    }
+    for index in indexes {
+        if index.keys == doc! { "project_id": 1, "concept": 1 }
+            && let Some(options) = index.options
+            && options.collation.is_some()
+            && let Some(name) = options.name
+        {
+            concepts.drop_index(name).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Logs each name or Alias that more than one Concept of a Project claims, which keeps the
+/// unique `keys` index from being built. They are left for the developer to clean up.
+async fn warn_colliding_concepts(db: &Database) -> Result<(), mongodb::error::Error> {
+    let pipeline = [
+        doc! { "$unwind": "$keys" },
+        doc! { "$group": {
+            "_id": { "project_id": "$project_id", "key": "$keys" },
+            "concepts": { "$addToSet": "$concept" },
+        } },
+        doc! { "$match": { "concepts.1": { "$exists": true } } },
+    ];
+    let clashes: Vec<Document> = db
+        .collection::<Document>(CONCEPTS)
+        .aggregate(pipeline)
+        .await?
+        .try_collect()
+        .await?;
+    for clash in &clashes {
+        let key = clash
+            .get_document("_id")
+            .ok()
+            .and_then(|id| id.get_str("key").ok())
+            .unwrap_or_default();
+        let concepts = clash
+            .get_array("concepts")
+            .map(|c| {
+                c.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join("`, `")
+            })
+            .unwrap_or_default();
+        tracing::warn!(
+            "the name or Alias `{key}` belongs to more than one Concept (`{concepts}`); \
+             one name must mean one Concept, so rename or merge them. Until then the Local DB \
+             cannot stop new collisions."
+        );
     }
     Ok(())
 }
@@ -353,6 +697,13 @@ pub enum CreateError {
     /// The record named in an import's `superseded_by` does not exist in the Project.
     #[error("{0} not found")]
     ReplacerMissing(String),
+    /// Tags that are neither a Concept nor an Alias (create_adr only), with up to
+    /// [`MAX_CLOSE_MATCHES`] existing Concepts close to them.
+    #[error("unknown concepts {unknown:?}")]
+    UnknownConcepts {
+        unknown: Vec<String>,
+        close: Vec<String>,
+    },
 }
 
 impl From<TxError> for CreateError {
@@ -363,6 +714,9 @@ impl From<TxError> for CreateError {
             TxError::TargetSuperseded { id, by } => CreateError::TargetSuperseded { id, by },
             TxError::SpecMissing(id) => CreateError::SpecMissing(id),
             TxError::ReplacerMissing(id) => CreateError::ReplacerMissing(id),
+            TxError::UnknownConcepts { unknown, close } => {
+                CreateError::UnknownConcepts { unknown, close }
+            }
         }
     }
 }
@@ -372,9 +726,16 @@ impl From<TxError> for CreateError {
 enum TxError {
     Db(mongodb::error::Error),
     TargetMissing(String),
-    TargetSuperseded { id: String, by: String },
+    TargetSuperseded {
+        id: String,
+        by: String,
+    },
     SpecMissing(String),
     ReplacerMissing(String),
+    UnknownConcepts {
+        unknown: Vec<String>,
+        close: Vec<String>,
+    },
 }
 
 impl From<mongodb::error::Error> for TxError {
@@ -387,8 +748,9 @@ impl From<mongodb::error::Error> for TxError {
 const CREATE_ATTEMPTS: u32 = 10;
 
 /// Mints the next ADR ID for `email` and inserts the record as Pending, Superseding its
-/// targets and adding any new Concepts to the glossary, all in one transaction (ADR 0003): any
-/// failure leaves the Local DB unchanged. A transaction that collides with a concurrent create
+/// targets, all in one transaction (ADR 0003): any failure leaves the Local DB unchanged. Every
+/// tag must already be a Concept or an Alias (MCP ADR 0007); otherwise the create is refused as
+/// [`CreateError::UnknownConcepts`]. A transaction that collides with a concurrent create
 /// (same ADR ID, Concept or target) is retried with a recomputed ID.
 pub async fn create_adr(
     db: &Database,
@@ -410,7 +772,8 @@ pub struct Import {
 }
 
 /// Creates a record from one of the repo's ADR files during reconciliation, like
-/// [`create_adr`] but in its recorded status. When `superseded_by` names a record, the new one
+/// [`create_adr`] but in its recorded status, and adding unknown tags as new Concepts (the
+/// Initial Upload exemption of MCP ADR 0007). When `superseded_by` names a record, the new one
 /// is created Superseded by it and that record lists it in `supersedes`, so the Supersede
 /// Chain links both ways (the reconciliation exception to ADR 0004: only that link is added).
 pub async fn import_adr(
@@ -516,7 +879,15 @@ async fn insert_adr(
         .unwrap_or(0)
         + 1;
 
-    let concepts = ensure_concepts(db, session, project_id, email, &new.concepts).await?;
+    let concepts = resolve_concepts(
+        db,
+        session,
+        project_id,
+        email,
+        &new.concepts,
+        import.is_some(),
+    )
+    .await?;
     let now = DateTime::now();
     let adr = AdrDoc {
         project_id,
@@ -541,6 +912,7 @@ async fn insert_adr(
         updated_by: email.to_owned(),
         created_at: now,
         updated_at: now,
+        pushed_at: None,
     };
     adrs.insert_one(&adr).session(&mut *session).await?;
 
@@ -594,6 +966,9 @@ pub struct SpecDoc {
     pub created_by: String,
     pub created_at: DateTime,
     pub updated_at: DateTime,
+    /// When the hub accepted this Spec; see [`ConceptDoc::pushed_at`].
+    #[serde(default)]
+    pub pushed_at: Option<DateTime>,
 }
 
 /// A Spec to create, already validated.
@@ -676,6 +1051,7 @@ pub async fn create_spec(
             created_by: email.to_owned(),
             created_at: now,
             updated_at: now,
+            pushed_at: None,
         };
         match specs.insert_one(&spec).await {
             Ok(_) => return Ok(spec),
@@ -773,16 +1149,18 @@ fn build_tree(
 }
 
 /// Resolves each requested name to the glossary's Concept (by name, then by Alias, ignoring
-/// case and spacing) and adds the ones that don't exist. Returns the glossary's names, deduplicated.
-async fn ensure_concepts(
+/// case and spacing). Unknown names are added as new Concepts when `add_unknown` (imports), and
+/// refused as [`TxError::UnknownConcepts`] otherwise. Returns the glossary's names, deduplicated.
+async fn resolve_concepts(
     db: &Database,
     session: &mut ClientSession,
     project_id: ObjectId,
     email: &str,
     requested: &[String],
+    add_unknown: bool,
 ) -> Result<Vec<String>, TxError> {
-    let glossary = db.collection::<ConceptDoc>(GLOSSARY);
-    let mut known: Vec<ConceptDoc> = glossary
+    let collection = db.collection::<ConceptDoc>(CONCEPTS);
+    let mut known: Vec<ConceptDoc> = collection
         .find(doc! { "project_id": project_id })
         .session(&mut *session)
         .await?
@@ -790,21 +1168,32 @@ async fn ensure_concepts(
         .try_collect()
         .await?;
 
+    if !add_unknown {
+        let mut unknown: Vec<String> = Vec::new();
+        for name in requested {
+            let name = tidy_concept(name);
+            if find_concept(&known, &name).is_none()
+                && !unknown.iter().any(|u| concept_key(u) == concept_key(&name))
+            {
+                unknown.push(name);
+            }
+        }
+        if !unknown.is_empty() {
+            let close = close_matches(&known, &unknown);
+            return Err(TxError::UnknownConcepts { unknown, close });
+        }
+    }
+
     let mut resolved: Vec<String> = Vec::new();
     for name in requested {
         let canonical = match find_concept(&known, name) {
             Some(c) => c.concept.clone(),
             None => {
-                let now = DateTime::now();
-                let concept = ConceptDoc {
-                    project_id,
-                    concept: tidy_concept(name),
-                    aliases: Vec::new(),
-                    created_by: email.to_owned(),
-                    created_at: now,
-                    updated_at: now,
-                };
-                glossary.insert_one(&concept).session(&mut *session).await?;
+                let concept = ConceptDoc::new(project_id, email, name, &[]);
+                collection
+                    .insert_one(&concept)
+                    .session(&mut *session)
+                    .await?;
                 let name = concept.concept.clone();
                 known.push(concept);
                 name
@@ -817,24 +1206,163 @@ async fn ensure_concepts(
     Ok(resolved)
 }
 
-/// Appends `aliases` (tidied) to the Concept named exactly `concept`.
+/// Why Aliases or a Concept could not be written.
+#[derive(Debug, thiserror::Error)]
+pub enum ConceptError {
+    #[error(transparent)]
+    Db(#[from] mongodb::error::Error),
+    /// `name` (as given) is already the name or an Alias of the Concept `owner`.
+    #[error("{name} already names {}", owner.concept)]
+    Taken {
+        name: String,
+        owner: Box<ConceptDoc>,
+    },
+    /// The Concept would have more than [`MAX_ALIASES`] Aliases.
+    #[error("more than {MAX_ALIASES} aliases")]
+    TooManyAliases,
+    /// The requested name is already the name of the Concept `owner`.
+    #[error("{name} is already the Concept {}", owner.concept)]
+    Exists {
+        name: String,
+        owner: Box<ConceptDoc>,
+    },
+}
+
+/// Inserts a new Concept named `name` with `aliases`, created by `email`, and returns it. All
+/// or nothing: refused as [`ConceptError::Exists`] if `name` is already a Concept's name, or as
+/// [`ConceptError::Taken`] if it or an Alias is already another Concept's name or Alias.
+pub async fn create_concept(
+    db: &Database,
+    project_id: ObjectId,
+    email: &str,
+    name: &str,
+    aliases: &[String],
+) -> Result<ConceptDoc, ConceptError> {
+    let concept = ConceptDoc::new(project_id, email, name, aliases);
+    if concept.aliases.len() > MAX_ALIASES {
+        return Err(ConceptError::TooManyAliases);
+    }
+    let names: Vec<String> = std::iter::once(&concept.concept)
+        .chain(&concept.aliases)
+        .cloned()
+        .collect();
+    // Checked first as well, so a Project whose old Concepts kept the unique index from
+    // being built still refuses; the index alone settles concurrent writers.
+    if let Some(taken) = clash(db, project_id, &names, None).await? {
+        return Err(as_exists(taken, &concept.concept));
+    }
+    match db
+        .collection::<ConceptDoc>(CONCEPTS)
+        .insert_one(&concept)
+        .await
+    {
+        Ok(_) => Ok(concept),
+        Err(e) if command_code(&e) == Some(11000) => {
+            match clash(db, project_id, &names, None).await? {
+                Some(taken) => Err(as_exists(taken, &concept.concept)),
+                None => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A clash on the requested name `name` with another Concept's own name is
+/// [`ConceptError::Exists`]; any other clash stays as it is.
+fn as_exists(err: ConceptError, name: &str) -> ConceptError {
+    match err {
+        ConceptError::Taken { name: taken, owner }
+            if taken == name && concept_key(&owner.concept) == concept_key(name) =>
+        {
+            ConceptError::Exists { name: taken, owner }
+        }
+        other => other,
+    }
+}
+
+/// Appends `aliases` (tidied, none of them already the Concept's) to the Concept named exactly
+/// `concept`, recording `email` as its last updater and marking the Concept unsent (empty
+/// `pushed_at`). All or nothing: refused as [`ConceptError::Taken`] if another Concept has any
+/// of these names.
 pub async fn add_aliases(
     db: &Database,
     project_id: ObjectId,
     concept: &str,
     aliases: &[String],
-) -> Result<(), mongodb::error::Error> {
+    email: &str,
+) -> Result<(), ConceptError> {
     let aliases: Vec<String> = aliases.iter().map(|a| tidy_concept(a)).collect();
-    db.collection::<ConceptDoc>(GLOSSARY)
+    let keys: Vec<String> = aliases.iter().map(|a| concept_key(a)).collect();
+    // Room for the batch: the Alias at index MAX_ALIASES - n must not exist yet.
+    let Some(room) = MAX_ALIASES.checked_sub(aliases.len()) else {
+        return Err(ConceptError::TooManyAliases);
+    };
+    // Checked first as well, so a Project whose old Concepts kept the unique index from
+    // being built still refuses; the index alone settles concurrent writers.
+    if let Some(taken) = clash(db, project_id, &aliases, Some(concept)).await? {
+        return Err(taken);
+    }
+    let result = db
+        .collection::<ConceptDoc>(CONCEPTS)
         .update_one(
-            doc! { "project_id": project_id, "concept": concept },
             doc! {
-                "$push": { "aliases": { "$each": aliases } },
-                "$set": { "updated_at": DateTime::now() },
+                "project_id": project_id,
+                "concept": concept,
+                format!("aliases.{room}"): { "$exists": false },
+            },
+            doc! {
+                "$push": { "aliases": { "$each": &aliases } },
+                "$addToSet": { "keys": { "$each": &keys } },
+                // New Aliases are news to the hub: the sync loop must push the Concept again.
+                "$set": {
+                    "updated_by": email,
+                    "updated_at": DateTime::now(),
+                    "pushed_at": Bson::Null,
+                },
             },
         )
+        .await;
+    match result {
+        Ok(r) if r.matched_count == 0 => Err(ConceptError::TooManyAliases),
+        Ok(_) => Ok(()),
+        Err(e) if command_code(&e) == Some(11000) => {
+            match clash(db, project_id, &aliases, Some(concept)).await? {
+                Some(taken) => Err(taken),
+                None => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The first of `names` that a Concept other than `except` already has as its name or an
+/// Alias, as [`ConceptError::Taken`]. Used to explain a duplicate-key error on `keys`.
+pub async fn clash(
+    db: &Database,
+    project_id: ObjectId,
+    names: &[String],
+    except: Option<&str>,
+) -> Result<Option<ConceptError>, mongodb::error::Error> {
+    let keys: Vec<String> = names.iter().map(|n| concept_key(n)).collect();
+    let mut filter = doc! { "project_id": project_id, "keys": { "$in": &keys } };
+    if let Some(except) = except {
+        filter.insert("concept", doc! { "$ne": except });
+    }
+    let owners: Vec<ConceptDoc> = db
+        .collection::<ConceptDoc>(CONCEPTS)
+        .find(filter)
+        .await?
+        .try_collect()
         .await?;
-    Ok(())
+    Ok(names.iter().zip(&keys).find_map(|(name, key)| {
+        owners
+            .iter()
+            .find(|o| o.keys.contains(key))
+            .map(|owner| ConceptError::Taken {
+                name: name.clone(),
+                owner: Box::new(owner.clone()),
+            })
+    }))
 }
 
 /// The Concept `name` refers to: a Concept name first, then an Alias, compared as `concept_key`.
@@ -848,6 +1376,63 @@ pub fn find_concept<'a>(known: &'a [ConceptDoc], name: &str) -> Option<&'a Conce
                 .iter()
                 .find(|c| c.aliases.iter().any(|a| concept_key(a) == key))
         })
+}
+
+/// How many close matches an unknown-Concept refusal names.
+pub const MAX_CLOSE_MATCHES: usize = 5;
+
+/// Up to [`MAX_CLOSE_MATCHES`] Concepts in `known` whose name or an Alias is close to one of
+/// `unknown`, closest first: one contains the other, or they are a few edits apart, compared
+/// as [`concept_key`] with `-` and `_` read as spaces.
+fn close_matches(known: &[ConceptDoc], unknown: &[String]) -> Vec<String> {
+    let loose = |s: &str| concept_key(&s.replace(['-', '_'], " "));
+    let wanted: Vec<String> = unknown.iter().map(|u| loose(u)).collect();
+    let mut scored: Vec<(usize, &str)> = known
+        .iter()
+        .filter_map(|c| {
+            std::iter::once(&c.concept)
+                .chain(&c.aliases)
+                .flat_map(|name| {
+                    let name = loose(name);
+                    wanted.iter().filter_map(move |w| similarity(w, &name))
+                })
+                .min()
+                .map(|score| (score, c.concept.as_str()))
+        })
+        .collect();
+    scored.sort();
+    scored
+        .into_iter()
+        .take(MAX_CLOSE_MATCHES)
+        .map(|(_, name)| name.to_owned())
+        .collect()
+}
+
+/// How far apart two loose keys are (lower is closer), or `None` if they are not alike: one
+/// contains the other, or they are at most a third of the shorter one's length in edits apart.
+fn similarity(a: &str, b: &str) -> Option<usize> {
+    let distance = edit_distance(a, b);
+    let shorter = a.chars().count().min(b.chars().count());
+    let contains = shorter > 0 && (a.contains(b) || b.contains(a));
+    (contains || distance <= (shorter / 3).max(1)).then_some(distance)
+}
+
+/// Levenshtein distance in characters.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (diagonal + usize::from(ca != *cb))
+                .min(row[j] + 1)
+                .min(above + 1);
+            diagonal = above;
+        }
+    }
+    row[b.len()]
 }
 
 /// How Concept and Alias names are compared: trimmed, inner spacing collapsed, lowercased.

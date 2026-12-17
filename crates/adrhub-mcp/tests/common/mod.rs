@@ -41,7 +41,21 @@ pub struct TestEnv {
 
 impl TestEnv {
     pub async fn new() -> Self {
+        Self::seeded(|_| async {}).await
+    }
+
+    /// Like [`TestEnv::new`], but `seed` writes to the database before the server starts, as
+    /// an earlier version of the Mac app would have left it. Setup only.
+    pub async fn seeded<F, Fut>(seed: F) -> Self
+    where
+        F: FnOnce(mongodb::Database) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let db_name = format!("adrhub_mcp_test_{}", uuid::Uuid::new_v4().simple());
+        let client = mongodb::Client::with_uri_str(mongo_uri())
+            .await
+            .expect("connect to test Mongo");
+        seed(client.database(&db_name)).await;
         let config = Config {
             mongo_uri: mongo_uri(),
             mongo_db: db_name.clone(),
@@ -55,9 +69,6 @@ impl TestEnv {
         let server = adrhub_mcp::start(config, listener)
             .await
             .expect("server starts");
-        let client = mongodb::Client::with_uri_str(mongo_uri())
-            .await
-            .expect("connect to test Mongo");
         Self {
             url: format!("http://{}/mcp", server.addr()),
             db: client.database(&db_name),
@@ -97,6 +108,21 @@ impl TestEnv {
             .expect("link project");
     }
 
+    /// Creates each of `concepts` in the Project of `repo` through create_concept, as an Agent
+    /// does before tagging records with them (create_adr refuses unknown tags). Setup only.
+    pub async fn create_concepts(&self, repo: &Path, concepts: &[&str]) {
+        let agent = self.connect().await;
+        for concept in concepts {
+            call(
+                &agent,
+                "create_concept",
+                serde_json::json!({ "repo_path": repo, "concept": concept }),
+            )
+            .await
+            .ok();
+        }
+    }
+
     /// Sets a Decision Record's status (`accepted` or `rejected`), as the Mac app does after a
     /// merge. Setup only: never use it to verify a result.
     pub async fn set_status(&self, adr_id: &str, status: &str) {
@@ -115,6 +141,61 @@ impl TestEnv {
         );
     }
 
+    /// The stored `concepts` document named `concept`: the fields the sync loop reads, which
+    /// no tool shows. Only for those fields; everything else is checked through the tools.
+    pub async fn concept_doc(&self, concept: &str) -> mongodb::bson::Document {
+        self.db
+            .collection::<mongodb::bson::Document>("concepts")
+            .find_one(doc! { "concept": concept })
+            .await
+            .expect("read concepts")
+            .unwrap_or_else(|| panic!("no Concept {concept} in `concepts`"))
+    }
+
+    /// The one stored document in `collection` matching `filter`: for fields only the sync
+    /// loop reads (such as `pushed_at`), which no tool shows.
+    pub async fn stored(
+        &self,
+        collection: &str,
+        filter: mongodb::bson::Document,
+    ) -> mongodb::bson::Document {
+        self.db
+            .collection::<mongodb::bson::Document>(collection)
+            .find_one(filter.clone())
+            .await
+            .expect("read stored document")
+            .unwrap_or_else(|| panic!("nothing in `{collection}` matches {filter}"))
+    }
+
+    /// Marks every document in `collection` as accepted by the hub, as the sync loop does after
+    /// a push. Setup only.
+    pub async fn mark_pushed(&self, collection: &str) {
+        self.db
+            .collection::<mongodb::bson::Document>(collection)
+            .update_many(doc! {}, doc! { "$set": { "pushed_at": DateTime::now() } })
+            .await
+            .expect("mark pushed");
+    }
+
+    /// This test's Local DB, for reading what only the sync loop reads (`pushed_at`).
+    pub fn raw_db(&self) -> &mongodb::Database {
+        &self.db
+    }
+
+    /// The key patterns of `collection`'s indexes.
+    pub async fn index_keys(&self, collection: &str) -> Vec<mongodb::bson::Document> {
+        use futures_util::TryStreamExt;
+        self.db
+            .collection::<mongodb::bson::Document>(collection)
+            .list_indexes()
+            .await
+            .expect("list indexes")
+            .map_ok(|i| i.keys)
+            .try_collect()
+            .await
+            .expect("read indexes")
+    }
+
     /// An Agent connection that advertises no MCP roots.
     pub async fn connect(&self) -> RunningService<RoleClient, Agent> {
         self.connect_with_roots(None).await
@@ -127,7 +208,8 @@ impl TestEnv {
             http::HeaderName::from_static(adrhub_mcp::TASK_HEADER),
             http::HeaderValue::from_str(task).expect("header value"),
         )]);
-        let config = StreamableHttpClientTransportConfig::with_uri(self.url.as_str()).custom_headers(headers);
+        let config = StreamableHttpClientTransportConfig::with_uri(self.url.as_str())
+            .custom_headers(headers);
         Agent { roots: None }
             .serve(StreamableHttpClientTransport::from_config(config))
             .await
