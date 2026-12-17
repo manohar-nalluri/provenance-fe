@@ -41,7 +41,21 @@ pub struct TestEnv {
 
 impl TestEnv {
     pub async fn new() -> Self {
+        Self::seeded(|_| async {}).await
+    }
+
+    /// Like [`TestEnv::new`], but `seed` writes to the database before the server starts, as
+    /// an earlier version of the Mac app would have left it. Setup only.
+    pub async fn seeded<F, Fut>(seed: F) -> Self
+    where
+        F: FnOnce(mongodb::Database) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let db_name = format!("adrhub_mcp_test_{}", uuid::Uuid::new_v4().simple());
+        let client = mongodb::Client::with_uri_str(mongo_uri())
+            .await
+            .expect("connect to test Mongo");
+        seed(client.database(&db_name)).await;
         let config = Config {
             mongo_uri: mongo_uri(),
             mongo_db: db_name.clone(),
@@ -55,9 +69,6 @@ impl TestEnv {
         let server = adrhub_mcp::start(config, listener)
             .await
             .expect("server starts");
-        let client = mongodb::Client::with_uri_str(mongo_uri())
-            .await
-            .expect("connect to test Mongo");
         Self {
             url: format!("http://{}/mcp", server.addr()),
             db: client.database(&db_name),
@@ -115,6 +126,17 @@ impl TestEnv {
         );
     }
 
+    /// The stored `concepts` document named `concept`: the fields the sync loop reads, which
+    /// no tool shows. Only for those fields; everything else is checked through the tools.
+    pub async fn concept_doc(&self, concept: &str) -> mongodb::bson::Document {
+        self.db
+            .collection::<mongodb::bson::Document>("concepts")
+            .find_one(doc! { "concept": concept })
+            .await
+            .expect("read concepts")
+            .unwrap_or_else(|| panic!("no Concept {concept} in `concepts`"))
+    }
+
     /// An Agent connection that advertises no MCP roots.
     pub async fn connect(&self) -> RunningService<RoleClient, Agent> {
         self.connect_with_roots(None).await
@@ -127,7 +149,8 @@ impl TestEnv {
             http::HeaderName::from_static(adrhub_mcp::TASK_HEADER),
             http::HeaderValue::from_str(task).expect("header value"),
         )]);
-        let config = StreamableHttpClientTransportConfig::with_uri(self.url.as_str()).custom_headers(headers);
+        let config = StreamableHttpClientTransportConfig::with_uri(self.url.as_str())
+            .custom_headers(headers);
         Agent { roots: None }
             .serve(StreamableHttpClientTransport::from_config(config))
             .await

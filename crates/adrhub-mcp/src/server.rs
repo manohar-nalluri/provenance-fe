@@ -31,8 +31,18 @@ use crate::{
 pub(crate) struct Shared {
     pub db: Database,
     pub git_global_config: Option<PathBuf>,
-    /// Set once the indexes writes rely on exist; retried on the next write if creating them failed.
-    pub indexes: tokio::sync::OnceCell<()>,
+    /// Set once [`store::prepare`] has readied the Local DB; retried on the next call if it failed.
+    pub prepared: tokio::sync::OnceCell<()>,
+}
+
+impl Shared {
+    /// Readies the Local DB once (see [`store::prepare`]); a failed attempt is retried next time.
+    pub async fn prepare(&self) -> Result<(), mongodb::error::Error> {
+        self.prepared
+            .get_or_try_init(|| store::prepare(&self.db))
+            .await
+            .map(|_| ())
+    }
 }
 
 /// One Agent connection's handler.
@@ -80,6 +90,7 @@ impl AdrHub {
             None => first_root(peer).await?,
         };
         let repo = project::read_repo(&path, self.shared.git_global_config.as_deref()).await?;
+        self.shared.prepare().await?;
         let project = store::find_project(self.db(), &repo.identifier)
             .await?
             .ok_or_else(|| ToolError::ProjectNotLinked(repo.identifier.clone()))?;
@@ -270,7 +281,14 @@ impl CreateAdrArgs {
                 "repo-relative file or folder the decision governs",
                 self.affects,
             )?,
-            concepts: non_empty("concepts", "Concept (see get_concepts)", self.concepts)?,
+            concepts: non_empty("concepts", "Concept (see get_concepts)", self.concepts).and_then(
+                |concepts| {
+                    concepts
+                        .iter()
+                        .try_for_each(|c| check_concept_name("concepts", c))
+                        .map(|()| concepts)
+                },
+            )?,
             rules: tidy_list(self.rules),
             spec: self
                 .spec
@@ -384,6 +402,34 @@ fn known_list(known: &[store::ConceptDoc]) -> String {
         .map(|c| format!("`{}`", c.concept))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Refuses a Concept name or Alias longer than the hub accepts (blanks are already gone).
+fn check_concept_name(field: &str, name: &str) -> Result<(), ToolError> {
+    let chars = store::concept_key(name).chars().count();
+    if chars > store::MAX_CONCEPT_CHARS {
+        return Err(ToolError::Invalid(format!(
+            "`{field}`: `{name}` is {chars} characters; Concept names and Aliases are at most {} \
+             characters. Use a shorter name.",
+            store::MAX_CONCEPT_CHARS
+        )));
+    }
+    Ok(())
+}
+
+/// A refused Concept write as the Agent sees it; `concept` is the Concept being changed.
+fn concept_error(err: store::ConceptError, concept: &str) -> ToolError {
+    match err {
+        store::ConceptError::Db(e) => ToolError::Db(e),
+        store::ConceptError::Taken { name, owner } => ToolError::AliasTaken {
+            alias: name,
+            owner: owner.concept,
+        },
+        store::ConceptError::TooManyAliases => ToolError::TooManyAliases {
+            concept: concept.to_owned(),
+            max: store::MAX_ALIASES,
+        },
+    }
 }
 
 /// Trimmed, without blanks or repeats, in the given order.
@@ -620,7 +666,9 @@ impl AdrHub {
         peer: Peer<RoleServer>,
         extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(respond(self.import(args, &peer, task_of(&extensions)).await))
+        Ok(respond(
+            self.import(args, &peer, task_of(&extensions)).await,
+        ))
     }
 
     #[tool(
@@ -737,10 +785,6 @@ impl AdrHub {
         let repo_path = args.repo_path.clone();
         let new = args.validate()?;
         let ctx = self.resolve(repo_path.as_deref(), peer).await?;
-        self.shared
-            .indexes
-            .get_or_try_init(|| store::ensure_indexes(self.db()))
-            .await?;
         let adr = store::create_adr(self.db(), ctx.project_id, &ctx.repo.email, &new).await?;
         Ok(render::adr(&adr, &ctx.repo.identifier))
     }
@@ -749,11 +793,15 @@ impl AdrHub {
     fn adr_file(ctx: &Ctx, file: &str, reason: &str) -> Result<(String, String), ToolError> {
         let reason = reason.trim();
         if reason.is_empty() {
-            return Err(ToolError::Invalid("`reason` must say why; it goes in the change log.".to_owned()));
+            return Err(ToolError::Invalid(
+                "`reason` must say why; it goes in the change log.".to_owned(),
+            ));
         }
         let file = project::repo_relative(&ctx.repo.root, file.trim())?;
         if !ctx.repo.root.join(&file).is_file() {
-            return Err(ToolError::Invalid(format!("`{file}` is not a file in the repo.")));
+            return Err(ToolError::Invalid(format!(
+                "`{file}` is not a file in the repo."
+            )));
         }
         Ok((file, reason.to_owned()))
     }
@@ -775,16 +823,19 @@ impl AdrHub {
                 )));
             }
         };
-        let superseded_by = args.superseded_by.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let superseded_by = args
+            .superseded_by
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let new = args.record.validate()?;
         let ctx = self.resolve(repo_path.as_deref(), peer).await?;
         let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
-        self.shared
-            .indexes
-            .get_or_try_init(|| store::ensure_indexes(self.db()))
-            .await?;
-        let import = store::Import { status, superseded_by };
-        let adr = store::import_adr(self.db(), ctx.project_id, &ctx.repo.email, &new, &import).await?;
+        let import = store::Import {
+            status,
+            superseded_by,
+        };
+        let adr =
+            store::import_adr(self.db(), ctx.project_id, &ctx.repo.email, &new, &import).await?;
         if let Some(task) = task {
             let outcome = Outcome::Imported {
                 adr_id: adr.adr_id.clone(),
@@ -792,14 +843,17 @@ impl AdrHub {
                 supersedes: adr.supersedes.clone(),
                 superseded_by: adr.superseded_by.clone(),
             };
-            reconciliation::record(self.db(), &LogEntry {
-                task,
-                project_id: ctx.project_id,
-                file: file.clone(),
-                outcome,
-                reason,
-                at: mongodb::bson::DateTime::now(),
-            })
+            reconciliation::record(
+                self.db(),
+                &LogEntry {
+                    task,
+                    project_id: ctx.project_id,
+                    file: file.clone(),
+                    outcome,
+                    reason,
+                    at: mongodb::bson::DateTime::now(),
+                },
+            )
             .await?;
         }
         Ok(format!(
@@ -822,16 +876,21 @@ impl AdrHub {
         })?;
         let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
         let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
-        reconciliation::record(self.db(), &LogEntry {
-            task,
-            project_id: ctx.project_id,
-            file: file.clone(),
-            outcome: Outcome::NotImported,
-            reason,
-            at: mongodb::bson::DateTime::now(),
-        })
+        reconciliation::record(
+            self.db(),
+            &LogEntry {
+                task,
+                project_id: ctx.project_id,
+                file: file.clone(),
+                outcome: Outcome::NotImported,
+                reason,
+                at: mongodb::bson::DateTime::now(),
+            },
+        )
         .await?;
-        Ok(format!("Left `{file}` out of ADR Hub; it stays in the repo."))
+        Ok(format!(
+            "Left `{file}` out of ADR Hub; it stays in the repo."
+        ))
     }
 
     async fn concepts(&self, args: RepoArgs, peer: &Peer<RoleServer>) -> Result<String, ToolError> {
@@ -869,21 +928,13 @@ impl AdrHub {
                 "`aliases` needs at least one other name for the Concept.".to_owned(),
             ));
         }
+        for alias in &aliases {
+            check_concept_name("aliases", alias)?;
+        }
         let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
         let known = store::concepts(self.db(), ctx.project_id).await?;
         let entry = resolve_concept(&ctx, &known, &args.concept)?;
         let concept = entry.concept.clone();
-        // One name never means two Concepts: check the whole batch before writing any of it.
-        for alias in &aliases {
-            if let Some(owner) =
-                store::find_concept(&known, alias).filter(|owner| owner.concept != concept)
-            {
-                return Err(ToolError::AliasTaken {
-                    alias: alias.clone(),
-                    owner: owner.concept.clone(),
-                });
-            }
-        }
         // Names the Concept already has (or that repeat in the batch) are skipped quietly.
         let mut have: Vec<String> = std::iter::once(&entry.concept)
             .chain(&entry.aliases)
@@ -898,7 +949,11 @@ impl AdrHub {
             }
         }
         if !new.is_empty() {
-            store::add_aliases(self.db(), ctx.project_id, &concept, &new).await?;
+            // One name never means two Concepts: the Local DB refuses the whole batch if
+            // another Concept has any of these names.
+            store::add_aliases(self.db(), ctx.project_id, &concept, &new, &ctx.repo.email)
+                .await
+                .map_err(|e| concept_error(e, &concept))?;
         }
         let updated = self.known_concept(&ctx, &concept).await?;
         Ok(format!(
@@ -1039,10 +1094,6 @@ impl AdrHub {
         let repo_path = args.repo_path.clone();
         let new = args.validate()?;
         let ctx = self.resolve(repo_path.as_deref(), peer).await?;
-        self.shared
-            .indexes
-            .get_or_try_init(|| store::ensure_indexes(self.db()))
-            .await?;
         let spec = store::create_spec(self.db(), ctx.project_id, &ctx.repo.email, &new).await?;
         Ok(render::spec(&spec, &ctx.repo.identifier))
     }

@@ -6,7 +6,7 @@
 
 **Status:** ready-for-agent
 
-- [ ] One-time rename `glossary` → `concepts` at startup; backfill `keys[]`; drop old collation index; pre-existing collisions warned, not fatal
-- [ ] Unique (project_id, keys) index; duplicate-key errors map to AliasTaken
-- [ ] Limits: 1–100 chars after normalization, ≤ 50 Aliases
-- [ ] Tests through MCP tool calls, including a database seeded with an old `glossary` collection (user stories 7, 8, 11–17)
+- [x] One-time rename `glossary` → `concepts` at startup; backfill `keys[]`; drop old collation index; pre-existing collisions warned, not fatal
+- [x] Unique (project_id, keys) index; duplicate-key errors map to AliasTaken
+- [x] Limits: 1–100 chars after normalization, ≤ 50 Aliases
+- [x] Tests through MCP tool calls, including a database seeded with an old `glossary` collection (user stories 7, 8, 11–17)

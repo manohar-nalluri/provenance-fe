@@ -74,6 +74,11 @@ pub enum ToolError {
     )]
     AliasTaken { alias: String, owner: String },
     #[error(
+        "`{concept}` would have more than {max} Aliases, so none were added. Add only the \
+         names teammates really use."
+    )]
+    TooManyAliases { concept: String, max: usize },
+    #[error(
         "Decision Record `{0}` in `supersedes` was not found in this Project, so nothing was \
          created. Check the ADR ID (get_adr or list_adrs) and try again."
     )]
