@@ -38,6 +38,11 @@ pub enum ToolError {
          and link this repo, then try again."
     )]
     ProjectNotLinked(String),
+    #[error(
+        "`{path}` is outside the repo at `{}`, so it is not part of this Project. Pass paths \
+         inside that repo, or pass the repo you are working in as `repo_path`.", .root.display()
+    )]
+    PathOutsideRepo { path: String, root: PathBuf },
     #[error("git could not be run ({0}). Ask the developer to check that git is installed.")]
     Git(String),
     /// Bad tool input; the message names the field and what to send instead.

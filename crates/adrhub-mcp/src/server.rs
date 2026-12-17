@@ -136,6 +136,23 @@ pub struct ByConceptArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ForFilesArgs {
+    /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
+    /// your client advertises MCP roots.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// The files or folders you are about to change: absolute, or relative to the repo root.
+    /// They need not exist yet.
+    pub paths: Vec<String>,
+    /// Also return Rejected records, e.g. to learn why an approach was turned down.
+    #[serde(default)]
+    pub include_rejected: bool,
+    /// Also return Superseded records, e.g. to see older decisions.
+    #[serde(default)]
+    pub include_superseded: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AddAliasesArgs {
     /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
     /// your client advertises MCP roots.
@@ -348,6 +365,19 @@ impl AdrHub {
     }
 
     #[tool(
+        description = "Fetch the Decision Records whose Affects cover the files you are about to \
+        change (an Affects folder covers every file beneath it). Use before changing files, as a \
+        fallback when no code comment cites an ADR ID and no Concept points to the decision."
+    )]
+    async fn get_adrs_for_files(
+        &self,
+        Parameters(args): Parameters<ForFilesArgs>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(self.for_files(args, &peer).await))
+    }
+
+    #[tool(
         description = "Add Aliases to an existing Concept, so teammates' other names for it find \
         the same Decision Records. An Alias can belong to only one Concept; adding one the \
         Concept already has is a no-op, so retries are safe."
@@ -518,6 +548,46 @@ impl AdrHub {
         }
         Ok(format!(
             "Decision Records tagged {concept} in {project}:\n\n{}",
+            render::adr_lines(&adrs)
+        ))
+    }
+}
+
+impl AdrHub {
+    async fn for_files(
+        &self,
+        args: ForFilesArgs,
+        peer: &Peer<RoleServer>,
+    ) -> Result<String, ToolError> {
+        let paths = tidy_list(args.paths);
+        if paths.is_empty() {
+            return Err(ToolError::Invalid(
+                "`paths` needs at least one file or folder you are about to change.".to_owned(),
+            ));
+        }
+        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let relative = paths
+            .iter()
+            .map(|p| project::repo_relative(&ctx.repo.root, p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let adrs = store::adrs_for_files(
+            self.db(),
+            ctx.project_id,
+            &relative,
+            &store::result_statuses(args.include_rejected, args.include_superseded),
+        )
+        .await?;
+        let project = &ctx.repo.identifier;
+        let shown: Vec<String> = relative.iter().map(|p| format!("`{p}`")).collect();
+        let shown = shown.join(", ");
+        if adrs.is_empty() {
+            return Ok(format!(
+                "No matching Decision Records cover {shown} in {project}. Pass include_rejected \
+                 or include_superseded to see Rejected or Superseded ones."
+            ));
+        }
+        Ok(format!(
+            "Decision Records covering {shown} in {project} (get_adr shows each in full):\n\n{}",
             render::adr_lines(&adrs)
         ))
     }

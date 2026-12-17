@@ -200,6 +200,47 @@ pub async fn adrs_by_concept(
         .collect())
 }
 
+/// The Project's Decision Records with one of `statuses` whose Affects cover any of `paths`
+/// (repo-relative), each once, oldest first.
+pub async fn adrs_for_files(
+    db: &Database,
+    project_id: ObjectId,
+    paths: &[String],
+    statuses: &[Status],
+) -> Result<Vec<AdrDoc>, mongodb::error::Error> {
+    let statuses: Vec<&str> = statuses.iter().map(|s| s.as_str()).collect();
+    let all: Vec<AdrDoc> = db
+        .collection::<AdrDoc>(ADRS)
+        .find(doc! { "project_id": project_id, "status": { "$in": statuses } })
+        .sort(doc! { "created_at": 1, "adr_id": 1 })
+        .await?
+        .try_collect()
+        .await?;
+    Ok(all
+        .into_iter()
+        .filter(|a| {
+            a.affects
+                .iter()
+                .any(|entry| paths.iter().any(|path| covers(entry, path)))
+        })
+        .collect())
+}
+
+/// Whether an Affects entry covers a repo-relative path: they are equal, or the path lies
+/// beneath the entry. Trailing slashes (and a leading `./`) on the entry are ignored; no globs.
+pub fn covers(entry: &str, path: &str) -> bool {
+    let entry = entry.trim();
+    let entry = entry
+        .strip_prefix("./")
+        .unwrap_or(entry)
+        .trim_end_matches('/');
+    !entry.is_empty()
+        && (path == entry
+            || path
+                .strip_prefix(entry)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
 /// A Decision Record to create, already validated. The server fills in the rest.
 #[derive(Debug, Clone)]
 pub struct NewAdr {

@@ -111,3 +111,65 @@ fn strip_userinfo(authority: &str) -> &str {
 fn strip_port(host: &str) -> &str {
     host.split_once(':').map_or(host, |(name, _)| name)
 }
+
+/// Makes `input` (absolute, or relative to the repo root) a repo-relative path with `/`
+/// separators and no `.` or `..` parts. Files need not exist yet.
+pub fn repo_relative(root: &Path, input: &str) -> Result<String, ToolError> {
+    let outside = || ToolError::PathOutsideRepo {
+        path: input.to_owned(),
+        root: root.to_owned(),
+    };
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    let given = Path::new(input);
+    let full = if given.is_absolute() {
+        canonicalize_existing(&normalize(given))
+    } else {
+        normalize(&root.join(given))
+    };
+    let relative = full.strip_prefix(&root).map_err(|_| outside())?;
+    let parts: Vec<String> = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if parts.is_empty() {
+        return Err(ToolError::Invalid(format!(
+            "`{input}` is the repo root. Pass the files or folders you are about to change."
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Resolves `.` and `..` without touching the file system.
+fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Canonicalizes the longest existing ancestor of `path` (so symlinked folders such as macOS's
+/// `/var` → `/private/var` compare equal to the repo root) and keeps the rest as given.
+fn canonicalize_existing(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(real) = current.canonicalize() {
+            return rest.iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                current = parent;
+            }
+            _ => return path.to_owned(),
+        }
+    }
+}
