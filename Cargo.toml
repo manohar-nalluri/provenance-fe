@@ -8,4 +8,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+adrhub-agent = { path = "crates/adrhub-agent" }
 adrhub-app = { path = "crates/adrhub-app" }
+adrhub-mcp = { path = "crates/adrhub-mcp" }

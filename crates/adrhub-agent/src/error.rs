@@ -14,6 +14,18 @@ pub enum AgentError {
     AlreadyRunning,
     #[error("no such permission request is waiting for a decision")]
     UnknownPermissionRequest,
+    #[error("this Task is not waiting for Answers")]
+    NotWaitingForAnswers,
+    #[error("that Question is not among the Task's unanswered Questions")]
+    UnknownQuestion,
+    #[error("this Task waited too long and is Expired; start a new one")]
+    Expired,
+    #[error("this Task is still in progress; it can be continued as a Chat once it ends")]
+    TaskInProgress,
+    #[error("only Tasks can be cancelled; interrupt a Chat instead")]
+    NotATask,
+    #[error("this Task has already ended")]
+    Finished,
     #[error("could not start the Agent: {0}")]
     Spawn(String),
     #[error("could not read or save Conversations: {0}")]

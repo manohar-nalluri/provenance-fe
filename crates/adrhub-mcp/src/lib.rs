@@ -227,6 +227,30 @@ impl AdrToolServer {
     }
 }
 
+/// Serve on stdin/stdout: `--project <Project Identifier> [--task <Conversation id>]`.
+///
+/// Until the real local store exists this serves an empty in-memory store, which is
+/// enough for the Agent to connect and for the permission prompt tool to work.
+pub fn run_stdio(args: impl IntoIterator<Item = String>) -> io::Result<()> {
+    let mut project = None;
+    let mut caller = Caller::Chat;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--project" => project = args.next(),
+            "--task" => caller = Caller::Task { conversation_id: args.next().unwrap_or_default() },
+            other => eprintln!("adrhub-mcp: ignoring unknown argument {other}"),
+        }
+    }
+    let server = AdrToolServer::new(
+        Arc::new(adrhub_store::InMemoryAdrStore::new()),
+        Arc::new(adrhub_store::InMemoryTaskJournal::new()),
+        ProjectId(project.unwrap_or_default()),
+        caller,
+    );
+    server.serve(io::stdin().lock(), io::stdout().lock())
+}
+
 #[derive(Deserialize)]
 struct CreateArgs {
     id: String,

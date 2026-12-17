@@ -3697,7 +3697,9 @@ dependencies = [
 name = "provenance-fe"
 version = "0.1.0"
 dependencies = [
+ "adrhub-agent",
  "adrhub-app",
+ "adrhub-mcp",
 ]
 
 [[package]]

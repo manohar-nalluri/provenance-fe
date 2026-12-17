@@ -442,3 +442,48 @@ fn resume_does_not_restore_the_permission_setup_by_itself() {
     assert_eq!(init["permissionMode"], "plan", "the mode passed on resume wins");
     resumed.finish();
 }
+
+#[test]
+#[ignore = "runs the real claude; see the module docs"]
+fn the_agent_runs_a_task_through_questions_end_to_end() {
+    use adrhub_agent::{Agent, AgentConfig, ConversationEvent, ConversationState, HookCommand, McpServerCommand, Project};
+    use std::sync::Arc;
+
+    if !enabled() {
+        return;
+    }
+    let ws = Workspace::new();
+    let mut config = AgentConfig::new(Arc::new(SystemDriver));
+    config.program = program();
+    config.extra_args = extra_args();
+    config.answers_dir = ws.answers();
+    config.hook = HookCommand { program: env!("CARGO_BIN_EXE_adrhub-agent-hook").into(), args: vec![] };
+    config.mcp_server = McpServerCommand { program: mcp_binary(), args: vec![] };
+    let agent = Agent::new(config).unwrap();
+    agent.check_installation().expect("claude installed, signed in and new enough");
+
+    let project = Project { id: "contract-test".into(), working_folder: ws.project() };
+    let task = agent
+        .start_task(project, "Use the AskUserQuestion tool right now to ask me one question: which database should we use, with options Postgres and MongoDB. After you get the answer, reply with one sentence naming it.")
+        .unwrap();
+    let mut text = String::new();
+    let batch = loop {
+        match task.events.recv_blocking().expect("events") {
+            ConversationEvent::QuestionsAsked(batch) => break batch,
+            ConversationEvent::StateChanged(s) if s.is_final() => panic!("Task ended early: {s:?}"),
+            _ => {}
+        }
+    };
+    assert_eq!(task.events.recv_blocking().unwrap(), ConversationEvent::StateChanged(ConversationState::WaitingForAnswers));
+    let question = batch.questions[0].text.clone();
+    agent.answer(&task.id, &question, Answer::One("Postgres".into())).unwrap();
+    loop {
+        match task.events.recv_blocking().expect("events") {
+            ConversationEvent::TextDelta(t) => text.push_str(&t),
+            ConversationEvent::StateChanged(ConversationState::Done) => break,
+            ConversationEvent::StateChanged(s) if s.is_final() => panic!("Task ended as {s:?}"),
+            _ => {}
+        }
+    }
+    assert!(text.contains("Postgres"), "{text}");
+}
