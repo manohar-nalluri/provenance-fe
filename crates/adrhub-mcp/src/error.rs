@@ -121,9 +121,9 @@ pub enum ToolError {
     )]
     ReplacerMissing(String),
     #[error(
-        "This would change nothing in `{0}`: its content, Affects and Concepts are already \
-         these, so nothing was created or updated. To revise the decision, change its content; \
-         to retag it, change only `affects` or `concepts`."
+        "This would change nothing in `{0}`: its content, Affects, Concepts and Rules are \
+         already these, so nothing was created or updated. To revise the decision, change its \
+         content; to update it in place, change only `affects`, `concepts` or `rules`."
     )]
     NothingChanged(String),
     #[error("There is no guide topic `{topic}`. Use one of: {known}.")]

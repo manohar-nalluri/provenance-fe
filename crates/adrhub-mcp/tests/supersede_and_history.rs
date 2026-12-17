@@ -469,7 +469,7 @@ async fn two_records_racing_to_supersede_the_same_one_cannot_both_win() {
     assert_eq!(field(&get_adr(&first, &sam, &old).await, "ID"), winner);
 }
 
-// ---- Changing only Affects or Concepts updates the record in place ----
+// ---- Changing only Affects, Concepts or Rules updates the record in place ----
 
 async fn setup_with_two_concepts() -> Setup {
     let s = setup().await;
@@ -615,7 +615,7 @@ async fn any_other_change_still_supersedes() {
         adr_args(
             &sam,
             "a",
-            json!({ "supersedes": [old], "rules": ["Round each line half-even."] }),
+            json!({ "supersedes": [old], "consequences": "Totals match the tax authority." }),
         ),
     )
     .await;
@@ -639,4 +639,53 @@ async fn merging_several_records_always_supersedes_even_with_the_same_content() 
     let new = create(&agent, adr_args(&sam, "a", json!({ "supersedes": [a, b] }))).await;
     assert_ne!(new, a);
     assert_ne!(new, b);
+}
+
+#[tokio::test]
+async fn changing_only_rules_updates_the_record_in_place() {
+    let Setup { env, sam, .. } = setup().await;
+    let agent = env.connect().await;
+    let old = create(
+        &agent,
+        adr_args(&sam, "a", json!({ "rules": ["Round each line."] })),
+    )
+    .await;
+
+    let text = call(
+        &agent,
+        "create_adr",
+        adr_args(
+            &sam,
+            "a",
+            json!({
+                "supersedes": [old],
+                "rules": ["Round each line.", "Never round the invoice total."],
+            }),
+        ),
+    )
+    .await
+    .ok();
+
+    assert_eq!(field(&text, "ID"), old, "the same record: {text}");
+    assert!(text.contains("updated in place"), "{text}");
+    let now = get_adr(&agent, &sam, &old).await;
+    assert!(now.contains("- Never round the invoice total."), "{now}");
+    assert_eq!(field(&now, "Superseded by"), "none");
+
+    // The same Rules again change nothing.
+    let err = call(
+        &agent,
+        "create_adr",
+        adr_args(
+            &sam,
+            "a",
+            json!({
+                "supersedes": [old],
+                "rules": ["Round each line.", "Never round the invoice total."],
+            }),
+        ),
+    )
+    .await
+    .err();
+    assert!(err.contains("nothing"), "{err}");
 }

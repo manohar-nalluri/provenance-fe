@@ -1051,7 +1051,7 @@ const CREATE_ATTEMPTS: u32 = 10;
 pub enum Created {
     /// A new record was minted (Superseding its targets, if any).
     New(AdrDoc),
-    /// The one record named in `supersedes` differed only in Affects or Concepts, so it was
+    /// The one record named in `supersedes` differed only in Affects, Concepts or Rules, so it was
     /// updated in place instead (ADR 0009); this is that record, as updated.
     UpdatedInPlace(AdrDoc),
 }
@@ -1063,7 +1063,7 @@ pub enum Created {
 /// (same ADR ID, Concept or target) is retried with a recomputed ID.
 ///
 /// When `supersedes` names exactly one record and the new record repeats its decision (see
-/// [`same_decision`]), nothing is minted: the old record's Affects and Concepts are updated in
+/// [`same_decision`]), nothing is minted: the old record's Affects, Concepts and Rules are updated in
 /// place (ADR 0009), or the call is refused as [`CreateError::NothingChanged`] if they match too.
 pub async fn create_adr(
     db: &Db,
@@ -1173,6 +1173,7 @@ async fn insert_adr(
         let set = doc! {
             "affects": &updated.affects,
             "concepts": &updated.concepts,
+            "rules": &updated.rules,
             "updated_by": email,
             "updated_at": updated.updated_at,
             "pushed_at": Bson::Null,
@@ -1294,6 +1295,7 @@ fn file_insert_adr(
         d.update(ADRS, Some(project_id), "adr_id", &updated.adr_id, |doc| {
             doc.insert("affects", updated.affects.clone());
             doc.insert("concepts", updated.concepts.clone());
+            doc.insert("rules", updated.rules.clone());
             doc.insert("updated_by", email);
             doc.insert("updated_at", updated.updated_at);
             doc.insert("pushed_at", Bson::Null);
@@ -1370,9 +1372,9 @@ fn same_decision_target<'a>(
 }
 
 /// Whether `new` records the same decision as `old`: title, problem statement, decisions
-/// taken, alternate decisions, consequences and Rules all equal (ignoring surrounding
-/// whitespace), and the same Spec (an omitted Spec keeps the old one). Affects, Concepts and
-/// the Functional Name are not compared.
+/// taken, alternate decisions and consequences all equal (ignoring surrounding whitespace),
+/// and the same Spec (an omitted Spec keeps the old one). Affects, Concepts, Rules and the
+/// Functional Name are not compared.
 fn same_decision(old: &AdrDoc, new: &NewAdr) -> bool {
     let same = |a: &str, b: &str| a.trim() == b.trim();
     same(&old.title, &new.title)
@@ -1380,23 +1382,25 @@ fn same_decision(old: &AdrDoc, new: &NewAdr) -> bool {
         && same(&old.decisions_taken, &new.decisions_taken)
         && same(&old.alternate_decisions, &new.alternate_decisions)
         && same(&old.consequences, &new.consequences)
-        && old.rules.len() == new.rules.len()
-        && old.rules.iter().zip(&new.rules).all(|(a, b)| same(a, b))
         && (new.spec.is_none() || new.spec == old.spec)
 }
 
-/// `old` with `new`'s Affects and the resolved `concepts`, or [`TxError::NothingChanged`] when
-/// both already match (in any order).
+/// `old` with `new`'s Affects and Rules and the resolved `concepts`, or
+/// [`TxError::NothingChanged`] when all three already match (Affects and Concepts in any
+/// order; Rules in order, ignoring surrounding whitespace).
 fn retag(old: &AdrDoc, new: &NewAdr, concepts: Vec<String>, email: &str) -> Result<AdrDoc, TxError> {
     let same_set = |a: &[String], b: &[String]| {
         a.iter().collect::<HashSet<_>>() == b.iter().collect::<HashSet<_>>()
     };
-    if same_set(&old.affects, &new.affects) && same_set(&old.concepts, &concepts) {
+    let same_rules = old.rules.len() == new.rules.len()
+        && old.rules.iter().zip(&new.rules).all(|(a, b)| a.trim() == b.trim());
+    if same_set(&old.affects, &new.affects) && same_set(&old.concepts, &concepts) && same_rules {
         return Err(TxError::NothingChanged(old.adr_id.clone()));
     }
     let mut updated = old.clone();
     updated.affects = new.affects.clone();
     updated.concepts = concepts;
+    updated.rules = new.rules.clone();
     updated.updated_by = email.to_owned();
     updated.updated_at = DateTime::now();
     updated.pushed_at = None;

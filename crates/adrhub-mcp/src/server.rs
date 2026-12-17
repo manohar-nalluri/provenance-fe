@@ -342,7 +342,7 @@ pub struct CreateAdrArgs {
     /// ADR IDs of the records this one replaces. A record's content is never edited: to revise
     /// a decision, create a new record that Supersedes the old one. Each named record must exist
     /// and not already be Superseded; it becomes Superseded at once. Any status, any author.
-    /// Exception: naming one record and changing only `affects` or `concepts` updates that
+    /// Exception: naming one record and changing only `affects`, `concepts` or `rules` updates that
     /// record in place instead (same ADR ID); changing nothing is refused.
     #[serde(default)]
     pub supersedes: Vec<String>,
@@ -649,7 +649,7 @@ impl AdrHub {
         the server mints the ADR ID, stores the record as pending and returns it. \
         To revise a decision, pass the old ADR IDs in `supersedes`, carrying over every field \
         of the old record you are not changing. If you supersede one record and change only \
-        its `affects` or `concepts`, that record is updated in place and keeps its ADR ID; \
+        its `affects`, `concepts` or `rules`, that record is updated in place and keeps its ADR ID; \
         changing nothing at all is refused. Tag it only with existing Concepts or their \
         Aliases (get_concepts); for a new idea call create_concept first. An unknown tag \
         refuses the whole call, naming the closest existing Concepts. \
@@ -937,7 +937,7 @@ impl AdrHub {
             match store::create_adr(self.db(), ctx.project_id, &ctx.repo.email, &new).await? {
                 store::Created::New(adr) => render::adr(&adr, &ctx.repo.identifier),
                 store::Created::UpdatedInPlace(adr) => format!(
-                    "> Only Affects or Concepts changed, so `{}` was updated in place: no new \
+                    "> Only Affects, Concepts or Rules changed, so `{}` was updated in place: no new \
                      record was created and nothing was Superseded. Keep citing this ADR ID.\n\n{}",
                     adr.adr_id,
                     render::adr(&adr, &ctx.repo.identifier)
