@@ -1,12 +1,18 @@
 // ADR: Sam-ADR-010
 // ADR: Sam-ADR-011
 // ADR: Sam-ADR-012
+// ADR: Sam-ADR-013
 //! Main window: the Imported repositories on the left, the Selected
 //! repository's ADRs in the middle and the chat pane (`features::chat`) on the
 //! right. Every text of the left and middle panes comes from `MainWindowModel`;
 //! the conflicts card and the Conflicts tab show placeholder text from `mock`.
 
+mod avatar;
 pub mod mock;
+mod profile;
+
+pub use avatar::{cache_path, download as download_avatar, fetch_over_network};
+pub use profile::Profile;
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +24,8 @@ use gpui::{
 };
 
 use crate::{features::saved_repositories::SavedRepository, theme};
+
+use profile::ProfileCard;
 
 const LEFT_PANEL_WIDTH: f32 = 300.0;
 const BRAND_MARK_SIZE: f32 = 40.0;
@@ -87,7 +95,7 @@ pub struct LeftPanelModel {
     pub repositories_label: &'static str,
     pub repository_count: String,
     pub rows: Vec<RepositoryRow>,
-    pub email: String,
+    pub profile: Profile,
     pub sign_out_label: &'static str,
 }
 
@@ -153,7 +161,7 @@ impl MainWindowModel {
             repositories_label,
             repository_count,
             rows,
-            email,
+            profile,
             sign_out_label,
         } = left;
         let mut texts = vec![*product_name, *repositories_label, repository_count];
@@ -163,7 +171,7 @@ impl MainWindowModel {
                 texts.push(MISSING_FOLDER_LABEL);
             }
         }
-        texts.extend([email.as_str(), *sign_out_label, middle.import_label]);
+        texts.extend([profile.display_name(), profile.email.as_str(), *sign_out_label, middle.import_label]);
         match &middle.content {
             MiddleContent::Hint(hint) => texts.push(hint),
             MiddleContent::Repository(RepositoryPaneModel {
@@ -310,7 +318,7 @@ fn repository_pane(repository: &SavedRepository) -> RepositoryPaneModel {
 /// Builds everything the Main window shows.
 ///
 /// Args:
-///     email: The signed-in User.
+///     profile: The signed-in User.
 ///     repositories: The Imported repositories.
 ///     selected: Path of the Selected repository, if any.
 ///     home: The home folder, shown as `~`.
@@ -318,7 +326,7 @@ fn repository_pane(repository: &SavedRepository) -> RepositoryPaneModel {
 /// Returns:
 ///     The model the render functions draw.
 pub fn main_window_model(
-    email: &str,
+    profile: &Profile,
     repositories: &[SavedRepository],
     selected: Option<&Path>,
     home: Option<&Path>,
@@ -329,7 +337,7 @@ pub fn main_window_model(
         repositories_label: REPOSITORIES_LABEL,
         repository_count: rows.len().to_string(),
         rows,
-        email: email.to_owned(),
+        profile: profile.clone(),
         sign_out_label: SIGN_OUT_LABEL,
     };
     let selected_repository = selected.and_then(|selected| {
@@ -463,6 +471,7 @@ fn left_panel(
     on_sign_out: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
+        .debug_selector(|| "left-panel".to_owned())
         .w(px(LEFT_PANEL_WIDTH))
         .flex_none()
         .h_full()
@@ -470,18 +479,29 @@ fn left_panel(
         .flex_col()
         .gap_4()
         .p_4()
-        .bg(theme::bg())
+        .bg(theme::surface())
+        .border_r_1()
+        .border_color(theme::border())
         .child(brand_header(model.product_name))
         .child(
             div()
                 .flex()
+                .items_center()
                 .justify_between()
                 .px_1()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::muted())
                 .child(model.repositories_label)
-                .child(model.repository_count),
+                .child(
+                    div()
+                        .px_2()
+                        .rounded_full()
+                        .bg(theme::bg())
+                        .border_1()
+                        .border_color(theme::border())
+                        .child(model.repository_count),
+                ),
         )
         .child(
             div()
@@ -498,35 +518,11 @@ fn left_panel(
                     repository_row(row, is_selected, on_click)
                 })),
         )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::muted())
-                        .truncate()
-                        .child(model.email),
-                )
-                .child(
-                    div()
-                        .id("sign-out")
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .text_sm()
-                        .text_center()
-                        .border_1()
-                        .border_color(theme::border())
-                        .bg(theme::surface())
-                        .cursor_pointer()
-                        .hover(|hover| hover.bg(theme::surface_hover()))
-                        .child(model.sign_out_label)
-                        .on_click(on_sign_out),
-                ),
-        )
+        .child(ProfileCard::new(
+            model.profile,
+            model.sign_out_label,
+            on_sign_out,
+        ))
 }
 
 fn import_pill(
@@ -797,7 +793,7 @@ fn middle_pane(
 /// The signed-in screen.
 ///
 /// Args:
-///     email: The signed-in User.
+///     profile: The signed-in User.
 ///     repositories: The Imported repositories.
 ///     selected: Path of the Selected repository, if any.
 ///     home: The home folder, shown as `~`.
@@ -809,7 +805,7 @@ fn middle_pane(
 ///     chat: The chat pane, drawn on the right while any repository is imported.
 #[allow(clippy::too_many_arguments)]
 pub fn view(
-    email: &str,
+    profile: &Profile,
     repositories: &[SavedRepository],
     selected: Option<&Path>,
     home: Option<&Path>,
@@ -824,7 +820,7 @@ pub fn view(
         left,
         middle,
         show_chat,
-    } = main_window_model(email, repositories, selected, home);
+    } = main_window_model(profile, repositories, selected, home);
     let refresh = (!repositories.is_empty()).then_some((syncing, on_refresh));
     div()
         .size_full()
@@ -982,12 +978,12 @@ mod tests {
 
     #[test]
     fn empty_model_should_show_only_the_import_pill_and_the_hint_and_no_chat() {
-        let model = main_window_model("sam@example.com", &[], None, None);
+        let model = main_window_model(&Profile::new("sam@example.com"), &[], None, None);
         assert_eq!(model.middle.import_label, IMPORT_LABEL);
         assert_eq!(model.middle.content, MiddleContent::Hint(EMPTY_STATE_LABEL));
         assert!(!model.show_chat);
         assert_eq!(model.left.repository_count, "0");
-        assert_eq!(model.left.email, "sam@example.com");
+        assert_eq!(model.left.profile.email, "sam@example.com");
         assert!(model.texts().iter().all(|text| !text.starts_with("Mock:")));
         assert_nothing_forbidden(&model);
     }
@@ -1005,7 +1001,7 @@ mod tests {
             ],
         );
         let model = main_window_model(
-            "sam@example.com",
+            &Profile::new("sam@example.com"),
             std::slice::from_ref(&repository),
             Some(&repository.path),
             Some(folder.path()),
@@ -1068,7 +1064,7 @@ mod tests {
         let mut repository = saved("/nowhere/provenance-missing-folder", vec![]);
         repository.remote_url = "https://me:secret@bitbucket.org/team/app.git".to_owned();
         let model = main_window_model(
-            "sam@example.com",
+            &Profile::new("sam@example.com"),
             std::slice::from_ref(&repository),
             Some(&repository.path),
             None,
@@ -1080,7 +1076,7 @@ mod tests {
     #[test]
     fn no_selection_should_ask_to_select_and_keep_the_chat() {
         let repositories = [saved("/r/app", vec![adr("APP-ADR-001", "accepted", &[])])];
-        let model = main_window_model("sam@example.com", &repositories, None, None);
+        let model = main_window_model(&Profile::new("sam@example.com"), &repositories, None, None);
         assert_eq!(
             model.middle.content,
             MiddleContent::Hint(NO_SELECTION_LABEL)
@@ -1093,7 +1089,7 @@ mod tests {
     fn an_unknown_selected_path_should_fall_back_to_the_hint() {
         let repositories = [saved("/r/app", vec![])];
         let model = main_window_model(
-            "sam@example.com",
+            &Profile::new("sam@example.com"),
             &repositories,
             Some(Path::new("/r/zzz")),
             None,
@@ -1110,13 +1106,16 @@ mod tests {
         imports: Rc<Cell<usize>>,
         syncing: bool,
         refreshes: Rc<Cell<usize>>,
+        profile: Profile,
+        sign_outs: Rc<Cell<usize>>,
     }
 
     impl Render for Harness {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let imports = self.imports.clone();
+            let sign_outs = self.sign_outs.clone();
             view(
-                "sam@example.com",
+                &self.profile,
                 &self.repositories,
                 self.selected.as_deref(),
                 None,
@@ -1127,7 +1126,7 @@ mod tests {
                     let refreshes = self.refreshes.clone();
                     move |_, _, _| refreshes.set(refreshes.get() + 1)
                 },
-                |_, _, _| {},
+                move |_, _, _| sign_outs.set(sign_outs.get() + 1),
                 Some(
                     div()
                         .debug_selector(|| "chat-pane".to_owned())
@@ -1163,8 +1162,107 @@ mod tests {
             imports: counter,
             syncing,
             refreshes: refresh_counter,
+            profile: Profile::new("sam@example.com"),
+            sign_outs: Rc::new(Cell::new(0)),
         });
         (imports, refreshes, cx)
+    }
+
+    fn open_profile(
+        cx: &mut TestAppContext,
+        profile: Profile,
+    ) -> (Rc<Cell<usize>>, &mut VisualTestContext) {
+        let sign_outs = Rc::new(Cell::new(0));
+        let counter = sign_outs.clone();
+        let (_, cx) = cx.add_window_view(|_, _| Harness {
+            repositories: Vec::new(),
+            selected: None,
+            imports: Rc::new(Cell::new(0)),
+            syncing: false,
+            refreshes: Rc::new(Cell::new(0)),
+            profile,
+            sign_outs: counter,
+        });
+        (sign_outs, cx)
+    }
+
+    fn google_profile() -> Profile {
+        Profile {
+            name: Some("Sam Bantham".to_owned()),
+            ..Profile::new("sam@example.com")
+        }
+    }
+
+    fn open_menu(cx: &mut VisualTestContext) {
+        let card = cx.debug_bounds("profile-card").unwrap();
+        cx.simulate_click(card.center(), Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn the_profile_card_should_show_the_google_name_and_hide_the_email_until_clicked(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, cx) = open_profile(cx, google_profile());
+        assert!(cx.debug_bounds("profile-avatar").is_some());
+        assert!(cx.debug_bounds("profile-name").is_some());
+        assert!(cx.debug_bounds("profile-email").is_none());
+        assert!(cx.debug_bounds("sign-out").is_none());
+    }
+
+    #[gpui::test]
+    fn clicking_the_profile_should_open_a_menu_above_it_with_the_email_and_sign_out(
+        cx: &mut TestAppContext,
+    ) {
+        let (sign_outs, cx) = open_profile(cx, google_profile());
+        open_menu(cx);
+        let card = cx.debug_bounds("profile-card").unwrap();
+        let menu = cx.debug_bounds("profile-menu").unwrap();
+        let panel = cx.debug_bounds("left-panel").unwrap();
+        assert!(menu.bottom() <= card.top(), "{menu:?} is not above {card:?}");
+        assert!(menu.left() >= panel.left() && menu.right() <= panel.right());
+        assert!(cx.debug_bounds("profile-email").is_some());
+        let button = cx.debug_bounds("sign-out").unwrap();
+        cx.simulate_click(button.center(), Modifiers::none());
+        assert_eq!(sign_outs.get(), 1);
+        assert!(cx.debug_bounds("profile-menu").is_none(), "the menu stays open after Sign out");
+    }
+
+    #[gpui::test]
+    fn clicking_the_profile_again_or_outside_it_should_close_the_menu(cx: &mut TestAppContext) {
+        let (_, cx) = open_profile(cx, google_profile());
+        open_menu(cx);
+        open_menu(cx);
+        assert!(cx.debug_bounds("profile-menu").is_none());
+        open_menu(cx);
+        assert!(cx.debug_bounds("profile-menu").is_some());
+        let panel = cx.debug_bounds("left-panel").unwrap();
+        cx.simulate_click(gpui::point(panel.right() + px(40.0), px(100.0)), Modifiers::none());
+        assert!(cx.debug_bounds("profile-menu").is_none());
+    }
+
+    #[gpui::test]
+    fn without_a_google_name_the_card_should_show_the_email(cx: &mut TestAppContext) {
+        let (_, cx) = open_profile(cx, Profile::new("sam@example.com"));
+        assert!(cx.debug_bounds("profile-name").is_some());
+        assert!(cx.debug_bounds("profile-avatar").is_some());
+    }
+
+    #[gpui::test]
+    fn a_very_long_name_and_email_should_stay_inside_the_left_panel(cx: &mut TestAppContext) {
+        let profile = Profile {
+            name: Some("n".repeat(300)),
+            ..Profile::new(format!("{}@example.com", "a".repeat(300)))
+        };
+        let (_, cx) = open_profile(cx, profile);
+        open_menu(cx);
+        let panel = cx.debug_bounds("left-panel").unwrap();
+        for selector in ["profile-name", "profile-email", "sign-out", "profile-menu"] {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            assert!(bounds.right() <= panel.right(), "{selector} {bounds:?} leaves {panel:?}");
+            if selector != "profile-menu" {
+                assert!(bounds.size.height < px(40.0), "{selector} {bounds:?} wraps");
+            }
+        }
     }
 
     #[gpui::test]
