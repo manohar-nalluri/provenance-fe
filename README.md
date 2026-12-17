@@ -58,8 +58,11 @@ crates/
   adrhub-app/          the app (one process)
     src/features/      one folder per feature; each exposes a single public surface
       auth/            Google sign-in, Session, login screen
-      home/            placeholder home screen (sample data)
+      home/            Main window: the repositories found by the scan
+      repo_scan/       background Repository scan model (shared by startup and home)
+      startup/         startup screen: live scan progress, hands over after the first batch
     src/theme/         shared colors
+  adrhub-git/          finds git repositories with a remote (reads .git/config)
   adrhub-sync-client/  Sync API client; defines TokenProvider and the 401 retry policy
 docs/adr/              architecture decisions for this repo
 GLOSSARY.md            the app's vocabulary (User, Session, Sign in, Sign out)
@@ -70,3 +73,14 @@ GLOSSARY.md            the app's vocabulary (User, Session, Sign in, Sign out)
 ```sh
 cargo test --workspace
 ```
+
+## Keychain prompts
+
+The refresh token lives in the macOS Keychain, which trusts an app by its code signature. Debug builds are signed ad hoc, so every rebuild looks like a new app and the Keychain asks for its password again. `cargo run` therefore signs the binary through `scripts/sign-and-run.sh` (see `.cargo/config.toml`) with a stable local certificate. One-time setup:
+
+1. Open **Keychain Access**, then menu **Keychain Access > Certificate Assistant > Create a Certificate...**
+2. Name: `provenance-dev`. Identity Type: **Self Signed Root**. Certificate Type: **Code Signing**. Create.
+3. `cargo run`, and choose **Always Allow** once more. Later rebuilds keep that trust.
+
+Check with `codesign -dv --verbose=4 target/debug/provenance-fe` (it should name `provenance-dev`, not `adhoc`). Use another certificate name with `PROVENANCE_SIGNING_IDENTITY`. Without the certificate the app still runs and prints a warning.
+

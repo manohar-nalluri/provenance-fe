@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 adrhub-agent = { path = "../adrhub-agent" }
 adrhub-domain = { path = "../adrhub-domain" }
+adrhub-git = { path = "../adrhub-git" }
 adrhub-mcp = { path = "../adrhub-mcp" }
 adrhub-sync-client = { path = "../adrhub-sync-client" }
 async-channel = "2"
@@ -24,5 +25,6 @@ url = "2"
 
 [dev-dependencies]
 adrhub-agent = { path = "../adrhub-agent", features = ["fake"] }
+gpui = { version = "0.3.0", features = ["test-support"] }
 mongodb = "3.10"
 tempfile = "3"

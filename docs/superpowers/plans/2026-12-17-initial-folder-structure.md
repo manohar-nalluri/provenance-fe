@@ -1,5 +1,7 @@
 # Initial Folder Structure Implementation Plan
 
+Status: executed and verified on 2026-12-17, then revised to match the current design (the `adrhub-hr` and `sync-api` crates and `data/hr-mock` were removed because the app follows the existing backend, and a `features/auth` folder was added for Google sign-in). The checkbox steps are left unticked as the record of the steps.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Create the empty workspace folder tree, then replace `.gitignore`, with no Rust code and no commits.
@@ -32,21 +34,21 @@
 ### Task 1: Create the folder tree
 
 **Files:**
-- Create: an empty `.gitkeep` in each of these 31 folders:
-  - `crates/{adrhub-domain,adrhub-store,adrhub-git,adrhub-hr,adrhub-sync-client,adrhub-mcp,sync-api}/{src,tests}`
+- Create: an empty `.gitkeep` in each of these 27 folders:
+  - `crates/{adrhub-domain,adrhub-store,adrhub-git,adrhub-sync-client,adrhub-mcp}/{src,tests}`
   - `crates/adrhub-app/{assets,tests,src/theme}`
-  - `crates/adrhub-app/src/features/{repo_scan,project_match,access,sync,conflicts,adr_browser,chat,mcp_server,menu_bar,search,status}`
-  - `data/hr-mock`, `packaging/macos`, `scripts`
+  - `crates/adrhub-app/src/features/{auth,repo_scan,project_match,access,sync,conflicts,adr_browser,chat,mcp_server,menu_bar,search,status}`
+  - `packaging/macos`, `scripts`
 
 **Interfaces:**
 - Produces: the tree the later workspace ticket fills in.
 
-- [ ] **Step 1: Write the failing check.** `find . -name .gitkeep -not -path './.claude/*' | wc -l` must print `31`.
+- [ ] **Step 1: Write the failing check.** `find . -name .gitkeep -not -path './.claude/*' | wc -l` must print `27`.
 - [ ] **Step 2: Run it and confirm it fails.** Expected: `0`.
 - [ ] **Step 3: Create the folders and files** with `mkdir -p` and `touch` for each path above.
-- [ ] **Step 4: Verify.** Re-run the Step 1 command. Expected: `31`.
-- [ ] **Step 5: Verify idempotence.** Re-run Step 3, then the Step 1 command. Expected: no errors and still `31`.
-- [ ] **Step 6: Verify nothing else was created.** `find . -type f -not -path './.git/*' -not -path './.claude/*' -not -name .gitkeep` lists only `./.gitignore`, `./CLAUDE.md`, `./Cargo.toml`, `./Cargo.lock`, `./src/main.rs` and the three files under `./docs/`.
+- [ ] **Step 4: Verify.** Re-run the Step 1 command. Expected: `27`.
+- [ ] **Step 5: Verify idempotence.** Re-run Step 3, then the Step 1 command. Expected: no errors and still `27`.
+- [ ] **Step 6: Verify nothing else was created.** `find . -type f -not -path './.git/*' -not -path './.claude/*' -not -name .gitkeep` lists only `./.gitignore`, `./CLAUDE.md`, `./README.md`, `./Cargo.toml`, `./Cargo.lock`, `./src/main.rs` (the hello-world scaffold, still present) and the files under `./docs/` (excluding `target/` and `.superpowers/`, which are ignored).
 
 ### Task 2: Replace `.gitignore`
 
@@ -78,9 +80,9 @@ Expected: no output.
 - [ ] **Step 6: Verify kept paths.**
 
 ```bash
-for p in .env.example docs/adr/Sam-ADR-001_claude-code.md data/hr-mock/.gitkeep scripts/.gitkeep packaging/macos/.gitkeep crates/adrhub-store/tests/.gitkeep crates/adrhub-app/src/features/sync/.gitkeep; do git check-ignore -q "$p" && echo "WRONGLY IGNORED: $p"; done
+for p in .env.example docs/adr/Sam-ADR-001_claude-code.md scripts/.gitkeep packaging/macos/.gitkeep crates/adrhub-store/tests/.gitkeep crates/adrhub-app/src/features/sync/.gitkeep; do git check-ignore -q "$p" && echo "WRONGLY IGNORED: $p"; done
 ```
 
 Expected: no output.
 
-- [ ] **Step 7: Verify visibility and hand off.** `git status --short --untracked-files=all | grep -c .gitkeep` prints `31`. Report `git status --short`. The developer commits and pushes.
+- [ ] **Step 7: Verify visibility and hand off.** `find crates packaging scripts -name .gitkeep | git check-ignore --stdin` prints nothing, which proves no ignore rule hides a `.gitkeep`. Report `git status --short`. The developer commits and pushes.

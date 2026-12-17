@@ -4,6 +4,7 @@ members = [
     "crates/adrhub-sync-client",
     "crates/adrhub-app",
     "crates/adrhub-domain",
+    "crates/adrhub-git",
     "crates/adrhub-mcp",
     "crates/adrhub-agent",
 ]

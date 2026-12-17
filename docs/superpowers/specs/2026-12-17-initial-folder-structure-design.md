@@ -22,7 +22,7 @@ ADR Hub keeps one set of architecture decisions per team so every developer's ag
 
 - Cargo workspace with one app process (approach A). Alternatives rejected: a single app crate (domain and MCP tangled with the UI, API cannot share types) and a workspace with a background daemon (two processes and IPC the spec does not need).
 - The ADR file format and naming are in the repo `CLAUDE.md` and are final as drawn on the team whiteboard.
-- The local ADR DB is a bundled `mongod`, and the hub is MongoDB behind a Sync API in this repo. MongoDB's server license (SSPL) needs a check before distribution beyond the organization.
+- The local ADR DB is a bundled `mongod`, and the hub is the existing backend `provenance-be`. MongoDB's server license (SSPL) needs a check before distribution beyond the organization.
 
 ## Structure
 
@@ -35,18 +35,15 @@ ADR Hub keeps one set of architecture decisions per team so every developer's ag
 │   ├── adrhub-domain/{src,tests}
 │   ├── adrhub-store/{src,tests}
 │   ├── adrhub-git/{src,tests}
-│   ├── adrhub-hr/{src,tests}
 │   ├── adrhub-sync-client/{src,tests}
 │   ├── adrhub-mcp/{src,tests}
-│   ├── sync-api/{src,tests}
 │   └── adrhub-app/
 │       ├── assets/
 │       ├── tests/
 │       └── src/
 │           ├── theme/
-│           └── features/{repo_scan,project_match,access,sync,conflicts,
+│           └── features/{auth,repo_scan,project_match,access,sync,conflicts,
 │                         adr_browser,chat,mcp_server,menu_bar,search,status}/
-├── data/hr-mock/
 ├── docs/{adr,superpowers/specs,superpowers/plans}/
 ├── packaging/macos/
 └── scripts/
@@ -126,7 +123,7 @@ CLAUDE.local.md
 
 ## Done when
 
-- Every leaf folder above exists and is held by a `.gitkeep` (31 files), and nothing else new exists besides the docs and the ADR.
+- Every leaf folder above exists and is held by a `.gitkeep` (27 files; `adrhub-hr`, `sync-api` and `data/hr-mock` were removed because the app follows the existing backend, and `features/auth` was added for sign-in), and nothing else new exists besides the docs and the ADR.
 - `.gitignore` matches the block above, and every `.gitkeep` shows in `git status`.
 - No tracked file changed, and nothing is committed, staged or pushed by the assistant.
 
