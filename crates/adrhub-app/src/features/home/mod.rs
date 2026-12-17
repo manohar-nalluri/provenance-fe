@@ -1012,7 +1012,7 @@ mod tests {
             skill: SkillChoice::None,
             command: "/bin/true".into(),
         };
-        repository.guardrails = Some(guardrails::add(&repository.path, &choice).unwrap());
+        repository.guardrails = Some(guardrails::add(&repository.path, &choice, &[]).unwrap());
         let after = guardrails_of(&repository);
         assert_eq!(after.warning, None);
         assert_eq!(after.action_label, REMOVE_GUARDRAILS_LABEL);

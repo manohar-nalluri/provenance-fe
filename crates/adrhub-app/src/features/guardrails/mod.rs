@@ -24,6 +24,24 @@ const VERSION_PREFIX: &str = "<!-- provenance-guardrails v";
 const HOOK_START: &str = "# >>> Provenance Guardrails (Remove Guardrails in the app takes this out) >>>";
 const HOOK_END: &str = "# <<< Provenance Guardrails <<<";
 
+/// Markers around the block Add Guardrails appends to the User's review skill.
+pub const SKILL_BLOCK_START: &str = "<!-- provenance:guardrails -->";
+pub const SKILL_BLOCK_END: &str = "<!-- /provenance:guardrails -->";
+
+/// The block in the User's review skill. It names no repository, so one block serves every
+/// repository with Guardrails and does nothing in the others.
+fn skill_block() -> String {
+    format!(
+        "{SKILL_BLOCK_START}
+## Provenance Guardrails
+
+If the repository you are reviewing has `{GUARDRAILS_FILE}` at its root, also follow it
+(Decision Review) as part of this review. Otherwise ignore this section.
+{SKILL_BLOCK_END}
+"
+    )
+}
+
 /// What to install.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
@@ -39,6 +57,8 @@ pub struct Choice {
 pub enum SkillChoice {
     /// The User has none: install the app's own Decision Review skill in the repository.
     None,
+    /// The `SKILL.md` of the User's own review skill: append the Guardrails block to it.
+    Skill(PathBuf),
 }
 
 /// Text appended to a file that may have existed before: Remove strips exactly `text`, and
@@ -66,6 +86,10 @@ pub struct Installed {
     pub files: Vec<PathBuf>,
     /// Folders Add created, outermost first.
     pub folders: Vec<PathBuf>,
+    /// The block appended to the User's review skill. Empty `text` when the skill already had
+    /// the block (another repository added it).
+    #[serde(default)]
+    pub skill_block: Option<Appended>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +105,8 @@ pub enum Staleness {
     OldFile,
     /// The pre-commit hook the User chose is gone.
     HookMissing,
+    /// The block in the User's review skill is gone (a plugin update rewrote the skill, say).
+    SkillBlockMissing,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -89,21 +115,31 @@ pub enum GuardrailsError {
     NotAGitCheckout(PathBuf),
     #[error("{} already exists and was not written by Provenance", .0.display())]
     AlreadyThere(PathBuf),
+    #[error("the review skill {} is not there", .0.display())]
+    SkillMissing(PathBuf),
     #[error("could not write Guardrails: {0}")]
     Io(#[from] std::io::Error),
 }
 
-/// Installs Guardrails in the repository at `repo`. Nothing is written if it fails before
-/// writing; a failure while writing undoes what was written.
-pub fn add(repo: &Path, choice: &Choice) -> Result<Installed, GuardrailsError> {
+/// Installs Guardrails in the repository at `repo`. `others` are the other repositories'
+/// Guardrails: a review skill they already extended keeps its one block. Nothing is written if
+/// it fails before writing; a failure while writing undoes what was written.
+pub fn add(repo: &Path, choice: &Choice, others: &[Installed]) -> Result<Installed, GuardrailsError> {
     let exclude_path = git_path(repo, "info/exclude")?;
     let hooks_dir = git_path(repo, "hooks")?;
     let guide = repo.join(GUARDRAILS_FILE);
     let skill_dir = repo.join(LOCAL_SKILL_DIR);
-    for taken in [&guide, &skill_dir] {
-        if taken.exists() {
-            return Err(GuardrailsError::AlreadyThere(taken.clone()));
+    if guide.exists() {
+        return Err(GuardrailsError::AlreadyThere(guide));
+    }
+    match &choice.skill {
+        SkillChoice::None if skill_dir.exists() => {
+            return Err(GuardrailsError::AlreadyThere(skill_dir));
         }
+        SkillChoice::Skill(skill) if !skill.is_file() => {
+            return Err(GuardrailsError::SkillMissing(skill.clone()));
+        }
+        _ => {}
     }
 
     let mut installed = Installed {
@@ -117,14 +153,29 @@ pub fn add(repo: &Path, choice: &Choice) -> Result<Installed, GuardrailsError> {
         hook: None,
         files: Vec::new(),
         folders: Vec::new(),
+        skill_block: None,
     };
     let result = (|| {
         write_new(&guide, &guardrails_file(&choice.command), &mut installed)?;
         let mut excluded = vec![format!("/{GUARDRAILS_FILE}")];
-        match choice.skill {
+        match &choice.skill {
             SkillChoice::None => {
                 write_new(&skill_dir.join("SKILL.md"), LOCAL_SKILL, &mut installed)?;
                 excluded.push(format!("/{LOCAL_SKILL_DIR}/"));
+            }
+            SkillChoice::Skill(skill) => {
+                let mut block = insert_skill_block(skill)?;
+                if block.text.is_empty() {
+                    // Already there: remember what the repository that added it appended.
+                    if let Some(theirs) = others
+                        .iter()
+                        .filter_map(|o| o.skill_block.as_ref())
+                        .find(|b| b.path == *skill && !b.text.is_empty())
+                    {
+                        block.text = theirs.text.clone();
+                    }
+                }
+                installed.skill_block = Some(block);
             }
         }
         let lines: String = excluded
@@ -153,14 +204,31 @@ pub fn add(repo: &Path, choice: &Choice) -> Result<Installed, GuardrailsError> {
     match result {
         Ok(()) => Ok(installed),
         Err(e) => {
-            let _ = remove(repo, &installed);
+            let _ = remove(repo, &installed, &[]);
             Err(e)
         }
     }
 }
 
 /// Takes out everything `installed` records, leaving the repository as it was before Add.
-pub fn remove(_repo: &Path, installed: &Installed) -> Result<(), GuardrailsError> {
+/// The block in the User's review skill stays while one of `others` (the other repositories'
+/// Guardrails) still uses that skill.
+pub fn remove(
+    _repo: &Path,
+    installed: &Installed,
+    others: &[Installed],
+) -> Result<(), GuardrailsError> {
+    if let Some(block) = &installed.skill_block {
+        let shared = others.iter().any(|other| {
+            other
+                .skill_block
+                .as_ref()
+                .is_some_and(|b| b.path == block.path)
+        });
+        if !shared {
+            remove_skill_block(block)?;
+        }
+    }
     if let Some(hook) = &installed.hook {
         unappend(hook)?;
     }
@@ -178,9 +246,16 @@ pub fn remove(_repo: &Path, installed: &Installed) -> Result<(), GuardrailsError
     Ok(())
 }
 
-/// Rewrites the Guardrails file with this app's version.
+/// The launch check: rewrites the Guardrails file with this app's version and puts back a
+/// review-skill block that went missing. A removed hook is left removed: the User may have
+/// meant it.
 pub fn refresh(repo: &Path, installed: &Installed) -> Result<(), GuardrailsError> {
     fs::write(repo.join(GUARDRAILS_FILE), guardrails_file(&installed.command))?;
+    if let Some(block) = &installed.skill_block
+        && block.path.is_file()
+    {
+        insert_skill_block(&block.path)?;
+    }
     Ok(())
 }
 
@@ -202,11 +277,216 @@ pub fn status(repo: &Path, installed: Option<&Installed>) -> Status {
             stale.push(Staleness::HookMissing);
         }
     }
+    if let Some(block) = &installed.skill_block {
+        let present =
+            fs::read_to_string(&block.path).is_ok_and(|t| t.contains(SKILL_BLOCK_START));
+        if !present {
+            stale.push(Staleness::SkillBlockMissing);
+        }
+    }
     if stale.is_empty() {
         Status::Added
     } else {
         Status::OutOfDate(stale)
     }
+}
+
+/// Appends the Guardrails block to the skill at `skill`, after a blank line, unless it is
+/// already there.
+fn insert_skill_block(skill: &Path) -> Result<Appended, GuardrailsError> {
+    let current = fs::read_to_string(skill)?;
+    if current.contains(SKILL_BLOCK_START) {
+        return Ok(Appended {
+            path: skill.to_owned(),
+            text: String::new(),
+            created: false,
+            previous_mode: None,
+        });
+    }
+    let separator = if current.is_empty() || current.ends_with("\n\n") {
+        ""
+    } else if current.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    let text = format!("{separator}{}", skill_block());
+    fs::write(skill, format!("{current}{text}"))?;
+    Ok(Appended {
+        path: skill.to_owned(),
+        text,
+        created: false,
+        previous_mode: None,
+    })
+}
+
+/// Takes the Guardrails block out of a review skill: exactly what was appended when it is
+/// still there as appended, otherwise whatever lies between the markers.
+fn remove_skill_block(block: &Appended) -> Result<(), GuardrailsError> {
+    let Ok(current) = fs::read_to_string(&block.path) else {
+        return Ok(());
+    };
+    if !block.text.is_empty() && current.contains(&block.text) {
+        return unappend(block);
+    }
+    let (Some(start), Some(end)) = (
+        current.find(SKILL_BLOCK_START),
+        current.find(SKILL_BLOCK_END),
+    ) else {
+        return Ok(());
+    };
+    if end < start {
+        return Ok(());
+    }
+    let mut end = end + SKILL_BLOCK_END.len();
+    if current[end..].starts_with('\n') {
+        end += 1;
+    }
+    fs::write(&block.path, format!("{}{}", &current[..start], &current[end..]))?;
+    Ok(())
+}
+
+/// Where a review skill was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillSource {
+    /// `~/.claude/skills`.
+    Global,
+    /// An installed Claude Code plugin, by name.
+    Plugin(String),
+    /// The repository's own `.claude/skills`.
+    Repository,
+}
+
+impl SkillSource {
+    pub fn label(&self) -> String {
+        match self {
+            SkillSource::Global => "global".to_owned(),
+            SkillSource::Plugin(name) => format!("plugin {name}"),
+            SkillSource::Repository => "this repository".to_owned(),
+        }
+    }
+}
+
+/// A skill the User could pick as their review skill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundSkill {
+    pub name: String,
+    pub source: SkillSource,
+    /// Its `SKILL.md`.
+    pub path: PathBuf,
+}
+
+/// The skills Claude Code would load for the repository at `repo`: the User's global skills
+/// under `home`, the skills of installed plugins, and the repository's own (except the
+/// Decision Review skill Guardrails write there). Sorted by name.
+pub fn discover_skills(home: &Path, repo: &Path) -> Vec<FoundSkill> {
+    let claude = home.join(".claude");
+    let mut found = Vec::new();
+    for path in skill_files(&claude.join("skills")) {
+        found.push(found_skill(path, SkillSource::Global));
+    }
+    for (plugin, install_path) in installed_plugins(&claude.join("plugins/installed_plugins.json")) {
+        for path in skill_files(&install_path.join("skills")) {
+            found.push(found_skill(path, SkillSource::Plugin(plugin.clone())));
+        }
+    }
+    let ours = repo.join(LOCAL_SKILL_DIR).join("SKILL.md");
+    for path in skill_files(&repo.join(".claude/skills")) {
+        if path != ours {
+            found.push(found_skill(path, SkillSource::Repository));
+        }
+    }
+    found.sort_by(|a, b| (&a.name, a.source.label()).cmp(&(&b.name, b.source.label())));
+    found
+}
+
+/// The skills whose name or source contains `query`, ignoring case.
+pub fn filter_skills<'a>(skills: &'a [FoundSkill], query: &str) -> Vec<&'a FoundSkill> {
+    let query = query.trim().to_lowercase();
+    skills
+        .iter()
+        .filter(|s| {
+            query.is_empty()
+                || s.name.to_lowercase().contains(&query)
+                || s.source.label().to_lowercase().contains(&query)
+        })
+        .collect()
+}
+
+fn found_skill(path: PathBuf, source: SkillSource) -> FoundSkill {
+    let from_folder = path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| frontmatter_name(&text))
+        .unwrap_or(from_folder);
+    FoundSkill { name, source, path }
+}
+
+/// The `name:` of a skill's YAML frontmatter.
+fn frontmatter_name(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    lines
+        .take_while(|l| l.trim() != "---")
+        .find_map(|l| l.strip_prefix("name:"))
+        .map(|n| n.trim().trim_matches(['"', '\'']).to_owned())
+        .filter(|n| !n.is_empty())
+}
+
+/// Every `SKILL.md` below `dir` (skills may be grouped in folders), not following links.
+fn skill_files(dir: &Path) -> Vec<PathBuf> {
+    const MAX_DEPTH: usize = 4;
+    let mut found = Vec::new();
+    let mut stack = vec![(dir.to_owned(), 0)];
+    while let Some((folder, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && depth < MAX_DEPTH {
+                stack.push((path, depth + 1));
+            } else if kind.is_file() && path.file_name().is_some_and(|n| n == "SKILL.md") {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// `(plugin name, install path)` of every installed plugin, from Claude Code's registry.
+fn installed_plugins(registry: &Path) -> Vec<(String, PathBuf)> {
+    let Some(json) = fs::read_to_string(registry)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(plugins) = json.get("plugins").and_then(|p| p.as_object()) else {
+        return Vec::new();
+    };
+    plugins
+        .iter()
+        .flat_map(|(key, installs)| {
+            let name = key.split('@').next().unwrap_or(key).to_owned();
+            installs
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i.get("installPath")?.as_str().map(PathBuf::from))
+                .map(move |path| (name.clone(), path))
+        })
+        .collect()
 }
 
 fn file_version(text: &str) -> Option<u32> {
