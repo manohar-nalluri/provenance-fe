@@ -55,12 +55,17 @@ fn handoffs_in(dir: &Path) -> Vec<hook::Handoff> {
         .unwrap_or_default()
 }
 
+/// Records in ADR Hub (`.0`) and the files `mark_reconciled` reports as undecided (`.1`).
 #[derive(Default)]
-struct FakeHub(Mutex<Vec<HubRecord>>);
+struct FakeHub(Mutex<Vec<HubRecord>>, Mutex<Vec<String>>);
 
 impl HubRecords for FakeHub {
     fn records(&self, _: &Project) -> Result<Vec<HubRecord>, String> {
         Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn mark_reconciled(&self, _: &Project) -> Result<Vec<String>, String> {
+        Ok(self.1.lock().unwrap().clone())
     }
 }
 
@@ -244,6 +249,41 @@ fn the_goal_lists_the_files_and_the_same_id_conflicts() {
     for tool in ["import_adr_file", "skip_adr_file", "list_adrs", "superseded_by", "pass the status the file records"] {
         assert!(goal.contains(tool), "{tool} missing: {goal}");
     }
+}
+
+#[test]
+fn the_goal_asks_for_the_blocked_paths_and_every_kind_of_file() {
+    let goal = reconciliation_goal(Path::new("/r"), &[], &[]);
+    for needed in [
+        "get_guide",
+        "`reconciliation`",
+        "record_blocked_paths",
+        "import_spec_file",
+        "import_glossary_file",
+        "every file under them",
+    ] {
+        assert!(goal.contains(needed), "{needed} missing: {goal}");
+    }
+}
+
+#[test]
+fn a_done_task_marks_the_project_reconciled_or_keeps_the_files_left_undecided() {
+    let hub = Arc::new(FakeHub::default());
+    *hub.1.lock().unwrap() = vec!["specs/001-tax/spec.md".into()];
+    let world = World::build(Options { hub: hub.clone(), ..Default::default() }, |_| {});
+    assert_eq!(world.reconciliation.undecided(&pid()), None, "nothing checked yet");
+    world.driver.push_script(FakeScript::new().on_user_message(fixture("chat_permission_allowed")));
+    let task = world.reconciliation.start(&world.project()).unwrap();
+    until_state(&task.events, ConversationState::Done);
+    eventually("undecided files kept", || {
+        world.reconciliation.undecided(&pid()) == Some(vec!["specs/001-tax/spec.md".to_owned()])
+    });
+
+    hub.1.lock().unwrap().clear();
+    world.driver.push_script(FakeScript::new().on_user_message(fixture("chat_permission_allowed")));
+    let again = world.reconciliation.start(&world.project()).unwrap();
+    until_state(&again.events, ConversationState::Done);
+    eventually("reconciled", || world.reconciliation.undecided(&pid()) == Some(vec![]));
 }
 
 #[test]
@@ -647,4 +687,62 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
 
     eventually("upload released", || world.gate.may_upload(&pid()));
     assert_eq!(*world.uploads.lock().unwrap(), [ORIGIN]);
+}
+
+// ---- the clean-up commit after reconciliation ---------------------------------------------
+
+#[test]
+fn only_imported_files_are_cleaned_up() {
+    use adrhub_mcp::reconciliation::{LogEntry, Outcome};
+    // Built the way the Local DB hands entries back (extended JSON for the id and date).
+    let entry = |file: &str, outcome: Outcome| -> LogEntry {
+        let mut v = serde_json::to_value(&outcome).unwrap();
+        v["task"] = json!("t");
+        v["project_id"] = json!({"$oid": "65a000000000000000000000"});
+        v["file"] = json!(file);
+        v["reason"] = json!("r");
+        v["at"] = json!({"$date": {"$numberLong": "0"}});
+        serde_json::from_value(v).unwrap()
+    };
+    let log = vec![
+        entry("docs/adr/0001.md", Outcome::Imported { adr_id: "a".into(), status: "accepted".into(), supersedes: vec![], superseded_by: None }),
+        entry("docs/adr/0002.md", Outcome::NotImported),
+        entry("specs/001/spec.md", Outcome::SpecImported { spec_id: "s".into() }),
+        entry("CONTEXT.md", Outcome::GlossaryImported { concepts: vec![] }),
+        entry("specs", Outcome::Blocked),
+    ];
+    assert_eq!(imported_files(&log), ["CONTEXT.md", "docs/adr/0001.md", "specs/001/spec.md"]);
+}
+
+#[test]
+fn the_cleanup_commit_removes_imported_files_and_points_claude_md_to_adr_hub() {
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    git(dir, &["init", "-q"]);
+    git(dir, &["config", "user.email", "sam@example.com"]);
+    git(dir, &["config", "user.name", "Sam"]);
+    write(dir, "docs/adr/0001.md", "# Use Postgres\n");
+    write(dir, "docs/adr/0002.md", "# Left out\n");
+    write(dir, "CLAUDE.md", "# Team rules\n\nUse tabs.\n");
+    write(dir, "src/lib.rs", "");
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "start"]);
+    write(dir, "src/lib.rs", "// work in progress\n");
+    git(dir, &["add", "src/lib.rs"]);
+
+    cleanup_commit(dir, &["docs/adr/0001.md".to_owned()]).unwrap();
+
+    assert!(!dir.join("docs/adr/0001.md").exists());
+    assert!(dir.join("docs/adr/0002.md").exists(), "left-out files stay");
+    let claude = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
+    assert!(claude.starts_with("# Team rules\n\nUse tabs.\n"), "{claude}");
+    assert!(claude.contains("ADR Hub"), "{claude}");
+    let changed = Command::new("git").args(["show", "--name-only", "--format=", "HEAD"]).current_dir(dir).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&changed.stdout).trim(), "CLAUDE.md\ndocs/adr/0001.md");
+    let staged = Command::new("git").args(["diff", "--cached", "--name-only"]).current_dir(dir).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&staged.stdout).trim(), "src/lib.rs", "the developer's staged work is left alone");
+
+    cleanup_commit(dir, &[]).unwrap_or_default();
+    let again = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
+    assert_eq!(again.matches("ADR Hub note").count(), 1, "the note is added once: {again}");
 }

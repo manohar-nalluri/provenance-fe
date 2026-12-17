@@ -8,11 +8,13 @@ use std::{
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
 };
 
-use adrhub_agent::{Agent, AgentError, ConversationEvent, ConversationId, Events, Project, ResumeNotice, Started};
+use adrhub_agent::{
+    Agent, AgentError, ConversationEvent, ConversationId, ConversationState, Events, Project, ResumeNotice, Started,
+};
 use adrhub_domain::ProjectId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -58,6 +60,11 @@ pub struct HubRecord {
 /// Reads the records already in ADR Hub (the Local DB) for a Project.
 pub trait HubRecords: Send + Sync {
     fn records(&self, project: &Project) -> Result<Vec<HubRecord>, String>;
+
+    /// Marks the Project Reconciled (adrhub-mcp ADR 0013) once every file under its Blocked
+    /// Paths has been imported or left out. Returns the files still undecided; empty means it
+    /// is now Reconciled and the Enforcement Hooks apply.
+    fn mark_reconciled(&self, project: &Project) -> Result<Vec<String>, String>;
 }
 
 /// The repo's ADR files, sorted by path. A missing ADR folder means none.
@@ -115,11 +122,19 @@ pub struct Reconciliation {
     agent: Agent,
     hub: Arc<dyn HubRecords>,
     gate: Arc<InitialUploadGate>,
+    /// Per Project, the files the last Done Task left undecided (empty: Reconciled).
+    undecided: Arc<Mutex<BTreeMap<ProjectId, Vec<String>>>>,
 }
 
 impl Reconciliation {
     pub fn new(agent: Agent, hub: Arc<dyn HubRecords>, gate: Arc<InitialUploadGate>) -> Self {
-        Self { agent, hub, gate }
+        Self { agent, hub, gate, undecided: Default::default() }
+    }
+
+    /// The files under the Project's Blocked Paths that its last finished reconciliation
+    /// Task left undecided: empty once it is Reconciled; `None` before any Task finished.
+    pub fn undecided(&self, project: &ProjectId) -> Option<Vec<String>> {
+        self.undecided.lock().unwrap().get(project).cloned()
     }
 
     /// Start reconciling `project` (an explicit User action). The returned stream
@@ -150,10 +165,23 @@ impl Reconciliation {
     fn follow(&self, project: ProjectId, task: ConversationId, source: Events) -> Events {
         let (tx, rx) = async_channel::unbounded();
         let gate = self.gate.clone();
+        let hub = self.hub.clone();
+        let undecided = self.undecided.clone();
+        let checkout = self.agent.conversation(&task).map(|c| c.project);
         thread::spawn(move || {
             while let Ok(event) = source.recv_blocking() {
                 if let ConversationEvent::StateChanged(state) = &event {
                     gate.observe(&project, &task, state);
+                    if *state == ConversationState::Done
+                        && let Some(checkout) = &checkout
+                    {
+                        match hub.mark_reconciled(checkout) {
+                            Ok(files) => {
+                                undecided.lock().unwrap().insert(project.clone(), files);
+                            }
+                            Err(e) => eprintln!("provenance: could not mark {} reconciled: {e}", project.0),
+                        }
+                    }
                 }
                 let _ = tx.try_send(event);
             }
@@ -199,6 +227,14 @@ pub fn reconciliation_goal(repo: &Path, files: &[AdrFile], hub: &[HubRecord]) ->
         }
         goal.push('\n');
     }
+    goal.push_str(
+        "The repo may also keep decisions, Specs and glossaries elsewhere, depending on its \
+         spec-driven framework. First read get_guide topic `reconciliation`, find every such \
+         folder or file, and record them with record_blocked_paths. Then decide every file under \
+         them: ADR files as below; Spec files with import_spec_file; glossary files with \
+         import_glossary_file; or leave a file out with skip_adr_file. Once every file under \
+         them is decided, the Agent is kept away from those paths and uses ADR Hub instead.\n\n",
+    );
     goal.push_str(
         "Decide every ADR file with exactly one of:\n\
          - import it as it is (import_adr_file);\n\

@@ -9,7 +9,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use adrhub_agent::ProjectId;
+use adrhub_agent::{Project, ProjectId};
 use adrhub_git::{GitRunner, SystemGit, normalize_remote_url, redact_credentials};
 use adrhub_sync_client::RejectReason;
 use gpui::{
@@ -23,7 +23,7 @@ use crate::{
     features::{
         auth::{Auth, EndReason, LoginView, SessionEvent},
         chat::{self, ChatPane, ChatStore},
-        conflicts::GateStatus,
+        conflicts::{AppCardBackend, CardBackend, GateStatus, ReconciliationCard},
         guardrails::{
             self,
             view::{DialogEvent, GuardrailsDialog},
@@ -132,6 +132,8 @@ struct Root {
     chat: Option<Entity<ChatPane>>,
     /// Who is signed in, for the profile card; `None` while signed out.
     profile: Option<home::Profile>,
+    /// The Selected repository's Reconciliation card; `None` while signed out.
+    reconciliation: Option<Entity<ReconciliationCard>>,
 }
 
 fn home_folder() -> Option<PathBuf> {
@@ -311,6 +313,7 @@ impl Root {
             sync_timer: None,
             chat: None,
             profile: None,
+            reconciliation: None,
         }
     }
 
@@ -438,6 +441,14 @@ impl Root {
             )),
         };
         self.chat = Some(cx.new(|cx| ChatPane::new(agent, store, cx)));
+        let backend = cx.try_global::<AgentServices>().map(|services| {
+            Arc::new(AppCardBackend {
+                reconciliation: services.reconciliation.clone(),
+                gate: services.gate.clone(),
+                hub: services.hub.clone(),
+            }) as Arc<dyn CardBackend>
+        });
+        self.reconciliation = Some(cx.new(|_| ReconciliationCard::new(backend)));
         self.screen = Screen::SignedIn { email, selected };
         self.sync_chat(cx);
         self.sync_timer = Some(cx.spawn(async move |this, cx| {
@@ -568,6 +579,13 @@ impl Root {
                 }),
             _ => None,
         };
+        if let Some(card) = self.reconciliation.clone() {
+            let project = selection.as_ref().map(|s| Project {
+                id: s.project.clone(),
+                working_folder: s.path.clone(),
+            });
+            card.update(cx, |card, cx| card.select(project, cx));
+        }
         chat.update(cx, |pane, cx| pane.select(selection, cx));
     }
 
@@ -919,6 +937,7 @@ impl Root {
         self.end_signed_in_state(cx);
         self.chat = None;
         self.profile = None;
+        self.reconciliation = None;
         if let Screen::SignedOut(login) = &self.screen {
             login.update(cx, |login, cx| login.show_reason(reason, cx));
         } else if let Some(auth) = self.auth.clone() {
@@ -1033,6 +1052,7 @@ impl Render for Root {
                     cx.listener(|this, _, _, cx| this.guardrails_clicked(cx)),
                     &on_accept_checks,
                     self.chat.clone().map(|chat| chat.into_any_element()),
+                    self.reconciliation.clone().map(|card| card.into_any_element()),
                 );
                 let dialog = self.guardrails_dialog.as_ref().map(|(d, _)| d.clone());
                 div()

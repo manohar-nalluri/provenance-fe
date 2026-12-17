@@ -82,10 +82,24 @@ Fetching a **Decision Record** by the **ADR ID** cited in a code comment. Always
 Fetching the **Decision Records** tagged with a **Concept**, after resolving an **Alias** to it.
 
 **Lookup by Files**:
-The fallback: fetching every **Decision Record** whose **Affects** cover the files being changed.
+The fallback: fetching every **Decision Record** whose **Affects** cover the files being changed. Run by the **Enforcement Hooks** before an edit, for the records not already in the **Agent**'s context (ADR 0014).
 
 **Default Results**:
 The **Pending** and **Accepted** **Decision Records** a lookup returns unless **Rejected** or **Superseded** ones are asked for.
+
+### Enforcement
+
+**Reconciled**:
+A **Project** whose repo files under its **Blocked Paths** have all been imported into the **Local DB** or deliberately left out. Only a Reconciled **Project** is enforced.
+_Avoid_: synced, migrated
+
+**Blocked Path**:
+A repo path where a **Project**'s spec-driven framework keeps decisions, **Specs** or glossaries, which the **Enforcement Hooks** keep the **Agent** from reading or writing. Detected during reconciliation or learned from content; never hard-coded.
+_Avoid_: ADR folder, protected path
+
+**Enforcement Hooks**:
+The Claude Code hooks, served by this server, that deny access to **Blocked Paths** and run **Lookup by Files**, redirecting the **Agent** to the ADR Hub tools. The hard layer, beside the instructions (the soft layer).
+_Avoid_: guards, git hooks
 
 ### Context
 

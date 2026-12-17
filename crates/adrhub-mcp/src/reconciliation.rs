@@ -42,6 +42,12 @@ pub enum Outcome {
     },
     /// Left out of the Local DB; the file stays in the repo.
     NotImported,
+    /// A Spec file imported as the Spec `spec_id`.
+    SpecImported { spec_id: String },
+    /// A glossary file whose terms were added to, or merged into, these Concepts.
+    GlossaryImported { concepts: Vec<String> },
+    /// Recorded as a Blocked Path (`file` is the path): not a decision about a file.
+    Blocked,
 }
 
 /// One entry of a Task's change log.
@@ -56,6 +62,29 @@ pub struct LogEntry {
     /// Why, in the Agent's words.
     pub reason: String,
     pub at: DateTime,
+}
+
+/// How a Blocked Path got on a Project's list (ADR 0012).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedPathSource {
+    /// Recorded by the reconciliation Task from the repo's framework.
+    Detected,
+    /// Added after the content check denied a write there.
+    Learned,
+    /// Added by the developer in the Mac app.
+    Manual,
+}
+
+/// A repo path the Enforcement Hooks keep the Agent away from. Repo-relative; like Affects, it
+/// covers itself and everything under it, and a trailing `/` makes no difference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedPath {
+    pub path: String,
+    pub source: BlockedPathSource,
+    /// Why it is blocked; empty for paths the developer added.
+    pub reason: String,
+    pub added_at: DateTime,
 }
 
 pub(crate) async fn record(db: &Db, entry: &LogEntry) -> Result<(), DbError> {
@@ -91,6 +120,66 @@ pub(crate) async fn entries(db: &Db, task: &str) -> Result<Vec<LogEntry>, DbErro
             log
         }
     })
+}
+
+/// Every change-log entry of a Project, from any Task, oldest first.
+async fn project_log(db: &Db, project_id: ObjectId) -> Result<Vec<LogEntry>, DbError> {
+    let mut log: Vec<LogEntry> = match db {
+        Db::Mongo(db) => {
+            db.collection::<LogEntry>(RECONCILIATION_LOG)
+                .find(doc! { "project_id": project_id })
+                .await?
+                .try_collect()
+                .await?
+        }
+        Db::File(f) => f.read(|d| d.all::<LogEntry>(RECONCILIATION_LOG, Some(project_id)))?,
+    };
+    log.sort_by_key(|e| e.at);
+    Ok(log)
+}
+
+/// Every file of a Project a Task has imported or left out, repo-relative.
+async fn decided_files(db: &Db, project_id: ObjectId) -> Result<Vec<String>, DbError> {
+    Ok(project_log(db, project_id)
+        .await?
+        .into_iter()
+        .filter(|e| e.outcome != Outcome::Blocked)
+        .map(|e| e.file)
+        .collect())
+}
+
+/// The files of the checkout at `root` that `blocked` covers, repo-relative and sorted.
+fn files_under(root: &Path, blocked: &[BlockedPath]) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    // Like Affects: a path covers itself and everything under it; trailing slashes don't matter.
+    for b in blocked {
+        let rel = b.path.trim_end_matches('/');
+        let full = root.join(rel);
+        if full.is_dir() {
+            walk(root, &full, &mut files);
+        } else if full.is_file() {
+            files.push(rel.to_owned());
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
 }
 
 /// A record already in the Local DB, as reconciliation needs to see it.
@@ -169,6 +258,8 @@ pub enum LocalDbError {
     NotLinked(String),
     #[error("`{0}` is not a status (pending, accepted, rejected or superseded)")]
     UnknownStatus(String),
+    #[error("no import or skip yet for: {}", .0.join(", "))]
+    Unaccounted(Vec<String>),
     #[error("the hub sent an invalid record `{0}`")]
     InvalidHubRecord(String),
     #[error("the Local DB could not be reached: {0}")]
@@ -385,6 +476,81 @@ impl LocalDb {
             .filter(|d| d.status == store::Status::Pending)
             .map(|d| d.adr_id)
             .collect())
+    }
+
+    /// The Blocked Paths of the linked Project `identifier`.
+    pub async fn blocked_paths(&self, identifier: &str) -> Result<Vec<BlockedPath>, LocalDbError> {
+        Ok(self.project_of(identifier).await?.blocked_paths)
+    }
+
+    /// Sets the Blocked Paths of the linked Project `identifier`, as the developer edits them
+    /// in the app. Paths already on the list keep how they were found; new ones are `manual`.
+    pub async fn set_blocked_paths(
+        &self,
+        identifier: &str,
+        paths: &[String],
+    ) -> Result<(), LocalDbError> {
+        let existing = self.project_of(identifier).await?.blocked_paths;
+        let key = |p: &str| p.trim_end_matches('/').to_owned();
+        let now = DateTime::now();
+        let paths: Vec<BlockedPath> = paths
+            .iter()
+            .map(|path| {
+                existing
+                    .iter()
+                    .find(|b| key(&b.path) == key(path))
+                    .map(|b| BlockedPath { path: path.clone(), ..b.clone() })
+                    .unwrap_or_else(|| BlockedPath {
+                        path: path.clone(),
+                        source: BlockedPathSource::Manual,
+                        reason: String::new(),
+                        added_at: now,
+                    })
+            })
+            .collect();
+        if store::set_blocked_paths(&self.db, identifier, &paths).await? {
+            Ok(())
+        } else {
+            Err(LocalDbError::NotLinked(identifier.to_owned()))
+        }
+    }
+
+    /// Marks the Project of the repo at `repo_path` Reconciled (ADR 0013), once every file under
+    /// its Blocked Paths has been imported or left out by a Task. Otherwise refuses with
+    /// [`LocalDbError::Unaccounted`], listing the files still without a decision.
+    pub async fn mark_reconciled(&self, repo_path: &Path) -> Result<(), LocalDbError> {
+        let repo = project::read_repo(repo_path, self.git_global_config.as_deref())
+            .await
+            .map_err(|e| LocalDbError::Repo(e.to_string()))?;
+        let project = self.project_of(&repo.identifier).await?;
+        let decided = decided_files(&self.db, project.id).await?;
+        let unaccounted: Vec<String> = files_under(&repo.root, &project.blocked_paths)
+            .into_iter()
+            .filter(|f| !decided.contains(f))
+            .collect();
+        if !unaccounted.is_empty() {
+            return Err(LocalDbError::Unaccounted(unaccounted));
+        }
+        Ok(store::set_reconciled(&self.db, &repo.identifier).await?)
+    }
+
+    /// Whether the linked Project `identifier` is Reconciled, so the Enforcement Hooks apply.
+    pub async fn is_reconciled(&self, identifier: &str) -> Result<bool, LocalDbError> {
+        Ok(self.project_of(identifier).await?.reconciled_at.is_some())
+    }
+
+    /// The Project identifier (normalized `origin` remote) of the repo at `repo_path`.
+    pub async fn identifier(&self, repo_path: &Path) -> Result<String, LocalDbError> {
+        project::read_repo(repo_path, self.git_global_config.as_deref())
+            .await
+            .map(|repo| repo.identifier)
+            .map_err(|e| LocalDbError::Repo(e.to_string()))
+    }
+
+    /// Every change-log entry of the linked Project `identifier`, from any Task, oldest first.
+    pub async fn project_change_log(&self, identifier: &str) -> Result<Vec<LogEntry>, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(project_log(&self.db, project.id).await?)
     }
 
     /// A Task's change log, oldest first.

@@ -331,3 +331,18 @@ fn a_finished_task_can_be_continued_as_a_chat() {
     assert_eq!(resumed.flag_value("--resume"), Some(task.id.as_str()));
     assert_eq!(resumed.flag_value("--permission-prompt-tool"), Some("stdio"), "now a Chat: permissions asked live");
 }
+
+#[test]
+fn a_task_process_carries_its_id_in_the_task_env_var_and_a_chat_does_not() {
+    let setup = Setup::new();
+    let mut config = setup.config();
+    config.task_env = Some("ADRHUB_TASK".into());
+    let agent = Agent::new(config).unwrap();
+
+    let task = start(&setup, &agent);
+    agent.start_chat(project("cart")).unwrap();
+
+    let launches = setup.driver.launches();
+    assert_eq!(launches[0].env, vec![("ADRHUB_TASK".to_owned(), task.id.as_str().to_owned())]);
+    assert!(launches[1].env.is_empty(), "{:?}", launches[1].env);
+}

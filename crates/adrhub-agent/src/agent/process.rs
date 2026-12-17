@@ -14,6 +14,10 @@ impl Agent {
             program: config.program.clone(),
             args: launch::arguments(record.id.as_str(), how, &record.setup, &config.extra_args),
             working_folder: record.project.working_folder.clone(),
+            env: match (&config.task_env, &record.kind) {
+                (Some(name), ConversationKind::Task) => vec![(name.clone(), record.id.as_str().to_owned())],
+                _ => vec![],
+            },
         };
         let spawned = config.driver.spawn(&spec).map_err(|e| match e {
             SpawnError::NotFound(_) => AgentError::NotInstalled,

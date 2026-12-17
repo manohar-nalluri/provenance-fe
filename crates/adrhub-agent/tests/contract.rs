@@ -181,6 +181,7 @@ impl Run {
             program: program(),
             args: launch::arguments(id, how, setup, &extra_args()),
             working_folder: ws.project(),
+            env: vec![],
         };
         let spawned = SystemDriver.spawn(&spec).expect("claude starts");
         Self { stdin: spawned.stdin, stdout: spawned.stdout, control: spawned.control, lines: vec![] }

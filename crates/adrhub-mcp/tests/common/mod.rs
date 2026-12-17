@@ -361,6 +361,29 @@ impl TestEnv {
             .expect("connects")
     }
 
+    /// Posts `body` (Claude Code's hook input, as raw text) to `/hooks/<event>`, as the
+    /// installed hook command does, with the Task header when `task` is given. Returns the
+    /// answer parsed as JSON; the call must succeed.
+    pub async fn hook_raw(&self, event: &str, body: String, task: Option<&str>) -> Value {
+        let base = self.url.trim_end_matches("/mcp");
+        let mut request = reqwest::Client::new()
+            .post(format!("{base}/hooks/{event}"))
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some(task) = task {
+            request = request.header(adrhub_mcp::TASK_HEADER, task);
+        }
+        let response = request.send().await.expect("hook request");
+        assert!(response.status().is_success(), "hook answered {}", response.status());
+        let text = response.text().await.expect("hook answer");
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("hook answer not JSON ({e}): {text}"))
+    }
+
+    /// [`TestEnv::hook_raw`] with a JSON body and no Task.
+    pub async fn hook(&self, event: &str, body: Value) -> Value {
+        self.hook_raw(event, body.to_string(), None).await
+    }
+
     /// The Mac app's read access to this test's Local DB.
     pub async fn local_db(&self) -> adrhub_mcp::LocalDb {
         self.db.clone()
