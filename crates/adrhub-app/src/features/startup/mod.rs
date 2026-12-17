@@ -1,56 +1,57 @@
-// ADR: Sam-ADR-003
-//! Full-window startup screen shown after sign-in. It shows the real progress
-//! of the Repository scan and hands over to the Main window as soon as the
-//! First batch is found, without waiting for the scan to end.
+// ADR: Sam-ADR-008
+// ADR: Sam-ADR-009
+//! Full-window startup screen shown after sign-in. It loads the signed-in
+//! User's Imported repositories off the UI thread and hands over to the Main
+//! window. No Repository scan runs here.
+
+use std::path::PathBuf;
 
 use gpui::{
-    Context, Entity, EventEmitter, FontWeight, IntoElement, Render, Subscription, Window, div,
-    prelude::*, px,
+    Context, EventEmitter, FontWeight, IntoElement, Render, Task, Window, div, prelude::*, px,
 };
 
 use crate::{
-    features::repo_scan::{RepositoryScan, ScanState},
+    features::saved_repositories::{self, Loaded},
     theme,
 };
 
+pub const LOADING_LABEL: &str = "Loading saved repositories";
+
 pub enum StartupEvent {
-    /// The Main window can open.
-    Ready,
+    /// The saved list is read; the Main window can open.
+    Loaded(Loaded),
 }
 
 pub struct StartupView {
-    scan: Entity<RepositoryScan>,
-    announced: bool,
-    _observation: Subscription,
+    _load: Task<()>,
 }
 
 impl EventEmitter<StartupEvent> for StartupView {}
 
 impl StartupView {
-    pub fn new(scan: Entity<RepositoryScan>, cx: &mut Context<Self>) -> Self {
-        let observation = cx.observe(&scan, |this, _, cx| {
-            if !this.announced && this.scan.read(cx).is_ready() {
-                this.announced = true;
-                cx.emit(StartupEvent::Ready);
+    /// Starts reading the saved list for `email`.
+    ///
+    /// Args:
+    ///     directory: The app data folder, or `None` when it cannot be resolved;
+    ///         then the list is empty.
+    ///     email: The signed-in User's email.
+    pub fn new(directory: Option<PathBuf>, email: String, cx: &mut Context<Self>) -> Self {
+        let reading = cx.background_spawn(async move {
+            match directory {
+                Some(directory) => saved_repositories::load(&directory, &email),
+                None => Loaded::default(),
             }
-            cx.notify();
         });
-        Self {
-            scan,
-            announced: false,
-            _observation: observation,
-        }
+        let load = cx.spawn(async move |this, cx| {
+            let loaded = reading.await;
+            let _ = this.update(cx, |_, cx| cx.emit(StartupEvent::Loaded(loaded)));
+        });
+        Self { _load: load }
     }
 }
 
 impl Render for StartupView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scan = self.scan.read(cx);
-        let (marker, color) = match scan.state() {
-            ScanState::Running => ("●", theme::accent()),
-            ScanState::Done => ("✓", theme::success()),
-            ScanState::Failed(_) => ("!", theme::danger()),
-        };
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
@@ -71,98 +72,113 @@ impl Render for StartupView {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(div().w(px(16.0)).text_color(color).child(marker))
-                    .child(scan.label()),
+                    .child(div().w(px(16.0)).text_color(theme::accent()).child("●"))
+                    .child(LOADING_LABEL),
             )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, fs, path::PathBuf, rc::Rc};
+    use std::{cell::RefCell, fs, rc::Rc};
 
-    use adrhub_git::Repository;
     use gpui::{Entity, TestAppContext};
     use tempfile::TempDir;
 
     use super::*;
-    use crate::features::repo_scan::{FIRST_BATCH, RepositoryScan, ScanMessage};
+    use crate::features::saved_repositories::SavedRepository;
 
-    fn repository(name: &str) -> Repository {
-        Repository {
-            path: PathBuf::from(format!("/r/{name}")),
-            remote_urls: vec!["u".into()],
-        }
-    }
-
-    fn count_ready(view: &Entity<StartupView>, cx: &mut TestAppContext) -> Rc<Cell<usize>> {
-        let ready = Rc::new(Cell::new(0));
-        let counter = ready.clone();
+    fn record_loaded(
+        view: &Entity<StartupView>,
+        cx: &mut TestAppContext,
+    ) -> Rc<RefCell<Vec<Loaded>>> {
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let sink = received.clone();
         cx.update(|cx| {
-            cx.subscribe(view, move |_, _: &StartupEvent, _| {
-                counter.set(counter.get() + 1)
+            cx.subscribe(view, move |_, event: &StartupEvent, _| match event {
+                StartupEvent::Loaded(loaded) => sink.borrow_mut().push(loaded.clone()),
             })
             .detach();
         });
-        ready
+        received
+    }
+
+    fn saved(path: &str) -> SavedRepository {
+        SavedRepository {
+            path: PathBuf::from(path),
+            remote_url: "git@bitbucket.org:team/a.git".into(),
+            project_id: "p1".into(),
+            identifier: "A".into(),
+            adrs: Vec::new(),
+        }
     }
 
     #[gpui::test]
-    fn view_should_emit_ready_once_when_the_first_batch_is_found(cx: &mut TestAppContext) {
+    fn view_should_emit_the_saved_list_for_the_email_once(cx: &mut TestAppContext) {
         let folder = TempDir::new().unwrap();
-        let path = folder.path().to_path_buf();
-        let scan = cx.new(|cx| RepositoryScan::new(Some(path), cx));
-        let view = cx.new(|cx| StartupView::new(scan.clone(), cx));
-        let ready = count_ready(&view, cx);
-
-        scan.update(cx, |scan, cx| {
-            for index in 0..FIRST_BATCH + 3 {
-                scan.apply(ScanMessage::Found(repository(&index.to_string())), cx);
-            }
-        });
-
-        assert_eq!(ready.get(), 1);
-    }
-
-    #[gpui::test]
-    fn view_should_not_emit_ready_before_the_first_batch(cx: &mut TestAppContext) {
-        let folder = TempDir::new().unwrap();
-        let path = folder.path().to_path_buf();
-        let scan = cx.new(|cx| RepositoryScan::new(Some(path), cx));
-        let view = cx.new(|cx| StartupView::new(scan.clone(), cx));
-        let ready = count_ready(&view, cx);
-
-        scan.update(cx, |scan, cx| {
-            scan.apply(ScanMessage::Found(repository("a")), cx)
-        });
-
-        assert_eq!(ready.get(), 0);
-    }
-
-    #[gpui::test]
-    fn view_should_emit_ready_when_a_small_scan_finishes(cx: &mut TestAppContext) {
-        let folder = TempDir::new().unwrap();
-        let repo = folder.path().join("a");
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        fs::write(repo.join(".git/config"), "[remote \"o\"]\n\turl = u1\n").unwrap();
-        let path = folder.path().to_path_buf();
-        let scan = cx.new(|cx| RepositoryScan::new(Some(path), cx));
-        let view = cx.new(|cx| StartupView::new(scan.clone(), cx));
-        let ready = count_ready(&view, cx);
+        saved_repositories::save(folder.path(), "sam@foxsense.io", &[saved("/r/a")]).unwrap();
+        let directory = Some(folder.path().to_path_buf());
+        let view = cx.new(|cx| StartupView::new(directory, "sam@foxsense.io".into(), cx));
+        let received = record_loaded(&view, cx);
 
         cx.run_until_parked();
 
-        assert_eq!(ready.get(), 1);
+        let received = received.borrow();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].repositories, vec![saved("/r/a")]);
+        assert_eq!(received[0].warning, None);
     }
 
     #[gpui::test]
-    fn view_should_emit_ready_when_the_scan_fails(cx: &mut TestAppContext) {
-        let scan = cx.new(|cx| RepositoryScan::new(None, cx));
-        let view = cx.new(|cx| StartupView::new(scan.clone(), cx));
-        let ready = count_ready(&view, cx);
+    fn view_should_not_read_another_users_list(cx: &mut TestAppContext) {
+        let folder = TempDir::new().unwrap();
+        saved_repositories::save(folder.path(), "other@foxsense.io", &[saved("/r/a")]).unwrap();
+        let directory = Some(folder.path().to_path_buf());
+        let view = cx.new(|cx| StartupView::new(directory, "sam@foxsense.io".into(), cx));
+        let received = record_loaded(&view, cx);
 
         cx.run_until_parked();
 
-        assert_eq!(ready.get(), 1);
+        assert_eq!(received.borrow().as_slice(), &[Loaded::default()]);
+    }
+
+    #[gpui::test]
+    fn view_should_pass_on_the_warning_for_a_damaged_file(cx: &mut TestAppContext) {
+        let folder = TempDir::new().unwrap();
+        saved_repositories::save(folder.path(), "sam@foxsense.io", &[]).unwrap();
+        for entry in fs::read_dir(folder.path()).unwrap() {
+            fs::write(entry.unwrap().path(), "damaged{").unwrap();
+        }
+        let directory = Some(folder.path().to_path_buf());
+        let view = cx.new(|cx| StartupView::new(directory, "sam@foxsense.io".into(), cx));
+        let received = record_loaded(&view, cx);
+
+        cx.run_until_parked();
+
+        let received = received.borrow();
+        assert!(received[0].repositories.is_empty());
+        assert!(received[0].warning.is_some());
+    }
+
+    #[gpui::test]
+    fn view_without_a_data_folder_should_emit_an_empty_list(cx: &mut TestAppContext) {
+        let view = cx.new(|cx| StartupView::new(None, "sam@foxsense.io".into(), cx));
+        let received = record_loaded(&view, cx);
+
+        cx.run_until_parked();
+
+        assert_eq!(received.borrow().as_slice(), &[Loaded::default()]);
+    }
+
+    #[gpui::test]
+    fn dropping_the_view_before_the_load_ends_should_emit_nothing(cx: &mut TestAppContext) {
+        let view = cx.new(|cx| StartupView::new(None, "sam@foxsense.io".into(), cx));
+        let received = record_loaded(&view, cx);
+        drop(view);
+        cx.update(|_| {});
+
+        cx.run_until_parked();
+
+        assert!(received.borrow().is_empty());
     }
 }

@@ -1,32 +1,220 @@
-// ADR: Sam-ADR-003
-// ADR: Sam-ADR-004
-//! Main window shown after the startup scan: the repositories on the left, the
-//! selected repository in the middle. Everything on it is real data; the ADR,
-//! conflict and chat panes appear when their features exist.
+// ADR: Sam-ADR-010
+// ADR: Sam-ADR-011
+//! Main window: the Imported repositories on the left, the Selected
+//! repository's ADRs in the middle and the chat pane on the right. Every text
+//! on screen comes from `MainWindowModel`; the conflicts card, the Conflicts
+//! tab and the chat pane show placeholder text from `mock`.
+
+pub mod mock;
 
 use std::path::{Path, PathBuf};
 
-use adrhub_git::{Repository, redact_credentials};
+use adrhub_git::redact_credentials;
+use adrhub_sync_client::AdrSummary;
 use gpui::{
-    App, ClickEvent, FontWeight, IntoElement, SharedString, Window, div, linear_color_stop,
-    linear_gradient, prelude::*, px, rgb, rgba,
+    App, ClickEvent, FontWeight, IntoElement, Rgba, SharedString, Window, div, prelude::*, px,
 };
 
-use crate::{
-    features::repo_scan::{RepositoryScan, ScanState},
-    theme,
-};
+use crate::{features::saved_repositories::SavedRepository, theme};
 
+const LEFT_PANEL_WIDTH: f32 = 300.0;
+const CHAT_PANE_WIDTH: f32 = 340.0;
+const BRAND_MARK_SIZE: f32 = 40.0;
+const BADGE_SIZE: f32 = 28.0;
+
+pub const PRODUCT_NAME: &str = "Provenance";
+pub const REPOSITORIES_LABEL: &str = "REPOSITORIES";
+pub const MISSING_FOLDER_LABEL: &str = "Folder not found";
+pub const IMPORT_LABEL: &str = "+ Import";
+pub const EMPTY_STATE_LABEL: &str = "Import a repository to get started";
+pub const NO_SELECTION_LABEL: &str = "Select a repository";
+pub const SIGN_OUT_LABEL: &str = "Sign out";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryRow {
     /// The repository's path, used to identify the selection.
     pub key: PathBuf,
     pub name: String,
     pub location: String,
+    pub missing_folder: bool,
 }
 
-pub struct RepositoryDetail {
-    pub location: String,
-    pub remote_urls: Vec<String>,
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StatusCounts {
+    pub all: usize,
+    pub accepted: usize,
+    pub proposed: usize,
+    pub rejected: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdrStatus {
+    Accepted,
+    Proposed,
+    Rejected,
+    Superseded,
+    Other,
+}
+
+impl AdrStatus {
+    fn parse(status: &str) -> Self {
+        match status.trim().to_ascii_lowercase().as_str() {
+            "accepted" => Self::Accepted,
+            "proposed" | "pending" => Self::Proposed,
+            "rejected" => Self::Rejected,
+            "superseded" => Self::Superseded,
+            _ => Self::Other,
+        }
+    }
+
+    /// Returns: the pill's text color and fill.
+    fn colors(self) -> (Rgba, Rgba) {
+        match self {
+            Self::Accepted => (theme::success_text(), theme::success_bg()),
+            Self::Proposed => (theme::warning_text(), theme::warning_bg()),
+            Self::Rejected => (theme::danger_text(), theme::danger_bg()),
+            Self::Superseded | Self::Other => (theme::muted(), theme::bg()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftPanelModel {
+    pub product_name: &'static str,
+    pub repositories_label: &'static str,
+    pub repository_count: String,
+    pub rows: Vec<RepositoryRow>,
+    pub email: String,
+    pub sign_out_label: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabModel {
+    pub label: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdrRowModel {
+    pub adr_id: String,
+    pub title: String,
+    /// Affected files and folders, comma separated; empty when there are none.
+    pub affects: String,
+    pub status_label: String,
+    pub status: AdrStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictCardModel {
+    pub title: &'static str,
+    pub items: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryPaneModel {
+    pub name: String,
+    pub remote_url: String,
+    pub adr_count_label: String,
+    pub tabs: Vec<TabModel>,
+    pub adr_rows: Vec<AdrRowModel>,
+    pub conflict_card: ConflictCardModel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MiddleContent {
+    /// Muted line shown when there is no Selected repository.
+    Hint(&'static str),
+    Repository(RepositoryPaneModel),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MiddlePaneModel {
+    pub import_label: &'static str,
+    pub content: MiddleContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessageModel {
+    pub text: &'static str,
+    pub from_user: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RightPaneModel {
+    pub title: &'static str,
+    pub messages: Vec<ChatMessageModel>,
+    pub suggestions: &'static [&'static str],
+    pub input_placeholder: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainWindowModel {
+    pub left: LeftPanelModel,
+    pub middle: MiddlePaneModel,
+    /// Hidden while no repository is imported.
+    pub right: Option<RightPaneModel>,
+}
+
+impl MainWindowModel {
+    /// Returns: every text the render functions draw from this model.
+    pub fn texts(&self) -> Vec<&str> {
+        let Self {
+            left,
+            middle,
+            right,
+        } = self;
+        let LeftPanelModel {
+            product_name,
+            repositories_label,
+            repository_count,
+            rows,
+            email,
+            sign_out_label,
+        } = left;
+        let mut texts = vec![*product_name, *repositories_label, repository_count];
+        for row in rows {
+            texts.extend([row.name.as_str(), row.location.as_str()]);
+            if row.missing_folder {
+                texts.push(MISSING_FOLDER_LABEL);
+            }
+        }
+        texts.extend([email.as_str(), *sign_out_label, middle.import_label]);
+        match &middle.content {
+            MiddleContent::Hint(hint) => texts.push(hint),
+            MiddleContent::Repository(RepositoryPaneModel {
+                name,
+                remote_url,
+                adr_count_label,
+                tabs,
+                adr_rows,
+                conflict_card,
+            }) => {
+                texts.extend([name.as_str(), remote_url, adr_count_label]);
+                texts.extend(tabs.iter().map(|tab| tab.label.as_str()));
+                for row in adr_rows {
+                    texts.extend([row.adr_id.as_str(), &row.title, &row.status_label]);
+                    if !row.affects.is_empty() {
+                        texts.push(&row.affects);
+                    }
+                }
+                texts.push(conflict_card.title);
+                texts.extend(conflict_card.items.iter().copied());
+            }
+        }
+        if let Some(RightPaneModel {
+            title,
+            messages,
+            suggestions,
+            input_placeholder,
+        }) = right
+        {
+            texts.push(title);
+            texts.extend(messages.iter().map(|message| message.text));
+            texts.extend(suggestions.iter().copied());
+            texts.push(input_placeholder);
+        }
+        texts
+    }
 }
 
 /// Shows `path` with the home folder written as `~`, only on a path boundary.
@@ -38,353 +226,802 @@ fn display_path(path: &Path, home: Option<&Path>) -> String {
     }
 }
 
+fn repository_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn first_letter(name: &str) -> char {
+    name.chars().next().unwrap_or('?')
+}
+
 /// Builds the left-list rows.
 ///
 /// Args:
-///     repositories: Repositories that have at least one remote.
+///     repositories: The Imported repositories.
 ///     home: The home folder, shown as `~` at the start of a path.
 ///
 /// Returns:
-///     One row per repository, sorted by path.
-pub fn repository_rows(repositories: &[Repository], home: Option<&Path>) -> Vec<RepositoryRow> {
+///     One row per repository, sorted by name and then by path.
+pub fn repository_rows(
+    repositories: &[SavedRepository],
+    home: Option<&Path>,
+) -> Vec<RepositoryRow> {
     let mut rows: Vec<RepositoryRow> = repositories
         .iter()
         .map(|repository| RepositoryRow {
             key: repository.path.clone(),
-            name: repository
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| repository.path.display().to_string()),
+            name: repository_name(&repository.path),
             location: display_path(&repository.path, home),
+            missing_folder: !repository.path.is_dir(),
         })
         .collect();
-    rows.sort_by(|a, b| a.key.cmp(&b.key));
+    rows.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
     rows
 }
 
-/// Returns: the repository whose path equals `selected`, if any.
-pub fn selected_repository<'a>(
-    repositories: &'a [Repository],
-    selected: Option<&Path>,
-) -> Option<&'a Repository> {
-    let selected = selected?;
-    repositories
-        .iter()
-        .find(|repository| repository.path == selected)
+/// Counts ADRs per status tab. `pending` counts as Proposed; superseded and
+/// unknown statuses count only in `all`.
+///
+/// Args:
+///     adrs: The Imported repository's ADRs.
+///
+/// Returns:
+///     The tab counts.
+pub fn status_counts(adrs: &[AdrSummary]) -> StatusCounts {
+    let mut counts = StatusCounts {
+        all: adrs.len(),
+        ..StatusCounts::default()
+    };
+    for adr in adrs {
+        match AdrStatus::parse(&adr.status) {
+            AdrStatus::Accepted => counts.accepted += 1,
+            AdrStatus::Proposed => counts.proposed += 1,
+            AdrStatus::Rejected => counts.rejected += 1,
+            AdrStatus::Superseded | AdrStatus::Other => {}
+        }
+    }
+    counts
 }
 
-/// Returns: the path and every remote URL of `repository`, credentials removed.
-pub fn repository_detail(repository: &Repository, home: Option<&Path>) -> RepositoryDetail {
-    RepositoryDetail {
-        location: display_path(&repository.path, home),
-        remote_urls: repository
-            .remote_urls
-            .iter()
-            .map(|url| redact_credentials(url))
-            .collect(),
+fn adr_count_label(count: usize) -> String {
+    let noun = if count == 1 { "ADR" } else { "ADRs" };
+    format!("{count} {noun}")
+}
+
+// ADR: Sam-ADR-010
+fn tabs(counts: StatusCounts) -> Vec<TabModel> {
+    let tab = |label: String, active: bool| TabModel { label, active };
+    vec![
+        tab(format!("All {}", counts.all), true),
+        tab(mock::MOCK_CONFLICTS_TAB.to_owned(), false),
+        tab(format!("Accepted {}", counts.accepted), false),
+        tab(format!("Proposed {}", counts.proposed), false),
+        tab(format!("Rejected {}", counts.rejected), false),
+    ]
+}
+
+fn adr_row(adr: &AdrSummary) -> AdrRowModel {
+    let status = AdrStatus::parse(&adr.status);
+    let status_label = match status {
+        AdrStatus::Accepted => "Accepted".to_owned(),
+        AdrStatus::Proposed => "Proposed".to_owned(),
+        AdrStatus::Rejected => "Rejected".to_owned(),
+        AdrStatus::Superseded => "Superseded".to_owned(),
+        AdrStatus::Other => adr.status.clone(),
+    };
+    AdrRowModel {
+        adr_id: adr.adr_id.clone(),
+        title: adr.title.clone(),
+        affects: adr.affects.join(", "),
+        status_label,
+        status,
     }
 }
 
-fn unreadable_note(count: usize) -> String {
-    let noun = if count == 1 { "folder" } else { "folders" };
-    format!("{count} {noun} could not be read")
+fn repository_pane(repository: &SavedRepository) -> RepositoryPaneModel {
+    RepositoryPaneModel {
+        name: repository_name(&repository.path),
+        remote_url: redact_credentials(&repository.remote_url),
+        adr_count_label: adr_count_label(repository.adrs.len()),
+        tabs: tabs(status_counts(&repository.adrs)),
+        adr_rows: repository.adrs.iter().map(adr_row).collect(),
+        conflict_card: ConflictCardModel {
+            title: mock::MOCK_CONFLICTS_TITLE,
+            items: &mock::MOCK_CONFLICTS,
+        },
+    }
 }
 
-/// Serif display face installed with macOS, used for the product name.
-const BRAND_FONT: &str = "Didot";
-
-/// The product mark and name shown at the top of the left panel.
-fn brand_header() -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_3()
-        .pb_2()
-        .child(
-            div()
-                .size(px(40.0))
-                .flex_none()
-                .rounded_xl()
-                .bg(linear_gradient(
-                    135.0,
-                    linear_color_stop(theme::brand_start(), 0.0),
-                    linear_color_stop(theme::brand_end(), 1.0),
-                ))
-                .border_1()
-                .border_color(rgba(0xffffff33))
-                .shadow_md()
-                .flex()
-                .justify_center()
-                .items_center()
-                .text_xl()
-                .font_family(BRAND_FONT)
-                .font_weight(FontWeight::EXTRA_BOLD)
-                .text_color(rgb(0xffffff))
-                .child("P"),
-        )
-        .child(
-            div()
-                .font_family(BRAND_FONT)
-                .italic()
-                .text_2xl()
-                .font_weight(FontWeight::BOLD)
-                .child("Provenance"),
-        )
+fn chat_pane() -> RightPaneModel {
+    RightPaneModel {
+        title: mock::MOCK_CHAT_TITLE,
+        messages: mock::MOCK_CHAT
+            .iter()
+            .enumerate()
+            .map(|(index, text)| ChatMessageModel {
+                text,
+                from_user: index % 2 == 0,
+            })
+            .collect(),
+        suggestions: &mock::MOCK_CHAT_SUGGESTIONS,
+        input_placeholder: mock::MOCK_CHAT_INPUT,
+    }
 }
 
-fn note(text: String, color: gpui::Rgba) -> impl IntoElement {
-    div().text_sm().text_color(color).child(text)
+/// Builds everything the Main window shows.
+///
+/// Args:
+///     email: The signed-in User.
+///     repositories: The Imported repositories.
+///     selected: Path of the Selected repository, if any.
+///     home: The home folder, shown as `~`.
+///
+/// Returns:
+///     The model the render functions draw.
+pub fn main_window_model(
+    email: &str,
+    repositories: &[SavedRepository],
+    selected: Option<&Path>,
+    home: Option<&Path>,
+) -> MainWindowModel {
+    let rows = repository_rows(repositories, home);
+    let left = LeftPanelModel {
+        product_name: PRODUCT_NAME,
+        repositories_label: REPOSITORIES_LABEL,
+        repository_count: rows.len().to_string(),
+        rows,
+        email: email.to_owned(),
+        sign_out_label: SIGN_OUT_LABEL,
+    };
+    let selected_repository = selected.and_then(|selected| {
+        repositories
+            .iter()
+            .find(|repository| repository.path == selected)
+    });
+    let content = match selected_repository {
+        Some(repository) => MiddleContent::Repository(repository_pane(repository)),
+        None if repositories.is_empty() => MiddleContent::Hint(EMPTY_STATE_LABEL),
+        None => MiddleContent::Hint(NO_SELECTION_LABEL),
+    };
+    MainWindowModel {
+        left,
+        middle: MiddlePaneModel {
+            import_label: IMPORT_LABEL,
+            content,
+        },
+        right: (!repositories.is_empty()).then(chat_pane),
+    }
 }
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
-fn repository_row(row: RepositoryRow, selected: bool, on_click: ClickHandler) -> impl IntoElement {
+// ADR: Sam-ADR-011
+fn brand_header(product_name: &'static str) -> impl IntoElement {
     div()
-        .id(SharedString::from(row.key.display().to_string()))
         .flex()
-        .flex_col()
-        .gap_1()
-        .px_3()
-        .py_2()
-        .rounded_lg()
-        .border_1()
-        .border_color(if selected {
-            theme::accent()
-        } else {
-            theme::surface()
-        })
-        .when(selected, |row| row.bg(theme::surface_hover()))
-        .cursor_pointer()
-        .hover(|hover| hover.bg(theme::surface_hover()))
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(row.name))
+        .items_center()
+        .gap_3()
         .child(
             div()
-                .text_xs()
-                .text_color(theme::muted())
-                .overflow_hidden()
-                .child(row.location),
+                .size(px(BRAND_MARK_SIZE))
+                .flex_none()
+                .rounded_xl()
+                .bg(theme::accent())
+                .flex()
+                .justify_center()
+                .items_center()
+                .text_xl()
+                .font_weight(FontWeight::EXTRA_BOLD)
+                .text_color(theme::pill_text())
+                .child("P"),
+        )
+        .child(
+            div()
+                .text_lg()
+                .font_weight(FontWeight::BOLD)
+                .child(product_name),
+        )
+}
+
+fn letter_badge(name: &str) -> impl IntoElement {
+    let letter = first_letter(name);
+    div()
+        .size(px(BADGE_SIZE))
+        .flex_none()
+        .rounded_lg()
+        .bg(theme::badge_tint(letter))
+        .text_color(theme::badge_text(letter))
+        .flex()
+        .justify_center()
+        .items_center()
+        .text_sm()
+        .font_weight(FontWeight::BOLD)
+        .child(letter.to_uppercase().to_string())
+}
+
+fn repository_row(row: RepositoryRow, selected: bool, on_click: ClickHandler) -> impl IntoElement {
+    let name_color = if row.missing_folder {
+        theme::muted()
+    } else {
+        theme::text()
+    };
+    let note = if row.missing_folder {
+        MISSING_FOLDER_LABEL.to_owned()
+    } else {
+        row.location
+    };
+    div()
+        .id(SharedString::from(row.key.display().to_string()))
+        .debug_selector(|| format!("repository-row-{}", row.name))
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .rounded_xl()
+        .border_1()
+        .border_color(if selected {
+            theme::border()
+        } else {
+            theme::bg()
+        })
+        .when(selected, |row| {
+            row.bg(theme::surface_selected()).shadow_sm()
+        })
+        .when(!selected, |row| {
+            row.hover(|hover| hover.bg(theme::surface_hover()))
+        })
+        .cursor_pointer()
+        .child(letter_badge(&row.name))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(name_color)
+                        .truncate()
+                        .child(row.name),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .truncate()
+                        .child(note),
+                ),
         )
         .on_click(on_click)
 }
 
-fn detail_pane(detail: Option<(String, RepositoryDetail)>) -> impl IntoElement {
-    let content = match detail {
-        Some((name, detail)) => div()
+fn left_panel(
+    model: LeftPanelModel,
+    selected: Option<&Path>,
+    on_select: &dyn Fn(PathBuf) -> ClickHandler,
+    on_sign_out: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .w(px(LEFT_PANEL_WIDTH))
+        .flex_none()
+        .h_full()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .p_4()
+        .bg(theme::bg())
+        .child(brand_header(model.product_name))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .px_1()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::muted())
+                .child(model.repositories_label)
+                .child(model.repository_count),
+        )
+        .child(
+            div()
+                .id("repository-list")
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .overflow_y_scroll()
+                .children(model.rows.into_iter().map(|row| {
+                    let is_selected = selected == Some(row.key.as_path());
+                    let on_click = on_select(row.key.clone());
+                    repository_row(row, is_selected, on_click)
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .truncate()
+                        .child(model.email),
+                )
+                .child(
+                    div()
+                        .id("sign-out")
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .text_sm()
+                        .text_center()
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(theme::surface())
+                        .cursor_pointer()
+                        .hover(|hover| hover.bg(theme::surface_hover()))
+                        .child(model.sign_out_label)
+                        .on_click(on_sign_out),
+                ),
+        )
+}
+
+fn import_pill(
+    label: &'static str,
+    on_import: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id("import")
+        .debug_selector(|| "import-pill".to_owned())
+        .flex_none()
+        .px_4()
+        .py_2()
+        .rounded_full()
+        .bg(theme::pill())
+        .text_color(theme::pill_text())
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .child(label)
+        .on_click(on_import)
+}
+
+fn chip(text: String) -> gpui::Div {
+    div()
+        .min_w_0()
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .bg(theme::bg())
+        .border_1()
+        .border_color(theme::border())
+        .text_xs()
+        .text_color(theme::muted())
+        .truncate()
+        .child(text)
+}
+
+fn tab_pill(tab: TabModel) -> impl IntoElement {
+    div()
+        .px_3()
+        .py_1()
+        .rounded_full()
+        .text_sm()
+        .when(tab.active, |pill| {
+            pill.bg(theme::pill()).text_color(theme::pill_text())
+        })
+        .when(!tab.active, |pill| {
+            pill.bg(theme::bg()).text_color(theme::muted())
+        })
+        .child(tab.label)
+}
+
+fn adr_list_row(row: AdrRowModel) -> impl IntoElement {
+    let (status_text, status_fill) = row.status.colors();
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .rounded_xl()
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::surface())
+        .child(chip(row.adr_id).flex_none())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .truncate()
+                        .child(row.title),
+                )
+                .when(!row.affects.is_empty(), |column| {
+                    column.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .truncate()
+                            .child(row.affects),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(status_fill)
+                .text_color(status_text)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(row.status_label),
+        )
+}
+
+// ADR: Sam-ADR-010
+fn conflict_card(model: ConflictCardModel) -> impl IntoElement {
+    div()
+        .debug_selector(|| "conflict-card".to_owned())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_4()
+        .rounded_xl()
+        .bg(theme::danger_bg())
+        .border_1()
+        .border_color(theme::danger())
+        .child(
+            div()
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme::danger_text())
+                .child(model.title),
+        )
+        .children(
+            model
+                .items
+                .iter()
+                .map(|text| div().text_sm().text_color(theme::text()).child(*text)),
+        )
+}
+
+fn middle_pane(
+    model: MiddlePaneModel,
+    on_import: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let pane = div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .p_6()
+        .bg(theme::surface())
+        .border_l_1()
+        .border_color(theme::border());
+
+    let detail = match model.content {
+        MiddleContent::Hint(hint) => {
+            return pane
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .child(import_pill(model.import_label, on_import)),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "middle-hint".to_owned())
+                        .text_sm()
+                        .text_color(theme::muted())
+                        .child(hint),
+                );
+        }
+        MiddleContent::Repository(detail) => detail,
+    };
+
+    pane.child(
+        div()
             .flex()
-            .flex_col()
+            .items_start()
+            .justify_between()
             .gap_4()
-            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(name))
             .child(
                 div()
-                    .text_sm()
-                    .text_color(theme::muted())
-                    .child(detail.location),
-            )
-            .child(
-                div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Remotes"))
-                    .children(detail.remote_urls.into_iter().map(|url| {
+                    .child(
                         div()
-                            .px_3()
-                            .py_2()
-                            .rounded_lg()
-                            .bg(theme::surface())
-                            .border_1()
-                            .border_color(theme::border())
-                            .text_sm()
-                            .child(url)
-                    })),
-            ),
-        None => div(),
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .truncate()
+                            .child(detail.name),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                chip(detail.remote_url).debug_selector(|| "remote-url".to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    .child(detail.adr_count_label),
+                            ),
+                    ),
+            )
+            .child(import_pill(model.import_label, on_import)),
+    )
+    .child(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(detail.tabs.into_iter().map(tab_pill)),
+    )
+    .child(
+        div()
+            .id("adr-list")
+            .debug_selector(|| "adr-list".to_owned())
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll()
+            .children(detail.adr_rows.into_iter().map(adr_list_row))
+            .child(conflict_card(detail.conflict_card)),
+    )
+}
+
+// ADR: Sam-ADR-010
+fn right_pane(model: RightPaneModel) -> impl IntoElement {
+    let bubble = |message: ChatMessageModel| {
+        div()
+            .px_3()
+            .py_2()
+            .rounded_xl()
+            .text_sm()
+            .when(message.from_user, |bubble| {
+                bubble
+                    .self_end()
+                    .bg(theme::pill())
+                    .text_color(theme::pill_text())
+            })
+            .when(!message.from_user, |bubble| {
+                bubble
+                    .self_start()
+                    .bg(theme::bg())
+                    .text_color(theme::text())
+            })
+            .child(message.text)
     };
-    div().flex_1().h_full().p_6().child(content)
+    div()
+        .debug_selector(|| "chat-pane".to_owned())
+        .w(px(CHAT_PANE_WIDTH))
+        .flex_none()
+        .h_full()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .bg(theme::surface())
+        .border_l_1()
+        .border_color(theme::border())
+        .child(div().font_weight(FontWeight::BOLD).child(model.title))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(model.messages.into_iter().map(bubble)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(model.suggestions.iter().map(|text| {
+                    div()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme::border())
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child(*text)
+                })),
+        )
+        .child(
+            div()
+                .px_3()
+                .py_2()
+                .rounded_xl()
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::bg())
+                .text_sm()
+                .text_color(theme::muted())
+                .child(model.input_placeholder),
+        )
 }
 
 /// The signed-in screen.
 ///
 /// Args:
 ///     email: The signed-in User.
-///     scan: The live Repository scan.
-///     home: The home folder, shown as `~`.
+///     repositories: The Imported repositories.
 ///     selected: Path of the Selected repository, if any.
+///     home: The home folder, shown as `~`.
 ///     on_select: Builds the click handler that selects the repository at a path.
+///     on_import: Runs when the User clicks `+ Import`.
 ///     on_sign_out: Runs when the User clicks Sign out.
 pub fn view(
-    email: &SharedString,
-    scan: &RepositoryScan,
-    home: Option<&Path>,
+    email: &str,
+    repositories: &[SavedRepository],
     selected: Option<&Path>,
+    home: Option<&Path>,
     on_select: &dyn Fn(PathBuf) -> ClickHandler,
+    on_import: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_sign_out: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let initial: SharedString = email
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_default()
-        .into();
-    let found = scan.repositories().len();
-    let unreadable = scan.unreadable_folders();
-    let scan_note = match scan.state() {
-        ScanState::Running => Some(note(
-            format!("Scanning in the background… {found} found so far"),
-            theme::muted(),
-        )),
-        ScanState::Failed(message) => Some(note(message.clone(), theme::danger())),
-        ScanState::Done if found == 0 => Some(note(
-            "No git repositories with a remote found".to_owned(),
-            theme::muted(),
-        )),
-        ScanState::Done => None,
-    };
-    let rows = repository_rows(scan.repositories(), home);
-    let detail = selected_repository(scan.repositories(), selected).map(|repository| {
-        let name = repository
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| repository.path.display().to_string());
-        (name, repository_detail(repository, home))
-    });
-
+    let MainWindowModel {
+        left,
+        middle,
+        right,
+    } = main_window_model(email, repositories, selected, home);
     div()
         .size_full()
         .flex()
         .bg(theme::bg())
         .text_color(theme::text())
-        .child(
-            div()
-                .w(px(300.0))
-                .h_full()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .p_4()
-                .bg(theme::surface())
-                .border_r_1()
-                .border_color(theme::border())
-                .child(brand_header())
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Repositories"),
-                        )
-                        .children(scan_note)
-                        .children(
-                            (unreadable > 0)
-                                .then(|| note(unreadable_note(unreadable), theme::warning())),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("repository-list")
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .overflow_y_scroll()
-                        .children(rows.into_iter().map(|row| {
-                            let is_selected = selected == Some(row.key.as_path());
-                            let on_click = on_select(row.key.clone());
-                            repository_row(row, is_selected, on_click)
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .size(px(30.0))
-                                        .flex_none()
-                                        .rounded_full()
-                                        .bg(theme::accent())
-                                        .flex()
-                                        .justify_center()
-                                        .items_center()
-                                        .text_sm()
-                                        .font_weight(FontWeight::BOLD)
-                                        .child(initial),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::muted())
-                                        .overflow_hidden()
-                                        .child(email.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("sign-out")
-                                .px_3()
-                                .py_2()
-                                .rounded_lg()
-                                .text_sm()
-                                .text_center()
-                                .border_1()
-                                .border_color(theme::border())
-                                .cursor_pointer()
-                                .hover(|h| h.bg(theme::surface_hover()))
-                                .child("Sign out")
-                                .on_click(on_sign_out),
-                        ),
-                ),
-        )
-        .child(detail_pane(detail))
+        .child(left_panel(left, selected, on_select, on_sign_out))
+        .child(middle_pane(middle, on_import))
+        .children(right.map(right_pane))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::{
+        cell::Cell,
+        path::{Path, PathBuf},
+        rc::Rc,
+    };
 
-    use adrhub_git::Repository;
+    use adrhub_sync_client::AdrSummary;
+    use gpui::{Context, Modifiers, Render, TestAppContext, VisualTestContext};
+    use tempfile::TempDir;
 
+    use super::mock::*;
     use super::*;
 
-    fn repository(path: &str, urls: &[&str]) -> Repository {
-        Repository {
-            path: PathBuf::from(path),
-            remote_urls: urls.iter().map(|url| (*url).to_owned()).collect(),
+    fn adr(adr_id: &str, status: &str, affects: &[&str]) -> AdrSummary {
+        AdrSummary {
+            adr_id: adr_id.to_owned(),
+            title: format!("Title of {adr_id}"),
+            status: status.to_owned(),
+            affects: affects.iter().map(|path| (*path).to_owned()).collect(),
         }
     }
 
-    #[test]
-    fn repository_rows_should_give_name_and_tilde_location() {
-        let rows = repository_rows(
-            &[repository("/Users/sam/code/app", &["u"])],
-            Some(Path::new("/Users/sam")),
-        );
-        assert_eq!(rows[0].name, "app");
-        assert_eq!(rows[0].location, "~/code/app");
-        assert_eq!(rows[0].key, PathBuf::from("/Users/sam/code/app"));
+    fn saved(path: &str, adrs: Vec<AdrSummary>) -> SavedRepository {
+        SavedRepository {
+            path: PathBuf::from(path),
+            remote_url: "https://bitbucket.org/team/app.git".to_owned(),
+            project_id: "project-1".to_owned(),
+            identifier: "APP".to_owned(),
+            adrs,
+        }
+    }
+
+    const FORBIDDEN: [&str; 5] = ["Invite", "New ADR", "Live sync", "MCP", "Search"];
+
+    fn assert_nothing_forbidden(model: &MainWindowModel) {
+        for text in model.texts() {
+            for forbidden in FORBIDDEN {
+                assert!(!text.contains(forbidden), "{text:?} contains {forbidden:?}");
+            }
+        }
+    }
+
+    fn existing_repository(folder: &TempDir, name: &str, adrs: Vec<AdrSummary>) -> SavedRepository {
+        let path = folder.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        saved(&path.display().to_string(), adrs)
     }
 
     #[test]
-    fn repository_rows_should_be_sorted_by_path() {
-        let rows = repository_rows(&[repository("/b", &["u"]), repository("/a", &["u"])], None);
+    fn status_counts_should_group_pending_with_proposed_and_count_superseded_only_in_all() {
+        let counts = status_counts(&[
+            adr("A-1", "accepted", &[]),
+            adr("A-2", "proposed", &[]),
+            adr("A-3", "pending", &[]),
+            adr("A-4", "rejected", &[]),
+            adr("A-5", "superseded", &[]),
+            adr("A-6", "Accepted", &[]),
+        ]);
         assert_eq!(
-            rows.iter()
-                .map(|row| row.location.as_str())
-                .collect::<Vec<_>>(),
-            ["/a", "/b"]
+            counts,
+            StatusCounts {
+                all: 6,
+                accepted: 2,
+                proposed: 2,
+                rejected: 1,
+            }
         );
+    }
+
+    #[test]
+    fn status_counts_should_be_zero_for_no_adrs_and_ignore_unknown_statuses() {
+        assert_eq!(status_counts(&[]), StatusCounts::default());
+        let counts = status_counts(&[adr("A-1", "draft", &[])]);
+        assert_eq!(
+            counts,
+            StatusCounts {
+                all: 1,
+                ..StatusCounts::default()
+            }
+        );
+    }
+
+    #[test]
+    fn repository_rows_should_be_sorted_by_name_then_path() {
+        let rows = repository_rows(
+            &[
+                saved("/b/zeta", vec![]),
+                saved("/b/alpha", vec![]),
+                saved("/a/alpha", vec![]),
+            ],
+            None,
+        );
+        assert_eq!(
+            rows.iter().map(|row| row.key.as_path()).collect::<Vec<_>>(),
+            [
+                Path::new("/a/alpha"),
+                Path::new("/b/alpha"),
+                Path::new("/b/zeta")
+            ]
+        );
+        assert_eq!(rows[0].name, "alpha");
+    }
+
+    #[test]
+    fn repository_rows_should_shorten_home_only_on_a_path_boundary() {
+        let rows = repository_rows(
+            &[
+                saved("/Users/sam/code/app", vec![]),
+                saved("/Users/samuel/app", vec![]),
+            ],
+            Some(Path::new("/Users/sam")),
+        );
+        assert_eq!(rows[0].location, "~/code/app");
+        assert_eq!(rows[1].location, "/Users/samuel/app");
     }
 
     #[test]
@@ -393,53 +1030,215 @@ mod tests {
     }
 
     #[test]
-    fn repository_rows_should_not_shorten_a_path_that_only_shares_a_prefix_with_home() {
-        let rows = repository_rows(
-            &[repository("/Users/samuel/app", &["u"])],
-            Some(Path::new("/Users/sam")),
-        );
-        assert_eq!(rows[0].location, "/Users/samuel/app");
+    fn repository_rows_should_mark_only_a_deleted_folder_missing() {
+        let folder = TempDir::new().unwrap();
+        let existing = existing_repository(&folder, "existing", vec![]);
+        let deleted = saved(&folder.path().join("deleted").display().to_string(), vec![]);
+        let rows = repository_rows(&[existing, deleted], None);
+        assert_eq!(rows[0].name, "deleted");
+        assert!(rows[0].missing_folder);
+        assert_eq!(rows[1].name, "existing");
+        assert!(!rows[1].missing_folder);
     }
 
     #[test]
-    fn selected_repository_should_find_by_path() {
-        let repositories = [repository("/a", &["u"]), repository("/b", &["u"])];
-        let found = selected_repository(&repositories, Some(Path::new("/b")));
+    fn every_mock_string_should_start_with_the_mock_prefix() {
+        let expected =
+            2 + MOCK_CONFLICTS.len() + 1 + MOCK_CHAT.len() + MOCK_CHAT_SUGGESTIONS.len() + 1;
+        assert_eq!(MOCK_VISIBLE_STRINGS.len(), expected);
+        for text in MOCK_VISIBLE_STRINGS {
+            assert!(text.starts_with("Mock:"), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn empty_model_should_show_only_the_import_pill_and_the_hint_and_no_chat() {
+        let model = main_window_model("sam@example.com", &[], None, None);
+        assert_eq!(model.middle.import_label, IMPORT_LABEL);
+        assert_eq!(model.middle.content, MiddleContent::Hint(EMPTY_STATE_LABEL));
+        assert!(model.right.is_none());
+        assert_eq!(model.left.repository_count, "0");
+        assert_eq!(model.left.email, "sam@example.com");
+        assert!(model.texts().iter().all(|text| !text.starts_with("Mock:")));
+        assert_nothing_forbidden(&model);
+    }
+
+    #[test]
+    fn populated_model_should_hold_real_counts_and_rows_and_prefixed_mock_text() {
+        let folder = TempDir::new().unwrap();
+        let repository = existing_repository(
+            &folder,
+            "app",
+            vec![
+                adr("APP-ADR-001", "accepted", &["src/api", "docs"]),
+                adr("APP-ADR-002", "pending", &[]),
+                adr("APP-ADR-003", "superseded", &[]),
+            ],
+        );
+        let model = main_window_model(
+            "sam@example.com",
+            std::slice::from_ref(&repository),
+            Some(&repository.path),
+            Some(folder.path()),
+        );
+
+        assert_eq!(model.left.repository_count, "1");
+        assert_eq!(model.left.rows[0].name, "app");
+        assert_eq!(model.left.rows[0].location, "~/app");
+        let MiddleContent::Repository(pane) = &model.middle.content else {
+            panic!("expected the repository pane");
+        };
+        assert_eq!(pane.name, "app");
+        assert_eq!(pane.remote_url, "https://bitbucket.org/team/app.git");
+        assert_eq!(pane.adr_count_label, "3 ADRs");
         assert_eq!(
-            found.map(|repository| repository.path.as_path()),
-            Some(Path::new("/b"))
+            pane.tabs
+                .iter()
+                .map(|tab| (tab.label.as_str(), tab.active))
+                .collect::<Vec<_>>(),
+            [
+                ("All 3", true),
+                (MOCK_CONFLICTS_TAB, false),
+                ("Accepted 1", false),
+                ("Proposed 1", false),
+                ("Rejected 0", false),
+            ]
         );
-    }
-
-    #[test]
-    fn selected_repository_should_be_none_for_an_unknown_path_or_no_selection() {
-        let repositories = [repository("/a", &["u"])];
-        assert!(selected_repository(&repositories, Some(Path::new("/zzz"))).is_none());
-        assert!(selected_repository(&repositories, None).is_none());
-    }
-
-    #[test]
-    fn repository_detail_should_list_every_remote_url_without_credentials() {
-        let detail = repository_detail(
-            &repository(
-                "/Users/sam/app",
-                &[
-                    "https://me:secret@host.com/x.git",
-                    "git@github.com:org/x.git",
-                ],
-            ),
-            Some(Path::new("/Users/sam")),
-        );
-        assert_eq!(detail.location, "~/app");
         assert_eq!(
-            detail.remote_urls,
-            ["https://host.com/x.git", "git@github.com:org/x.git"]
+            pane.adr_rows[0],
+            AdrRowModel {
+                adr_id: "APP-ADR-001".to_owned(),
+                title: "Title of APP-ADR-001".to_owned(),
+                affects: "src/api, docs".to_owned(),
+                status_label: "Accepted".to_owned(),
+                status: AdrStatus::Accepted,
+            }
         );
+        assert_eq!(pane.adr_rows[1].status_label, "Proposed");
+        assert_eq!(pane.adr_rows[1].affects, "");
+        assert_eq!(pane.adr_rows[2].status, AdrStatus::Superseded);
+        assert_eq!(pane.conflict_card.title, MOCK_CONFLICTS_TITLE);
+        assert!(model.right.is_some());
+
+        let mock_texts: Vec<&str> = model
+            .texts()
+            .into_iter()
+            .filter(|text| text.contains("Mock"))
+            .collect();
+        assert_eq!(mock_texts.len(), MOCK_VISIBLE_STRINGS.len());
+        for text in mock_texts {
+            assert!(text.starts_with("Mock:"), "{text:?}");
+        }
+        assert!(!model.texts().contains(&EMPTY_STATE_LABEL));
+        assert!(!model.texts().contains(&MISSING_FOLDER_LABEL));
+        assert_nothing_forbidden(&model);
     }
 
     #[test]
-    fn unreadable_note_should_use_singular_and_plural() {
-        assert_eq!(unreadable_note(1), "1 folder could not be read");
-        assert_eq!(unreadable_note(2), "2 folders could not be read");
+    fn a_deleted_folder_should_be_labelled_and_never_show_credentials() {
+        let mut repository = saved("/nowhere/provenance-missing-folder", vec![]);
+        repository.remote_url = "https://me:secret@bitbucket.org/team/app.git".to_owned();
+        let model = main_window_model(
+            "sam@example.com",
+            std::slice::from_ref(&repository),
+            Some(&repository.path),
+            None,
+        );
+        assert!(model.texts().contains(&MISSING_FOLDER_LABEL));
+        assert!(model.texts().iter().all(|text| !text.contains("secret")));
+    }
+
+    #[test]
+    fn no_selection_should_ask_to_select_and_keep_the_chat() {
+        let repositories = [saved("/r/app", vec![adr("APP-ADR-001", "accepted", &[])])];
+        let model = main_window_model("sam@example.com", &repositories, None, None);
+        assert_eq!(
+            model.middle.content,
+            MiddleContent::Hint(NO_SELECTION_LABEL)
+        );
+        assert!(model.right.is_some());
+        assert!(!model.texts().contains(&"APP-ADR-001"));
+    }
+
+    #[test]
+    fn an_unknown_selected_path_should_fall_back_to_the_hint() {
+        let repositories = [saved("/r/app", vec![])];
+        let model = main_window_model(
+            "sam@example.com",
+            &repositories,
+            Some(Path::new("/r/zzz")),
+            None,
+        );
+        assert_eq!(
+            model.middle.content,
+            MiddleContent::Hint(NO_SELECTION_LABEL)
+        );
+    }
+
+    struct Harness {
+        repositories: Vec<SavedRepository>,
+        selected: Option<PathBuf>,
+        imports: Rc<Cell<usize>>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let imports = self.imports.clone();
+            view(
+                "sam@example.com",
+                &self.repositories,
+                self.selected.as_deref(),
+                None,
+                &|_| Box::new(|_, _, _| {}),
+                move |_, _, _| imports.set(imports.get() + 1),
+                |_, _, _| {},
+            )
+        }
+    }
+
+    fn open(
+        cx: &mut TestAppContext,
+        repositories: Vec<SavedRepository>,
+        selected: Option<PathBuf>,
+    ) -> (Rc<Cell<usize>>, &mut VisualTestContext) {
+        let imports = Rc::new(Cell::new(0));
+        let counter = imports.clone();
+        let (_, cx) = cx.add_window_view(|_, _| Harness {
+            repositories,
+            selected,
+            imports: counter,
+        });
+        (imports, cx)
+    }
+
+    #[gpui::test]
+    fn empty_window_should_draw_the_pill_and_hint_and_no_chat_and_import_on_click(
+        cx: &mut TestAppContext,
+    ) {
+        let (imports, cx) = open(cx, Vec::new(), None);
+        assert!(cx.debug_bounds("middle-hint").is_some());
+        assert!(cx.debug_bounds("chat-pane").is_none());
+        assert!(cx.debug_bounds("adr-list").is_none());
+        let pill = cx.debug_bounds("import-pill").unwrap();
+        cx.simulate_click(pill.center(), Modifiers::none());
+        assert_eq!(imports.get(), 1);
+    }
+
+    #[gpui::test]
+    fn a_long_origin_url_should_not_push_the_import_pill_off_the_middle_pane(
+        cx: &mut TestAppContext,
+    ) {
+        let mut repository = saved("/r/app", vec![adr("APP-ADR-001", "accepted", &["src"])]);
+        repository.remote_url = format!("https://bitbucket.org/team/{}.git", "a".repeat(600));
+        let (_, cx) = open(cx, vec![repository], Some(PathBuf::from("/r/app")));
+        let pill = cx.debug_bounds("import-pill").unwrap();
+        let chat = cx.debug_bounds("chat-pane").unwrap();
+        let url = cx.debug_bounds("remote-url").unwrap();
+        assert!(cx.debug_bounds("adr-list").is_some());
+        assert!(cx.debug_bounds("conflict-card").is_some());
+        assert!(cx.debug_bounds("middle-hint").is_none());
+        assert!(pill.right() <= chat.left(), "{pill:?} overlaps {chat:?}");
+        assert!(url.right() <= pill.left(), "{url:?} overlaps {pill:?}");
+        assert!(url.size.height < px(30.0), "{url:?} wraps onto more lines");
     }
 }
