@@ -292,10 +292,16 @@ impl Agent {
         let mut conversation = Conversation::new(record, self.shared.config.records.clone());
         let events = conversation.subscribe();
         self.spawn(&mut conversation, Launch::Start)?;
-        conversation.save();
         if let Some(goal) = goal {
-            conversation.write(&protocol::user_message(goal))?;
+            if let Err(e) = conversation.write(&protocol::user_message(goal)) {
+                // Never leave a process running for a Conversation that was not created.
+                if let Some(live) = conversation.process.take() {
+                    let _ = live.control.signal(Signal::Kill);
+                }
+                return Err(e);
+            }
         }
+        conversation.save();
         conversations.insert(id.clone(), conversation);
         Ok(Started { id, events })
     }

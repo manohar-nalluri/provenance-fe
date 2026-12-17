@@ -18,7 +18,7 @@ use crate::{
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationRecord {
-    /// Chosen by the app; also the Agent's session id.
+    /// Chosen by the app; also Claude Code's thread id.
     pub id: ConversationId,
     pub kind: ConversationKind,
     pub project: Project,

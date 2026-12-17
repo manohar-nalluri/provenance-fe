@@ -5,7 +5,8 @@ use std::{fmt, path::PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A Conversation's id: chosen by the app, and also the Agent's session id.
+/// A Conversation's id: chosen by the app, and passed to Claude Code as its thread id
+/// (`--session-id` / `--resume`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ConversationId(pub String);

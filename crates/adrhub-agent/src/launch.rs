@@ -32,7 +32,7 @@ pub enum Launch {
     Resume,
 }
 
-/// Arguments for `claude`, given the Conversation id (also Claude Code's session id).
+/// Arguments for `claude`, given the Conversation id (also Claude Code's thread id).
 pub fn arguments(conversation_id: &str, launch: Launch, setup: &PermissionSetup, extra: &[String]) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
