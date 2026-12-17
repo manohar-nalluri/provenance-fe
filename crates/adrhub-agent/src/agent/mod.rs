@@ -92,6 +92,9 @@ pub struct AgentConfig {
     /// How long before expiry to warn.
     pub expiry_warning: Duration,
     pub resume_notice: Option<Arc<dyn ResumeNotice>>,
+    /// An environment variable a Task's process carries its Conversation id in, so hooks it
+    /// runs can tell it is one of the app's Tasks (e.g. `ADRHUB_TASK`). Chats never get it.
+    pub task_env: Option<String>,
 }
 
 impl AgentConfig {
@@ -110,6 +113,7 @@ impl AgentConfig {
             history_kept_for: Duration::from_secs(30 * DAY),
             expiry_warning: Duration::from_secs(5 * DAY),
             resume_notice: None,
+            task_env: None,
         }
     }
 }

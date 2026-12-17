@@ -14,11 +14,13 @@ use std::{
 use adrhub_git::{GitRunner, SystemGit};
 use adrhub_mcp::{
     AdrBrief, ApplyOutcome, Choice, HubAdrRecord, HubConceptRecord, HubSpecRecord, LocalDb,
-    ObjectId, UnsentAdr, conflict::ConflictDoc,
+    ObjectId, UnsentAdr,
+    conflict::ConflictDoc,
+    rule_check::{CheckStatus, RuleCheck},
 };
 use adrhub_sync_client::{
-    AdrInput, AdrSummary, CallError, HubAdr, HubConcept, HubSpec, RejectReason, SyncPage,
-    TokenProvider, pull_changes, push_adr,
+    AdrInput, AdrSummary, CallError, HubAdr, HubConcept, HubRuleCheck, HubSpec, RejectReason,
+    SyncPage, TokenProvider, pull_changes, push_adr,
 };
 
 use crate::features::{
@@ -129,6 +131,11 @@ pub trait Syncer: Send + Sync {
         conflict_id: &str,
         choice: Choice,
     ) -> Result<Vec<ConflictRowModel>, String>;
+    /// Accepts the Pending Rule Checks of record `adr_id` in the Project `identifier`, once the
+    /// User has reviewed them. Returns whether there were any.
+    fn accept_rule_checks(&self, _identifier: &str, _adr_id: &str) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// Reads the open conflicts of a Project as rows.
@@ -201,9 +208,35 @@ fn input_of(adr: &UnsentAdr) -> AdrInput {
         affects: adr.affects.clone(),
         concepts: adr.concepts.clone(),
         rules: adr.rules.clone(),
+        rule_checks: adr.rule_checks.iter().map(hub_rule_check).collect(),
         spec: adr.spec.clone(),
         supersedes: adr.supersedes.clone(),
         superseded_by: adr.superseded_by.clone(),
+    }
+}
+
+fn hub_rule_check(check: &RuleCheck) -> HubRuleCheck {
+    HubRuleCheck {
+        rule: check.rule,
+        language: check.language.clone(),
+        pattern: check.pattern.clone(),
+        message: check.message.clone(),
+        status: check.status.as_str().to_owned(),
+    }
+}
+
+/// A Rule Check from the hub; an unknown status is treated as Pending, so it never blocks.
+fn local_rule_check(check: &HubRuleCheck) -> RuleCheck {
+    RuleCheck {
+        rule: check.rule,
+        language: check.language.clone(),
+        pattern: check.pattern.clone(),
+        message: check.message.clone(),
+        status: if check.status.eq_ignore_ascii_case("accepted") {
+            CheckStatus::Accepted
+        } else {
+            CheckStatus::Pending
+        },
     }
 }
 
@@ -219,6 +252,10 @@ fn record_of(adr: &HubAdr) -> HubAdrRecord {
         affects: adr.affects.clone(),
         concepts: adr.concepts.clone(),
         rules: adr.rules.clone(),
+        rule_checks: adr
+            .rule_checks
+            .as_ref()
+            .map(|checks| checks.iter().map(local_rule_check).collect()),
         spec: adr.spec.clone(),
         supersedes: adr.supersedes.clone(),
         superseded_by: adr.superseded_by.clone(),
@@ -469,6 +506,7 @@ fn run_cycle_within(
                     title: b.title,
                     status: b.status,
                     affects: b.affects,
+                    pending_rule_checks: b.pending_rule_checks,
                 })
                 .collect();
             report.summaries.push((repository.remote_url.clone(), adrs));
@@ -703,6 +741,19 @@ impl RealSyncer {
 }
 
 impl Syncer for RealSyncer {
+    fn accept_rule_checks(&self, identifier: &str, adr_id: &str) -> Result<bool, String> {
+        let store = self.store.get_or_init(|| {
+            self.backend
+                .clone()
+                .and_then(|backend| LocalDbStore::open(&backend).map(Arc::new))
+        });
+        let store = store.as_ref().map_err(Clone::clone)?;
+        store
+            .runtime
+            .block_on(store.db.accept_rule_checks(identifier, adr_id))
+            .map_err(|e| e.to_string())
+    }
+
     fn run(
         &self,
         repositories: &[SavedRepository],
@@ -866,6 +917,7 @@ mod tests {
             affects: vec![],
             concepts: vec![],
             rules: vec![],
+            rule_checks: vec![],
             spec: None,
             supersedes: vec![],
             superseded_by: None,
@@ -980,6 +1032,7 @@ mod tests {
             project_id: "p1".into(),
             identifier: "ID".into(),
             adrs: vec![],
+            guardrails: None,
         }
     }
 
@@ -996,6 +1049,7 @@ mod tests {
             affects: vec![],
             concepts: vec![],
             rules: vec![],
+            rule_checks: None,
             spec: None,
             supersedes: vec![],
             superseded_by: None,

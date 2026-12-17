@@ -1,16 +1,20 @@
 //! ADR Hub MCP server: gives coding Agents the Project's Decision Records, Specs and Concept
 //! Glossary from the Local DB, over Streamable HTTP on localhost.
 
+pub mod check;
+pub mod claude_settings;
 mod config;
 pub mod conflict;
 mod db;
 mod error;
 mod guidance;
+mod hooks;
 mod ids;
 mod project;
 pub mod reconciliation;
 mod render;
 pub mod seed_local;
+pub mod rule_check;
 mod server;
 mod store;
 
@@ -103,13 +107,16 @@ pub async fn start(config: Config, listener: TcpListener) -> Result<RunningServe
     let http_config = StreamableHttpServerConfig::default()
         .with_allowed_origins(ALLOWED_ORIGINS)
         .with_cancellation_token(cancel.child_token());
+    let hooks = hooks::router(shared.clone());
     let service: StreamableHttpService<server::AdrHub, LocalSessionManager> =
         StreamableHttpService::new(
             move || Ok(server::AdrHub::new(shared.clone())),
             Default::default(),
             http_config,
         );
-    let router = axum::Router::new().route_service("/mcp", service);
+    let router = axum::Router::new()
+        .route_service("/mcp", service)
+        .merge(hooks);
 
     let shutdown = cancel.clone();
     let task = tokio::spawn(async move {

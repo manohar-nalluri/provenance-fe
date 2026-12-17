@@ -15,7 +15,9 @@ use crate::{
     config::Backend,
     conflict,
     db::{Db, DbError, FileError},
-    project, store,
+    project,
+    rule_check::RuleCheck,
+    store,
 };
 
 /// The collection holding every Task's reconciliation decisions.
@@ -48,6 +50,12 @@ pub enum Outcome {
         choice: String,
         new_adr_id: Option<String>,
     },
+    /// A Spec file imported as the Spec `spec_id`.
+    SpecImported { spec_id: String },
+    /// A glossary file whose terms were added to, or merged into, these Concepts.
+    GlossaryImported { concepts: Vec<String> },
+    /// Recorded as a Blocked Path (`file` is the path): not a decision about a file.
+    Blocked,
 }
 
 /// One entry of a Task's change log.
@@ -62,6 +70,29 @@ pub struct LogEntry {
     /// Why, in the Agent's words.
     pub reason: String,
     pub at: DateTime,
+}
+
+/// How a Blocked Path got on a Project's list (ADR 0012).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedPathSource {
+    /// Recorded by the reconciliation Task from the repo's framework.
+    Detected,
+    /// Added after the content check denied a write there.
+    Learned,
+    /// Added by the developer in the Mac app.
+    Manual,
+}
+
+/// A repo path the Enforcement Hooks keep the Agent away from. Repo-relative; like Affects, it
+/// covers itself and everything under it, and a trailing `/` makes no difference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedPath {
+    pub path: String,
+    pub source: BlockedPathSource,
+    /// Why it is blocked; empty for paths the developer added.
+    pub reason: String,
+    pub added_at: DateTime,
 }
 
 pub(crate) async fn record(db: &Db, entry: &LogEntry) -> Result<(), DbError> {
@@ -99,6 +130,66 @@ pub(crate) async fn entries(db: &Db, task: &str) -> Result<Vec<LogEntry>, DbErro
     })
 }
 
+/// Every change-log entry of a Project, from any Task, oldest first.
+async fn project_log(db: &Db, project_id: ObjectId) -> Result<Vec<LogEntry>, DbError> {
+    let mut log: Vec<LogEntry> = match db {
+        Db::Mongo(db) => {
+            db.collection::<LogEntry>(RECONCILIATION_LOG)
+                .find(doc! { "project_id": project_id })
+                .await?
+                .try_collect()
+                .await?
+        }
+        Db::File(f) => f.read(|d| d.all::<LogEntry>(RECONCILIATION_LOG, Some(project_id)))?,
+    };
+    log.sort_by_key(|e| e.at);
+    Ok(log)
+}
+
+/// Every file of a Project a Task has imported or left out, repo-relative.
+async fn decided_files(db: &Db, project_id: ObjectId) -> Result<Vec<String>, DbError> {
+    Ok(project_log(db, project_id)
+        .await?
+        .into_iter()
+        .filter(|e| e.outcome != Outcome::Blocked)
+        .map(|e| e.file)
+        .collect())
+}
+
+/// The files of the checkout at `root` that `blocked` covers, repo-relative and sorted.
+fn files_under(root: &Path, blocked: &[BlockedPath]) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    // Like Affects: a path covers itself and everything under it; trailing slashes don't matter.
+    for b in blocked {
+        let rel = b.path.trim_end_matches('/');
+        let full = root.join(rel);
+        if full.is_dir() {
+            walk(root, &full, &mut files);
+        } else if full.is_file() {
+            files.push(rel.to_owned());
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
 /// A record already in the Local DB, as reconciliation needs to see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
@@ -131,6 +222,7 @@ pub struct UnsentAdr {
     pub affects: Vec<String>,
     pub concepts: Vec<String>,
     pub rules: Vec<String>,
+    pub rule_checks: Vec<RuleCheck>,
     pub spec: Option<String>,
     pub supersedes: Vec<String>,
     pub superseded_by: Option<String>,
@@ -145,6 +237,8 @@ pub struct AdrBrief {
     pub title: String,
     pub status: String,
     pub affects: Vec<String>,
+    /// Rule Checks still waiting for the User's review (they only warn until accepted).
+    pub pending_rule_checks: usize,
 }
 
 /// A Decision Record received from the hub (`GET /sync`).
@@ -160,6 +254,9 @@ pub struct HubAdrRecord {
     pub affects: Vec<String>,
     pub concepts: Vec<String>,
     pub rules: Vec<String>,
+    /// `None` when the hub sent no Rule Checks at all (it predates them): the Local DB keeps
+    /// the record's own.
+    pub rule_checks: Option<Vec<RuleCheck>>,
     pub spec: Option<String>,
     pub supersedes: Vec<String>,
     pub superseded_by: Option<String>,
@@ -219,6 +316,8 @@ pub enum LocalDbError {
     UnknownStatus(String),
     #[error("the hub's Concept `{0}` collides with a different local Concept's name or Alias")]
     ConceptClash(String),
+    #[error("no import or skip yet for: {}", .0.join(", "))]
+    Unaccounted(Vec<String>),
     #[error("the hub sent an invalid record `{0}`")]
     InvalidHubRecord(String),
     // ADR: Sam-ADR-014
@@ -325,6 +424,7 @@ impl LocalDb {
                 affects: d.affects,
                 concepts: d.concepts,
                 rules: d.rules,
+                rule_checks: d.rule_checks,
                 spec: d.spec,
                 supersedes: d.supersedes,
                 superseded_by: d.superseded_by,
@@ -384,6 +484,13 @@ impl LocalDb {
                 affects: record.affects.clone(),
                 concepts: record.concepts.clone(),
                 rules: record.rules.clone(),
+                rule_checks: match &record.rule_checks {
+                    Some(checks) => checks.clone(),
+                    None => store::find_adr(&self.db, project.id, &record.adr_id)
+                        .await?
+                        .map(|stored| stored.rule_checks)
+                        .unwrap_or_default(),
+                },
                 spec: record.spec.clone(),
                 supersedes: record.supersedes.clone(),
                 superseded_by: record.superseded_by.clone(),
@@ -456,6 +563,7 @@ impl LocalDb {
                 updated_at: DateTime::parse_rfc3339_str(&record.updated_at)
                     .map_err(|_| invalid())?,
                 pushed_at: None,
+                source_path: None,
             };
             store::upsert_hub_spec(&self.db, project.id, &doc).await?;
         }
@@ -614,12 +722,28 @@ impl LocalDb {
             .await?
             .into_iter()
             .map(|d| AdrBrief {
+                pending_rule_checks: d
+                    .rule_checks
+                    .iter()
+                    .filter(|c| c.status == crate::rule_check::CheckStatus::Pending)
+                    .count(),
                 adr_id: d.adr_id,
                 title: d.title,
                 status: d.status.as_str().to_owned(),
                 affects: d.affects,
             })
             .collect())
+    }
+
+    /// Accepts the Pending Rule Checks of record `adr_id` of the linked Project `identifier`,
+    /// as the User does after reviewing them. Returns whether there were any.
+    pub async fn accept_rule_checks(
+        &self,
+        identifier: &str,
+        adr_id: &str,
+    ) -> Result<bool, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(store::accept_rule_checks(&self.db, project.id, adr_id).await?)
     }
 
     /// ADR IDs of the linked Project `identifier` that are still `pending`.
@@ -631,6 +755,81 @@ impl LocalDb {
             .filter(|d| d.status == store::Status::Pending)
             .map(|d| d.adr_id)
             .collect())
+    }
+
+    /// The Blocked Paths of the linked Project `identifier`.
+    pub async fn blocked_paths(&self, identifier: &str) -> Result<Vec<BlockedPath>, LocalDbError> {
+        Ok(self.project_of(identifier).await?.blocked_paths)
+    }
+
+    /// Sets the Blocked Paths of the linked Project `identifier`, as the developer edits them
+    /// in the app. Paths already on the list keep how they were found; new ones are `manual`.
+    pub async fn set_blocked_paths(
+        &self,
+        identifier: &str,
+        paths: &[String],
+    ) -> Result<(), LocalDbError> {
+        let existing = self.project_of(identifier).await?.blocked_paths;
+        let key = |p: &str| p.trim_end_matches('/').to_owned();
+        let now = DateTime::now();
+        let paths: Vec<BlockedPath> = paths
+            .iter()
+            .map(|path| {
+                existing
+                    .iter()
+                    .find(|b| key(&b.path) == key(path))
+                    .map(|b| BlockedPath { path: path.clone(), ..b.clone() })
+                    .unwrap_or_else(|| BlockedPath {
+                        path: path.clone(),
+                        source: BlockedPathSource::Manual,
+                        reason: String::new(),
+                        added_at: now,
+                    })
+            })
+            .collect();
+        if store::set_blocked_paths(&self.db, identifier, &paths).await? {
+            Ok(())
+        } else {
+            Err(LocalDbError::NotLinked(identifier.to_owned()))
+        }
+    }
+
+    /// Marks the Project of the repo at `repo_path` Reconciled (ADR 0013), once every file under
+    /// its Blocked Paths has been imported or left out by a Task. Otherwise refuses with
+    /// [`LocalDbError::Unaccounted`], listing the files still without a decision.
+    pub async fn mark_reconciled(&self, repo_path: &Path) -> Result<(), LocalDbError> {
+        let repo = project::read_repo(repo_path, self.git_global_config.as_deref())
+            .await
+            .map_err(|e| LocalDbError::Repo(e.to_string()))?;
+        let project = self.project_of(&repo.identifier).await?;
+        let decided = decided_files(&self.db, project.id).await?;
+        let unaccounted: Vec<String> = files_under(&repo.root, &project.blocked_paths)
+            .into_iter()
+            .filter(|f| !decided.contains(f))
+            .collect();
+        if !unaccounted.is_empty() {
+            return Err(LocalDbError::Unaccounted(unaccounted));
+        }
+        Ok(store::set_reconciled(&self.db, &repo.identifier).await?)
+    }
+
+    /// Whether the linked Project `identifier` is Reconciled, so the Enforcement Hooks apply.
+    pub async fn is_reconciled(&self, identifier: &str) -> Result<bool, LocalDbError> {
+        Ok(self.project_of(identifier).await?.reconciled_at.is_some())
+    }
+
+    /// The Project identifier (normalized `origin` remote) of the repo at `repo_path`.
+    pub async fn identifier(&self, repo_path: &Path) -> Result<String, LocalDbError> {
+        project::read_repo(repo_path, self.git_global_config.as_deref())
+            .await
+            .map(|repo| repo.identifier)
+            .map_err(|e| LocalDbError::Repo(e.to_string()))
+    }
+
+    /// Every change-log entry of the linked Project `identifier`, from any Task, oldest first.
+    pub async fn project_change_log(&self, identifier: &str) -> Result<Vec<LogEntry>, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(project_log(&self.db, project.id).await?)
     }
 
     /// A Task's change log, oldest first.
@@ -657,6 +856,7 @@ mod sync_tests {
             affects: vec!["src/".into()],
             concepts: vec![],
             rules: vec![],
+            rule_checks: Some(vec![]),
             spec: None,
             supersedes: vec![],
             superseded_by: None,
@@ -1175,6 +1375,89 @@ mod sync_tests {
             other.supersedes,
             vec!["A_ADR_000_w", "A_ADR_002_y", "A_ADR_009_z"]
         );
+    }
+
+    #[tokio::test]
+    async fn rule_checks_from_the_hub_should_be_stored_and_sent_back() {
+        use crate::rule_check::{CheckStatus, RuleCheck};
+        let (_dir, db) = linked_db().await;
+        let check = RuleCheck {
+            rule: 1,
+            language: "rust".into(),
+            pattern: "$A as f64".into(),
+            message: "m".into(),
+            status: CheckStatus::Pending,
+        };
+        let mut hub = record("A_ADR_001_x", "pending", "t");
+        hub.rules = vec!["Money is integer cents.".into()];
+        hub.rule_checks = Some(vec![check.clone()]);
+        db.apply_hub_adrs(IDENTIFIER, &[hub]).await.unwrap();
+
+        // Accepting the record locally makes it unsent, carrying its (now Accepted) checks.
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted").await.unwrap();
+        let unsent = db.unsent_adrs(IDENTIFIER).await.unwrap();
+        assert_eq!(
+            unsent[0].rule_checks,
+            vec![RuleCheck { status: CheckStatus::Accepted, ..check }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_sends_no_rule_checks_leaves_the_local_ones_alone() {
+        use crate::rule_check::{CheckStatus, RuleCheck};
+        let (_dir, db) = linked_db().await;
+        let check = RuleCheck {
+            rule: 1,
+            language: "rust".into(),
+            pattern: "$A as f64".into(),
+            message: "m".into(),
+            status: CheckStatus::Pending,
+        };
+        let mut hub = record("A_ADR_001_x", "pending", "t");
+        hub.rules = vec!["Money is integer cents.".into()];
+        hub.rule_checks = Some(vec![check.clone()]);
+        db.apply_hub_adrs(IDENTIFIER, &[hub.clone()]).await.unwrap();
+
+        // An older hub: the same record, with a new title and no `rule_checks` field.
+        hub.title = "renamed".into();
+        hub.rule_checks = None;
+        db.apply_hub_adrs(IDENTIFIER, &[hub]).await.unwrap();
+
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted").await.unwrap();
+        let unsent = db.unsent_adrs(IDENTIFIER).await.unwrap();
+        assert_eq!(unsent[0].title, "renamed");
+        assert_eq!(unsent[0].rule_checks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn accepting_rule_checks_should_accept_them_and_queue_the_record_for_the_hub() {
+        use crate::rule_check::{CheckStatus, RuleCheck};
+        let (_dir, db) = linked_db().await;
+        let check = RuleCheck {
+            rule: 1,
+            language: "rust".into(),
+            pattern: "$A as f64".into(),
+            message: "m".into(),
+            status: CheckStatus::Pending,
+        };
+        // An Accepted record that gained a Pending check in place.
+        let mut hub = record("A_ADR_001_x", "accepted", "t");
+        hub.rules = vec!["Money is integer cents.".into()];
+        hub.rule_checks = Some(vec![check.clone()]);
+        db.apply_hub_adrs(IDENTIFIER, &[hub]).await.unwrap();
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap()[0].pending_rule_checks, 1);
+
+        assert!(db.accept_rule_checks(IDENTIFIER, "A_ADR_001_x").await.unwrap());
+
+        assert_eq!(db.adr_briefs(IDENTIFIER).await.unwrap()[0].pending_rule_checks, 0);
+        let unsent = db.unsent_adrs(IDENTIFIER).await.unwrap();
+        assert_eq!(unsent[0].status, "accepted");
+        assert_eq!(
+            unsent[0].rule_checks,
+            vec![RuleCheck { status: CheckStatus::Accepted, ..check }]
+        );
+        // Nothing to accept: says so.
+        assert!(!db.accept_rule_checks(IDENTIFIER, "A_ADR_404_x").await.unwrap());
     }
 
     #[tokio::test]

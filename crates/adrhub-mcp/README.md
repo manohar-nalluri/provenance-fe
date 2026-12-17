@@ -76,9 +76,12 @@ The Project must already exist in the Local DB's `projects` collection. Linking 
 | `create_spec`         | Store an agreed Spec                                               |
 | `get_spec`            | Fetch a Spec by ID                                                 |
 | `list_specs`          | Get one-line summaries of Specs                                    |
-| `get_guide`           | Fetch process guidance: `interview`, `authoring`, `review`         |
+| `get_guide`           | Fetch process guidance: `interview`, `authoring`, `review`, `reconciliation` |
 | `import_adr_file`     | Reconciliation: import one of the repo's ADR files as a new record in the status the file records, Superseding records already here or Superseded by one |
-| `skip_adr_file`       | Reconciliation: leave one of the repo's ADR files out (Tasks only)  |
+| `skip_adr_file`       | Reconciliation: leave one of the repo's ADR, Spec or glossary files out (Tasks only) |
+| `import_spec_file`    | Reconciliation: import one of the repo's Spec files as a Spec (Tasks only) |
+| `import_glossary_file` | Reconciliation: import a glossary file's terms as Concepts and Aliases (Tasks only) |
+| `record_blocked_paths` | Reconciliation: record where the repo keeps decisions, Specs and glossaries, as Blocked Paths (Tasks only) |
 | `permission_prompt`   | The Mac app's unattended Tasks use it as their permission prompt tool; it denies everything |
 
 Records are never edited. A changed decision becomes a new record that Supersedes the old one. Only the Mac app sets Accepted or Rejected.
@@ -86,6 +89,47 @@ Records are never edited. A changed decision becomes a new record that Supersede
 ### Reconciliation before an Initial Upload
 
 The Mac app starts a Task that decides, for each ADR file still in the repo (`docs/adr/`), whether it is imported as it is, imported Superseding records already in ADR Hub, imported as Superseded by a record already there, or left out. Imported records keep the status their file records; records created any other way start Pending. When a record already here replaces an imported one, that record gains it in `supersedes`, so the Supersede Chain links both ways: the one change reconciliation makes to an existing record (see ADR 0006). Files are never changed. The Task's MCP config sends an `x-adrhub-task` header with its id, and every `import_adr_file` and `skip_adr_file` call made with it is logged, with its reason, in the `reconciliation_log` collection. The app reads records and that log through `adrhub_mcp::LocalDb`.
+
+The Task also finds where the repo's spec-driven framework keeps decisions, Specs and glossaries (`get_guide` topic `reconciliation` lists common layouts as hints) and records them with `record_blocked_paths`. It decides every file under those Blocked Paths: `import_adr_file`, `import_spec_file`, `import_glossary_file`, or `skip_adr_file`. Once every file is decided, the app calls `LocalDb::mark_reconciled`, which refuses with the files still undecided until then (ADRs 0012, 0013).
+
+## Enforcement Hooks
+
+In a Reconciled Project, Claude Code is kept on ADR Hub by hooks this server answers at `/hooks/<event>` (ADRs 0011, 0014):
+
+- `SessionStart` (`/hooks/session-start`) tells each session, and each session after compaction, to use ADR Hub, and lists the Blocked Paths.
+- `PreToolUse` (`/hooks/pre-tool-use`) has three jobs:
+  - It denies Read, Write, Edit, MultiEdit, NotebookEdit and Bash calls that touch a Blocked Path, naming the ADR Hub tools to use instead.
+  - It denies a markdown write that looks like a Decision Record, Spec or glossary, and adds its path to the Blocked Paths as `learned`.
+  - Before an edit, it hands over the Decision Records whose Affects cover the file and that are not yet in the session's transcript since its last compaction (Lookup by Files). It does this by denying the edit once. Claude Code shows a `PreToolUse` hook's added context only after the call has run, so denying is the only way to deliver the records first.
+
+Outside a Reconciled Project, inside the app's Tasks, or when the input is malformed, the hooks answer `{}` and let the call through. They are HTTP hooks, so when the server is not running, Claude Code treats the failed request as a non-blocking error and goes ahead (fail-open).
+
+The Mac app installs them at launch in `~/.claude/settings.json` (`adrhub_mcp::claude_settings::install_hooks`). It keeps the developer's own settings and hooks, and replaces only entries it installed before. To make them impossible to remove, put the same entries in Claude Code's managed settings (`/Library/Application Support/ClaudeCode/managed-settings.json` on macOS):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash",
+      "hooks": [{
+        "type": "http",
+        "url": "http://127.0.0.1:7419/hooks/pre-tool-use",
+        "timeout": 10,
+        "headers": { "x-adrhub-task": "$ADRHUB_TASK" },
+        "allowedEnvVars": ["ADRHUB_TASK"]
+      }]
+    }],
+    "SessionStart": [{
+      "hooks": [{ "type": "http", "url": "http://127.0.0.1:7419/hooks/session-start", "timeout": 10 }]
+    }]
+  }
+}
+```
+
+Limits:
+- **Bash guard:** it checks the command's words as paths from the session's folder, following any `cd` in the command. A path built at run time (variables, globs, a script's own reads) is not caught.
+- **The app's Tasks and Chats:** they launch Claude Code with `--setting-sources ""`, so user-level hooks never fire there; managed settings still apply. The app sets `ADRHUB_TASK` to the Task's id in each Task's environment, so the hooks skip its own Tasks; Chats get no such variable and are enforced.
+- **Other Agents:** Cursor and others get only the instructions, not the hooks.
 
 ## Tests
 

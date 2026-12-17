@@ -42,13 +42,29 @@ pub struct AgentServices {
     pub reconciliation: Arc<Reconciliation>,
     /// Settles Sync conflicts with the Agent (Sam-ADR-014).
     pub conflict_resolver: Arc<dyn ConflictResolver>,
+    /// The Local DB, as the Reconciliation card reads and edits it.
+    pub hub: Arc<LocalDbRecords>,
     /// Keeps the embedded ADR Hub server running, when the app started it.
     server: Option<EmbeddedServer>,
+    /// The ADR Hub settings the server runs with, to start it again from the menu bar.
+    config: adrhub_mcp::Config,
 }
 
 struct EmbeddedServer {
-    _runtime: tokio::runtime::Runtime,
-    _server: adrhub_mcp::RunningServer,
+    runtime: tokio::runtime::Runtime,
+    server: adrhub_mcp::RunningServer,
+}
+
+impl EmbeddedServer {
+    /// Asks the server to stop and lets it finish on its own thread: open Agent connections
+    /// may take a while to close, and the caller is the UI thread.
+    fn stop(self) {
+        self.server.shutdown();
+        let EmbeddedServer { runtime, server } = self;
+        let _ = thread::Builder::new().name("adrhub-mcp-stop".into()).spawn(move || {
+            let _ = runtime.block_on(server.wait());
+        });
+    }
 }
 
 impl gpui::Global for AgentServices {}
@@ -80,7 +96,10 @@ impl AgentServices {
     /// Start with the ADR Hub settings from the environment.
     pub fn start(data_dir: &Path) -> Result<Self, StartError> {
         let config = adrhub_mcp::Config::from_env().map_err(|e| StartError::Config(e.to_string()))?;
-        Self::start_with(data_dir, config)
+        let port = config.port;
+        let services = Self::start_with(data_dir, config)?;
+        install_claude_hooks(port);
+        Ok(services)
     }
 
     pub fn start_with(data_dir: &Path, config: adrhub_mcp::Config) -> Result<Self, StartError> {
@@ -92,6 +111,7 @@ impl AgentServices {
         // Opening the Local DB creates it on first launch.
         let hub = Arc::new(LocalDbRecords::open(&config.backend).map_err(StartError::LocalDb)?);
         let (url, server) = serve(config.clone())?;
+        let server_config = config.clone();
 
         let mcp = McpServer {
             url,
@@ -102,6 +122,8 @@ impl AgentServices {
         let mut agent_config = AgentConfig::new(Arc::new(SystemDriver), mcp);
         agent_config.records = Arc::new(JsonFileRecordStore::new(data_dir.join("conversations")));
         agent_config.answers_dir = answers;
+        // Enforcement Hooks in managed settings still run inside Tasks; this lets them skip.
+        agent_config.task_env = Some(adrhub_mcp::claude_settings::TASK_ENV.into());
         agent_config.hook = HookCommand { program: std::env::current_exe()?, args: vec!["agent-hook".into()] };
         agent_config.resume_notice =
             Some(Arc::new(ChangedAdrsNotice { dir: data_dir.join("waiting"), hub: hub.clone() }));
@@ -111,7 +133,7 @@ impl AgentServices {
         let gate = Arc::new(InitialUploadGate::with_file(data_dir.join("initial-upload-gate.json"), |project| {
             eprintln!("provenance: reconciliation Done; the Initial Upload of {project} may run");
         }));
-        let reconciliation = Arc::new(Reconciliation::new(agent.clone(), hub, gate.clone()));
+        let reconciliation = Arc::new(Reconciliation::new(agent.clone(), hub.clone(), gate.clone()));
         reconciliation.reattach();
 
         let conflict_resolver = conflict_resolver(&agent, data_dir);
@@ -122,7 +144,34 @@ impl AgentServices {
             ticker.tick();
         })?;
 
-        Ok(Self { agent, gate, reconciliation, conflict_resolver, server })
+        Ok(Self { agent, gate, reconciliation, conflict_resolver, hub, server, config: server_config })
+    }
+
+    /// Where the ADR Hub server listens.
+    pub fn server_addr(&self) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, self.config.port))
+    }
+
+    /// Where the Local DB lives.
+    pub fn local_db(&self) -> &adrhub_mcp::Backend {
+        &self.config.backend
+    }
+
+    /// Stops the ADR Hub server the app runs (Stop in the menu bar).
+    pub fn stop_server(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.stop();
+        }
+    }
+
+    /// Starts the ADR Hub server again (Start in the menu bar), unless something already
+    /// listens on its port.
+    pub fn start_server(&mut self) -> Result<(), StartError> {
+        if self.server.is_none() {
+            let (_, server) = serve(self.config.clone())?;
+            self.server = server;
+        }
+        Ok(())
     }
 
     /// Whether the app runs the ADR Hub server itself (rather than using one already running).
@@ -147,6 +196,21 @@ fn conflict_resolver(agent: &Agent, data_dir: &Path) -> Arc<dyn ConflictResolver
     }
 }
 
+/// Puts ADR Hub's Enforcement Hooks in the User's Claude Code settings
+/// (`~/.claude/settings.json`), so every Claude Code session on this Mac is covered (ADR 0011).
+/// They do nothing outside Reconciled Projects. A failure only costs the hard layer, so it is
+/// reported and launch goes on.
+fn install_claude_hooks(port: u16) {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let settings = home.join(".claude/settings.json");
+    let base = format!("http://127.0.0.1:{port}");
+    if let Err(e) = adrhub_mcp::claude_settings::install_hooks(&settings, &base) {
+        eprintln!("provenance: could not install the ADR Hub hooks in {}: {e}", settings.display());
+    }
+}
+
 /// The ADR Hub server's URL, starting it inside the app unless its port is already taken
 /// (by a server started separately), in which case that one is used.
 fn serve(config: adrhub_mcp::Config) -> Result<(String, Option<EmbeddedServer>), StartError> {
@@ -167,7 +231,7 @@ fn serve(config: adrhub_mcp::Config) -> Result<(String, Option<EmbeddedServer>),
         adrhub_mcp::start(config, listener).await.map_err(|e| io::Error::other(e.to_string()))
     })?;
     let url = format!("http://{}/mcp", server.addr());
-    Ok((url, Some(EmbeddedServer { _runtime: runtime, _server: server })))
+    Ok((url, Some(EmbeddedServer { runtime, server })))
 }
 
 #[cfg(test)]

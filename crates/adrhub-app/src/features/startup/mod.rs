@@ -110,6 +110,7 @@ mod tests {
             project_id: "p1".into(),
             identifier: "A".into(),
             adrs: Vec::new(),
+            guardrails: None,
         }
     }
 

@@ -26,6 +26,7 @@ use crate::{
     reconciliation::{self, LogEntry, Outcome, TASK_HEADER},
     PROJECT_HEADER,
     render,
+    rule_check::{self, CheckStatus, RuleCheck},
     store::{self, NewAdr, NewSpec, Status},
 };
 
@@ -305,6 +306,19 @@ pub struct CreateConceptArgs {
     pub aliases: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RuleCheckArgs {
+    /// The Rule this check enforces: its 1-based position in `rules`.
+    pub rule: u32,
+    /// The ast-grep language of the files it checks, e.g. "rust", "typescript", "python".
+    pub language: String,
+    /// An ast-grep pattern (`$VAR` matches one node, `$$$ARGS` many) matching code that breaks
+    /// the Rule, e.g. "$A as f64".
+    pub pattern: String,
+    /// What to tell whoever wrote matching code, e.g. "Money is never a float; use Cents."
+    pub message: String,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateAdrArgs {
     /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
@@ -335,6 +349,11 @@ pub struct CreateAdrArgs {
     /// Short, checkable statements the decision imposes on code.
     #[serde(default)]
     pub rules: Vec<String>,
+    /// Rule Checks: for each Rule a code pattern can express, an ast-grep pattern that matches
+    /// code breaking it. Patterns only, never scripts. A new or changed check is Pending (it only
+    /// warns) until it is Accepted; an unchanged one keeps its status.
+    #[serde(default)]
+    pub rule_checks: Vec<RuleCheckArgs>,
     /// Spec ID of the Spec this decision came out of. Required for a new record: create the
     /// Spec first with create_spec. May be omitted only when `supersedes` is given.
     #[serde(default)]
@@ -365,6 +384,7 @@ impl CreateAdrArgs {
         };
         let optional =
             |value: Option<String>| value.map(|v| v.trim().to_owned()).unwrap_or_default();
+        let rules = tidy_list(self.rules);
         Ok(NewAdr {
             functional_name,
             title: required("title", self.title)?,
@@ -385,7 +405,8 @@ impl CreateAdrArgs {
                         .map(|()| concepts)
                 },
             )?,
-            rules: tidy_list(self.rules),
+            rule_checks: rule_checks(self.rule_checks, rules.len())?,
+            rules,
             spec: self
                 .spec
                 .map(|s| s.trim().to_owned())
@@ -393,6 +414,40 @@ impl CreateAdrArgs {
             supersedes: tidy_list(self.supersedes),
         })
     }
+}
+
+/// Validated Rule Checks for a record with `rules` Rules, each Pending until written.
+fn rule_checks(args: Vec<RuleCheckArgs>, rules: usize) -> Result<Vec<RuleCheck>, ToolError> {
+    args.into_iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let at = format!("`rule_checks[{i}]`");
+            let rule = usize::try_from(a.rule).unwrap_or(usize::MAX);
+            if rule == 0 || rule > rules {
+                return Err(ToolError::Invalid(format!(
+                    "{at} names Rule {}, but the record has {rules} Rules. Give the 1-based \
+                     position of the Rule it enforces in `rules`.",
+                    a.rule
+                )));
+            }
+            let pattern = a.pattern.trim().to_owned();
+            let message = a.message.trim().to_owned();
+            if pattern.is_empty() || message.is_empty() {
+                return Err(ToolError::Invalid(format!(
+                    "{at} needs a `pattern` and a `message`."
+                )));
+            }
+            rule_check::validate(&a.language, &pattern)
+                .map_err(|e| ToolError::Invalid(format!("{at}: {e}")))?;
+            Ok(RuleCheck {
+                rule: a.rule,
+                language: a.language.trim().to_lowercase(),
+                pattern,
+                message,
+                status: CheckStatus::Pending,
+            })
+        })
+        .collect()
 }
 
 /// Spec first (ADR 0007): a new decision must come out of a Spec. A revision (Supersede) may
@@ -450,8 +505,25 @@ impl CreateSpecArgs {
             functional_name: functional_name(&self.functional_name, "Spec", "invoice-tax")?,
             title: required("title", self.title)?,
             content: required("content", self.content)?,
+            source_path: None,
         })
     }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ImportSpecFileArgs {
+    /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
+    /// your client advertises MCP roots.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// The Spec file, relative to the repo root (or absolute). Its whole text becomes the
+    /// Spec's content.
+    pub file: String,
+    /// What the Spec is about, e.g. "invoice-tax"; as for create_spec.
+    pub functional_name: String,
+    pub title: String,
+    /// Why it is imported. Recorded in the reconciliation change log.
+    pub reason: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -485,7 +557,7 @@ pub struct GetGuideArgs {
     #[serde(default)]
     #[allow(dead_code)]
     pub repo_path: Option<String>,
-    /// `interview`, `authoring` or `review`.
+    /// `interview`, `authoring`, `review` or `reconciliation`.
     pub topic: String,
 }
 
@@ -587,6 +659,48 @@ pub struct SkipAdrFileArgs {
     /// Why it should not be imported, e.g. which record already covers it. Recorded in the
     /// reconciliation change log.
     pub reason: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GlossaryTerm {
+    /// The term as the file names it.
+    pub concept: String,
+    /// Other names the file gives for it.
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ImportGlossaryFileArgs {
+    /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
+    /// your client advertises MCP roots.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// The glossary file, relative to the repo root (or absolute).
+    pub file: String,
+    /// Every term the file defines, with its other names.
+    pub concepts: Vec<GlossaryTerm>,
+    /// Why it is imported. Recorded in the reconciliation change log.
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DetectedPath {
+    /// Where the repo's framework keeps decisions, Specs or glossaries: a folder (e.g.
+    /// `docs/adr/`) or a file (e.g. `CONTEXT.md`), relative to the repo root (or absolute).
+    pub path: String,
+    /// What it holds and how you know, e.g. "Spec Kit specs folder". Recorded in the change log.
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RecordBlockedPathsArgs {
+    /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
+    /// your client advertises MCP roots.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// Every place the repo keeps decisions, Specs or glossaries.
+    pub paths: Vec<DetectedPath>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -819,9 +933,49 @@ impl AdrHub {
     }
 
     #[tool(
-        description = "Leave one of the repo's ADR files out of ADR Hub. Use during the ADR Hub \
-        app's reconciliation before a Project's Initial Upload, e.g. when a record in ADR Hub \
-        already replaces it. Nothing is created and the file stays in the repo. Give a \
+        description = "Import one of the repo's Spec files (a spec, PRD, requirements or design \
+        document of its spec-driven framework) into ADR Hub as a Spec. Use during the ADR Hub \
+        app's reconciliation. Give the file, a Functional Name and a title; the file's whole \
+        text becomes the Spec's content and the server mints the Spec ID. The file is left in \
+        place. Give a reason; it is recorded in the reconciliation change log."
+    )]
+    async fn import_spec_file(
+        &self,
+        Parameters(args): Parameters<ImportSpecFileArgs>,
+        peer: Peer<RoleServer>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(
+            self.import_spec(args, &Caller::new(peer, &extensions), task_of(&extensions))
+                .await,
+        ))
+    }
+
+    #[tool(
+        description = "Import one of the repo's glossary files (e.g. CONTEXT.md, GLOSSARY.md) \
+        into the Concept Glossary. Use during the ADR Hub app's reconciliation. Read the file \
+        and give every term it defines, with the other names it gives for it. A term that is \
+        already a Concept or an Alias is merged into that Concept (its missing names become \
+        Aliases); a new term becomes a Concept. A name that already belongs to another Concept \
+        is reported and left out. Give a reason; it is recorded in the reconciliation change log."
+    )]
+    async fn import_glossary_file(
+        &self,
+        Parameters(args): Parameters<ImportGlossaryFileArgs>,
+        peer: Peer<RoleServer>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(
+            self.import_glossary(args, &Caller::new(peer, &extensions), task_of(&extensions))
+                .await,
+        ))
+    }
+
+    #[tool(
+        description = "Leave one of the repo's ADR, Spec or glossary files out of ADR Hub. Use \
+        during the ADR Hub app's reconciliation before a Project's Initial Upload, e.g. when a \
+        record in ADR Hub already replaces it, or the file holds nothing worth keeping. \
+        Nothing is created and the file stays in the repo. Give a \
         reason; it is recorded in the reconciliation change log."
     )]
     async fn skip_adr_file(
@@ -831,6 +985,26 @@ impl AdrHub {
         extensions: Extensions,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(respond(self.skip(args, &Caller::new(peer, &extensions), task_of(&extensions)).await))
+    }
+
+    #[tool(
+        description = "Record where this repo keeps Decision Records, Specs and glossaries, so \
+        that once the Project is reconciled the Agent is kept away from them and uses ADR Hub \
+        instead. Use during the ADR Hub app's reconciliation, after working out which \
+        spec-driven framework the repo uses (get_guide topic `reconciliation` lists common \
+        layouts). Give each folder or file with a reason; they are recorded in the \
+        reconciliation change log. Paths already recorded are ignored."
+    )]
+    async fn record_blocked_paths(
+        &self,
+        Parameters(args): Parameters<RecordBlockedPathsArgs>,
+        peer: Peer<RoleServer>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(respond(
+            self.record_blocked(args, &Caller::new(peer, &extensions), task_of(&extensions))
+                .await,
+        ))
     }
 
     #[tool(
@@ -854,8 +1028,9 @@ impl AdrHub {
     #[tool(
         description = "Fetch longer ADR Hub process guidance by topic: `interview` (question \
         the developer about a change, grounded in existing decisions), `authoring` (record the \
-        resulting Spec and Decision Records) or `review` (check code or a plan against the \
-        decisions that govern it). Use in the middle of a task when you start one of these \
+        resulting Spec and Decision Records), `review` (check code or a plan against the \
+        decisions that govern it) or `reconciliation` (for the ADR Hub app's reconciliation \
+        Tasks: find and import the repo's decisions, Specs and glossaries). Use in the middle of a task when you start one of these \
         workflows and want the steps."
     )]
     async fn get_guide(
@@ -1050,6 +1225,200 @@ impl AdrHub {
         Ok(format!(
             "Left `{file}` out of ADR Hub; it stays in the repo."
         ))
+    }
+
+    async fn import_spec(
+        &self,
+        args: ImportSpecFileArgs,
+        caller: &Caller,
+        task: Option<String>,
+    ) -> Result<String, ToolError> {
+        let task = task.ok_or_else(|| {
+            ToolError::Invalid(
+                "import_spec_file is only for the ADR Hub app's reconciliation Tasks.".to_owned(),
+            )
+        })?;
+        let ctx = self
+            .resolve_to_write(args.repo_path.as_deref(), caller)
+            .await?;
+        let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
+        let content = std::fs::read_to_string(ctx.repo.root.join(&file)).map_err(|e| {
+            ToolError::Invalid(format!("`{file}` could not be read as text: {e}."))
+        })?;
+        let new = store::NewSpec {
+            source_path: Some(file.clone()),
+            ..CreateSpecArgs {
+                repo_path: None,
+                functional_name: args.functional_name,
+                title: args.title,
+                content,
+            }
+            .validate()?
+        };
+        let spec = store::create_spec(self.db(), ctx.project_id, &ctx.repo.email, &new).await?;
+        reconciliation::record(
+            self.db(),
+            &LogEntry {
+                task,
+                project_id: ctx.project_id,
+                file,
+                outcome: Outcome::SpecImported {
+                    spec_id: spec.spec_id.clone(),
+                },
+                reason,
+                at: mongodb::bson::DateTime::now(),
+            },
+        )
+        .await?;
+        Ok(render::spec(&spec, &ctx.repo.identifier))
+    }
+
+    async fn import_glossary(
+        &self,
+        args: ImportGlossaryFileArgs,
+        caller: &Caller,
+        task: Option<String>,
+    ) -> Result<String, ToolError> {
+        let task = task.ok_or_else(|| {
+            ToolError::Invalid(
+                "import_glossary_file is only for the ADR Hub app's reconciliation Tasks."
+                    .to_owned(),
+            )
+        })?;
+        let mut terms = Vec::new();
+        for term in args.concepts {
+            let name = required("concept", term.concept)?;
+            check_concept_name("concept", &name)?;
+            let aliases = tidy_list(term.aliases);
+            for alias in &aliases {
+                check_concept_name("aliases", alias)?;
+            }
+            terms.push((name, aliases));
+        }
+        let ctx = self
+            .resolve_to_write(args.repo_path.as_deref(), caller)
+            .await?;
+        let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
+        let (db, project, email) = (self.db(), ctx.project_id, ctx.repo.email.as_str());
+        let owner_of = |known: &[store::ConceptDoc], name: &str| {
+            let key = store::concept_key(name);
+            known
+                .iter()
+                .find(|c| c.keys.contains(&key))
+                .map(|c| c.concept.clone())
+        };
+        let mut touched: Vec<String> = Vec::new();
+        let mut report: Vec<String> = Vec::new();
+        for (name, aliases) in terms {
+            let known = store::concepts(db, project).await?;
+            let names: Vec<&String> = std::iter::once(&name).chain(&aliases).collect();
+            // The term's own name decides which Concept it is; its Aliases never do.
+            let target = owner_of(&known, &name);
+            let mut free = Vec::new();
+            for n in names {
+                match owner_of(&known, n) {
+                    Some(owner) if Some(&owner) == target.as_ref() => {}
+                    Some(owner) => report.push(format!(
+                        "`{n}` already names the Concept {owner}, so it was left out."
+                    )),
+                    None => free.push(n.clone()),
+                }
+            }
+            let concept = match target {
+                Some(concept) => {
+                    if !free.is_empty() {
+                        store::add_aliases(db, project, &concept, &free, email)
+                            .await
+                            .map_err(|e| concept_error(e, &concept))?;
+                        report.push(format!("Added to {concept}: {}.", free.join(", ")));
+                    }
+                    concept
+                }
+                None => {
+                    let (first, rest) = free.split_first().expect("the term's own name is free");
+                    let created = store::create_concept(db, project, email, first, rest)
+                        .await
+                        .map_err(|e| concept_error(e, first))?;
+                    report.push(format!("Created the Concept {}.", created.concept));
+                    created.concept
+                }
+            };
+            if !touched.contains(&concept) {
+                touched.push(concept);
+            }
+        }
+        reconciliation::record(
+            db,
+            &LogEntry {
+                task,
+                project_id: project,
+                file: file.clone(),
+                outcome: Outcome::GlossaryImported { concepts: touched },
+                reason,
+                at: mongodb::bson::DateTime::now(),
+            },
+        )
+        .await?;
+        Ok(format!("Imported `{file}`.\n{}", report.join("\n")))
+    }
+
+    async fn record_blocked(
+        &self,
+        args: RecordBlockedPathsArgs,
+        caller: &Caller,
+        task: Option<String>,
+    ) -> Result<String, ToolError> {
+        let task = task.ok_or_else(|| {
+            ToolError::Invalid(
+                "record_blocked_paths is only for the ADR Hub app's reconciliation Tasks."
+                    .to_owned(),
+            )
+        })?;
+        let ctx = self
+            .resolve_to_write(args.repo_path.as_deref(), caller)
+            .await?;
+        let mut detected = Vec::new();
+        for p in &args.paths {
+            let reason = p.reason.trim();
+            if reason.is_empty() {
+                return Err(ToolError::Invalid(format!(
+                    "Give a `reason` for `{}`; it goes in the change log.",
+                    p.path.trim()
+                )));
+            }
+            let input = p.path.trim();
+            let mut path = project::repo_relative(&ctx.repo.root, input)?;
+            if input.ends_with('/') {
+                path.push('/');
+            }
+            detected.push((path, reason.to_owned()));
+        }
+        let added = store::add_blocked_paths(
+            self.db(),
+            &ctx.repo.identifier,
+            &detected,
+            reconciliation::BlockedPathSource::Detected,
+        )
+        .await?;
+        for (path, reason) in &added {
+            reconciliation::record(
+                self.db(),
+                &LogEntry {
+                    task: task.clone(),
+                    project_id: ctx.project_id,
+                    file: path.clone(),
+                    outcome: Outcome::Blocked,
+                    reason: reason.clone(),
+                    at: mongodb::bson::DateTime::now(),
+                },
+            )
+            .await?;
+        }
+        if added.is_empty() {
+            return Ok("Every path was already recorded.".to_owned());
+        }
+        let list: Vec<String> = added.iter().map(|(p, _)| format!("`{p}`")).collect();
+        Ok(format!("Recorded as Blocked Paths: {}.", list.join(", ")))
     }
 
     async fn concepts(&self, args: RepoArgs, caller: &Caller) -> Result<String, ToolError> {

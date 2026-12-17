@@ -154,6 +154,7 @@ mod tests {
             affects: vec!["src/a.rs".into()],
             concepts: vec![],
             rules: vec!["rule one".into()],
+            rule_checks: vec![],
             spec: None,
             supersedes: vec![],
             superseded_by: None,

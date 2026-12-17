@@ -27,3 +27,9 @@ url = "2"
 adrhub-agent = { path = "../adrhub-agent", features = ["fake"] }
 gpui = { version = "0.3.0", features = ["test-support"] }
 tempfile = "3"
+
+# The menu bar item (gpui has no NSStatusItem).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSStatusBar", "NSStatusItem", "NSMenu", "NSMenuItem", "NSButton", "NSControl", "NSView", "NSResponder", "NSStatusBarButton", "NSCell", "NSButtonCell", "NSActionCell"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSString"] }

@@ -361,6 +361,29 @@ impl TestEnv {
             .expect("connects")
     }
 
+    /// Posts `body` (Claude Code's hook input, as raw text) to `/hooks/<event>`, as the
+    /// installed hook command does, with the Task header when `task` is given. Returns the
+    /// answer parsed as JSON; the call must succeed.
+    pub async fn hook_raw(&self, event: &str, body: String, task: Option<&str>) -> Value {
+        let base = self.url.trim_end_matches("/mcp");
+        let mut request = reqwest::Client::new()
+            .post(format!("{base}/hooks/{event}"))
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some(task) = task {
+            request = request.header(adrhub_mcp::TASK_HEADER, task);
+        }
+        let response = request.send().await.expect("hook request");
+        assert!(response.status().is_success(), "hook answered {}", response.status());
+        let text = response.text().await.expect("hook answer");
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("hook answer not JSON ({e}): {text}"))
+    }
+
+    /// [`TestEnv::hook_raw`] with a JSON body and no Task.
+    pub async fn hook(&self, event: &str, body: Value) -> Value {
+        self.hook_raw(event, body.to_string(), None).await
+    }
+
     /// The Mac app's read access to this test's Local DB.
     pub async fn local_db(&self) -> adrhub_mcp::LocalDb {
         self.db.clone()
@@ -399,6 +422,70 @@ impl Drop for TestEnv {
         })
         .join();
     }
+}
+
+/// What one run of the `adrhub` command printed and how it exited.
+#[derive(Debug)]
+pub struct CommandOutput {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl TestEnv {
+    /// Runs the `adrhub` command in `dir` against this test's Local DB, with the given
+    /// arguments, the way the pre-commit hook or an Agent runs it.
+    pub fn adrhub(&self, dir: &Path, args: &[&str]) -> CommandOutput {
+        self.adrhub_with_backend(dir, args, &self.backend)
+    }
+
+    /// Like [`TestEnv::adrhub`], but pointed at another Local DB (e.g. one that is not there).
+    pub fn adrhub_with_backend(&self, dir: &Path, args: &[&str], backend: &Backend) -> CommandOutput {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_adrhub"));
+        cmd.current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("MONGO_URI")
+            .env_remove("MONGO_DB")
+            .env_remove("ADRHUB_LOCAL_DB");
+        match backend {
+            Backend::File(path) => cmd.env("ADRHUB_LOCAL_DB", path),
+            Backend::Mongo { uri, db } => cmd.env("MONGO_URI", uri).env("MONGO_DB", db),
+        };
+        let out = cmd.output().expect("run adrhub");
+        CommandOutput {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+}
+
+/// Writes `contents` to `file` (repo-relative) in `repo`, creating folders as needed.
+pub fn write_file(repo: &Path, file: &str, contents: &str) {
+    let path = repo.join(file);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("create folders");
+    std::fs::write(path, contents).expect("write file");
+}
+
+/// Deletes `file` (repo-relative) from `repo`'s working tree.
+pub fn remove_file(repo: &Path, file: &str) {
+    std::fs::remove_file(repo.join(file)).expect("remove file");
+}
+
+/// Stages every change in `repo`.
+pub fn stage_all(repo: &Path) {
+    git(repo, &["add", "-A"]);
+}
+
+/// Stages and commits every change in `repo`.
+pub fn commit_all(repo: &Path, message: &str) {
+    stage_all(repo);
+    git(
+        repo,
+        &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", message],
+    );
 }
 
 fn git(dir: &Path, args: &[&str]) {
