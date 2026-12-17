@@ -61,3 +61,12 @@ Description: Placeholder content with no backend source (the Conflicts card and 
 
 Term: Theme tokens
 Description: The named colour, spacing and radius values in `theme/mod.rs`. UI code reads them from there and never uses literal values.
+
+Term: Sync
+Description: Replacing the ADRs of each Imported repository with the current ADRs from the global DB, by re-running the Project link. The global DB wins.
+
+Term: Sync interval
+Description: The 10 minutes between automatic Syncs while the Main window is open.
+
+Term: Refresh
+Description: The button in the Main window's middle pane that runs a Sync at once instead of waiting for the Sync interval.
