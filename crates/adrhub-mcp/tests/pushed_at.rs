@@ -52,6 +52,25 @@ async fn a_created_spec_is_unsent() {
 }
 
 #[tokio::test]
+async fn a_created_concept_is_unsent() {
+    let (env, sam) = setup().await;
+    let agent = env.connect().await;
+
+    call(
+        &agent,
+        "create_concept",
+        json!({ "repo_path": sam, "concept": "Tax Rounding", "aliases": ["Rounding Mode"] }),
+    )
+    .await
+    .ok();
+
+    let stored = env
+        .stored("concepts", doc! { "concept": "Tax Rounding" })
+        .await;
+    assert_unsent(&stored);
+}
+
+#[tokio::test]
 async fn a_created_record_and_the_concept_it_adds_are_unsent() {
     let (env, sam) = setup().await;
     let agent = env.connect().await;
