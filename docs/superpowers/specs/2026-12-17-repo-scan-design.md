@@ -1,5 +1,7 @@
 # Design: real repository scan in the background, real-only UI
 
+> Superseded for the scan hand-over, the First batch gate and the Main window layout by `2026-12-17-bitbucket-repo-import-design.md`.
+
 Status: revised on the user's instruction ("load a few first, scan in the background to avoid a hang") and approved to implement. Supersedes, for the startup screen, the fake-data parts of `2026-12-17-startup-screen-design.md` (that document stays as written). ADRs: `Sam-ADR-002` (scanner), `Sam-ADR-003` (background scan, First batch), `Sam-ADR-004` (pane layout).
 
 ## Intent

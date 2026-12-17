@@ -1,6 +1,8 @@
 // ADR: Sam-ADR-003
+// ADR: Sam-ADR-008
 //! The Repository scan: runs on a background executor and streams each
 //! Repository to whoever observes it, so no screen has to wait for the end.
+//! Only the Import popup starts one.
 
 use std::{
     path::PathBuf,
@@ -12,9 +14,6 @@ use std::{
 
 use adrhub_git::{Repository, ScanOptions, scan};
 use gpui::{Context, Task, prelude::*};
-
-/// Repositories found before the Main window opens while the scan continues.
-pub const FIRST_BATCH: usize = 10;
 
 const NO_HOME_FOLDER: &str = "Could not find your home folder";
 
@@ -99,7 +98,7 @@ impl RepositoryScan {
     }
 
     #[cfg(test)]
-    fn cancel_handle(&self) -> Arc<AtomicBool> {
+    pub(crate) fn cancel_handle(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
     }
 
@@ -124,11 +123,6 @@ impl RepositoryScan {
             ScanState::Done => format!("Found {found} repositories"),
             ScanState::Failed(message) => message.clone(),
         }
-    }
-
-    /// Whether the Main window can open: the First batch is in, or the scan has ended.
-    pub fn is_ready(&self) -> bool {
-        self.state != ScanState::Running || self.repositories.len() >= FIRST_BATCH
     }
 }
 
@@ -161,6 +155,7 @@ mod tests {
         Repository {
             path: PathBuf::from(format!("/r/{name}")),
             remote_urls: vec!["u".into()],
+            origin_url: Some("u".into()),
         }
     }
 
@@ -173,8 +168,16 @@ mod tests {
     #[gpui::test]
     fn scan_should_finish_with_only_repos_that_have_remotes(cx: &mut TestAppContext) {
         let folder = TempDir::new().unwrap();
-        make_repo(folder.path(), "a", "[remote \"o\"]\n\turl = u1\n");
-        make_repo(folder.path(), "b", "[remote \"o\"]\n\turl = u2\n");
+        make_repo(
+            folder.path(),
+            "a",
+            "[remote \"origin\"]\n\turl = git@bitbucket.org:t/a.git\n",
+        );
+        make_repo(
+            folder.path(),
+            "b",
+            "[remote \"origin\"]\n\turl = git@bitbucket.org:t/b.git\n",
+        );
         make_repo(folder.path(), "local-only", "[core]\n");
         let path = folder.path().to_path_buf();
         let scan = cx.new(|cx| RepositoryScan::new(Some(path), cx));
@@ -198,32 +201,11 @@ mod tests {
         scan.read_with(cx, |scan, _| {
             assert_eq!(scan.state(), &ScanState::Running);
             assert_eq!(scan.label(), "Scanning repositories… 2 found");
-            assert!(!scan.is_ready());
         });
     }
 
     #[gpui::test]
-    fn is_ready_should_be_true_once_the_first_batch_is_found_while_still_scanning(
-        cx: &mut TestAppContext,
-    ) {
-        let (scan, _folder) = idle_scan(cx);
-        scan.update(cx, |scan, cx| {
-            for index in 0..FIRST_BATCH - 1 {
-                scan.apply(ScanMessage::Found(repository(&index.to_string())), cx);
-            }
-        });
-        scan.read_with(cx, |scan, _| assert!(!scan.is_ready()));
-        scan.update(cx, |scan, cx| {
-            scan.apply(ScanMessage::Found(repository("last")), cx)
-        });
-        scan.read_with(cx, |scan, _| {
-            assert!(scan.is_ready());
-            assert_eq!(scan.state(), &ScanState::Running);
-        });
-    }
-
-    #[gpui::test]
-    fn is_ready_should_be_true_when_done_with_fewer_than_a_batch(cx: &mut TestAppContext) {
+    fn done_should_record_unreadable_folders_and_end_the_scan(cx: &mut TestAppContext) {
         let (scan, _folder) = idle_scan(cx);
         scan.update(cx, |scan, cx| {
             scan.apply(
@@ -234,7 +216,7 @@ mod tests {
             )
         });
         scan.read_with(cx, |scan, _| {
-            assert!(scan.is_ready());
+            assert_eq!(scan.state(), &ScanState::Done);
             assert_eq!(scan.unreadable_folders(), 3);
             assert_eq!(scan.label(), "Found 0 repositories");
         });
@@ -256,12 +238,12 @@ mod tests {
     }
 
     #[gpui::test]
-    fn scan_without_a_root_should_fail_with_a_message_and_be_ready(cx: &mut TestAppContext) {
+    fn scan_without_a_root_should_fail_with_a_message(cx: &mut TestAppContext) {
         let scan = cx.new(|cx| RepositoryScan::new(None, cx));
         cx.run_until_parked();
         scan.read_with(cx, |scan, _| {
             assert!(matches!(scan.state(), ScanState::Failed(_)));
-            assert!(scan.is_ready());
+            assert_eq!(scan.label(), "Could not find your home folder");
             assert!(scan.repositories().is_empty());
         });
     }

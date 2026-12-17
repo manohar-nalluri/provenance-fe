@@ -40,3 +40,24 @@ Description: The self-signed code-signing certificate (default name `provenance-
 
 Term: Cargo runner
 Description: The program cargo runs in place of the built binary (`scripts/sign-and-run.sh`). It signs the binary with the Dev signing identity and then runs it.
+
+Term: Bitbucket repository
+Description: A Repository whose Remote URL host is `bitbucket.org` or contains `bitbucket`. Only Bitbucket repositories are kept by the Repository scan.
+
+Term: Write access probe
+Description: The check that the User can push to a Bitbucket repository, run as `git push --dry-run origin HEAD` when the Import popup opens. A repository that fails it is not listed.
+
+Term: Import
+Description: The User action, started from the `+ Import` pill in the Main window's middle pane, that opens a popup listing Bitbucket repositories the User can push to and links the chosen ones to the backend.
+
+Term: Imported repository
+Description: A Bitbucket repository the User imported and whose Project link succeeded. Also called "Saved repository". Remembered in a local file per signed-in email.
+
+Term: Project link
+Description: The one-time backend call `POST /projects/link` with a repository's Remote URL, made when the User imports it. It returns the project id and the ADRs.
+
+Term: Mock data
+Description: Placeholder content with no backend source (the Conflicts card and the chat pane). Every visible string carries the prefix `Mock:` and the constants are named `MOCK_*`.
+
+Term: Theme tokens
+Description: The named colour, spacing and radius values in `theme/mod.rs`. UI code reads them from there and never uses literal values.
