@@ -6,7 +6,7 @@
 
 **Status:** ready-for-agent
 
-- [ ] Field and index on all three collections; old records read as empty
-- [ ] Created records (all tools, including imports) have empty `pushed_at`
-- [ ] `add_aliases` empties it only when something was added
-- [ ] Tests read `pushed_at` from Mongo after tool calls (user stories 18–23)
+- [x] Field and index on all three collections; old records read as empty
+- [x] Created records (all tools, including imports) have empty `pushed_at`
+- [x] `add_aliases` empties it only when something was added
+- [x] Tests read `pushed_at` from Mongo after tool calls (user stories 18–23)
