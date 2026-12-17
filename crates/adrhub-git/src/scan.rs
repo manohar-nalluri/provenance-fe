@@ -327,7 +327,11 @@ mod tests {
         let outside = TempDir::new().unwrap();
         let target = outside.path().join("config");
         fs::write(&target, with_remote("u")).unwrap();
-        symlink(&target, make_git_folder(root.path(), "linked").join("config")).unwrap();
+        symlink(
+            &target,
+            make_git_folder(root.path(), "linked").join("config"),
+        )
+        .unwrap();
         symlink(
             "/dev/zero",
             make_git_folder(root.path(), "zero").join("config"),

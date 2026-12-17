@@ -100,6 +100,59 @@ pub struct Record {
     pub superseded_by: Option<String>,
 }
 
+/// A Decision Record the hub has not accepted yet, with every field `PUT` sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsentAdr {
+    pub adr_id: String,
+    pub status: String,
+    pub title: String,
+    pub problem_statement: String,
+    pub decisions_taken: String,
+    pub alternate_decisions: String,
+    pub consequences: String,
+    pub affects: Vec<String>,
+    pub concepts: Vec<String>,
+    pub rules: Vec<String>,
+    pub spec: Option<String>,
+    pub supersedes: Vec<String>,
+    pub superseded_by: Option<String>,
+    /// Pass back to [`LocalDb::mark_pushed`]; a record edited since is not marked.
+    pub updated_at_millis: i64,
+}
+
+/// A Decision Record's list-row fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdrBrief {
+    pub adr_id: String,
+    pub title: String,
+    pub status: String,
+    pub affects: Vec<String>,
+}
+
+/// A Decision Record received from the hub (`GET /sync`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubAdrRecord {
+    pub adr_id: String,
+    pub status: String,
+    pub title: String,
+    pub problem_statement: String,
+    pub decisions_taken: String,
+    pub alternate_decisions: String,
+    pub consequences: String,
+    pub affects: Vec<String>,
+    pub concepts: Vec<String>,
+    pub rules: Vec<String>,
+    pub spec: Option<String>,
+    pub supersedes: Vec<String>,
+    pub superseded_by: Option<String>,
+    pub created_by: String,
+    pub updated_by: String,
+    /// RFC 3339.
+    pub created_at: String,
+    /// RFC 3339.
+    pub updated_at: String,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LocalDbError {
     #[error("{0}")]
@@ -108,6 +161,8 @@ pub enum LocalDbError {
     NotLinked(String),
     #[error("`{0}` is not a status (pending, accepted, rejected or superseded)")]
     UnknownStatus(String),
+    #[error("the hub sent an invalid record `{0}`")]
+    InvalidHubRecord(String),
     #[error("the Local DB could not be reached: {0}")]
     Db(#[from] DbError),
 }
@@ -183,8 +238,260 @@ impl LocalDb {
         Ok(store::set_status(&self.db, project.id, adr_id, status).await?)
     }
 
+    async fn project_of(&self, identifier: &str) -> Result<store::ProjectDoc, LocalDbError> {
+        store::find_project(&self.db, identifier)
+            .await?
+            .ok_or_else(|| LocalDbError::NotLinked(identifier.to_owned()))
+    }
+
+    /// Records of the linked Project `identifier` the hub has not accepted as they are now.
+    pub async fn unsent_adrs(&self, identifier: &str) -> Result<Vec<UnsentAdr>, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(store::unsent_adrs(&self.db, project.id)
+            .await?
+            .into_iter()
+            .map(|d| UnsentAdr {
+                adr_id: d.adr_id,
+                status: d.status.as_str().to_owned(),
+                title: d.title,
+                problem_statement: d.problem_statement,
+                decisions_taken: d.decisions_taken,
+                alternate_decisions: d.alternate_decisions,
+                consequences: d.consequences,
+                affects: d.affects,
+                concepts: d.concepts,
+                rules: d.rules,
+                spec: d.spec,
+                supersedes: d.supersedes,
+                superseded_by: d.superseded_by,
+                updated_at_millis: d.updated_at.timestamp_millis(),
+            })
+            .collect())
+    }
+
+    /// Marks `adr_id` as accepted by the hub, unless it changed since `updated_at_millis`.
+    /// Returns whether it was marked.
+    pub async fn mark_pushed(
+        &self,
+        identifier: &str,
+        adr_id: &str,
+        updated_at_millis: i64,
+    ) -> Result<bool, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(store::mark_pushed(
+            &self.db,
+            project.id,
+            adr_id,
+            DateTime::from_millis(updated_at_millis),
+        )
+        .await?)
+    }
+
+    /// Stores records received from the hub for the linked Project `identifier`, marked as
+    /// pushed. Records with unsent local changes are kept as they are. Returns how many records
+    /// changed.
+    pub async fn apply_hub_adrs(
+        &self,
+        identifier: &str,
+        records: &[HubAdrRecord],
+    ) -> Result<usize, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        let mut changed = 0;
+        for record in records {
+            let invalid = || LocalDbError::InvalidHubRecord(record.adr_id.clone());
+            let doc = store::AdrDoc {
+                project_id: project.id,
+                adr_id: record.adr_id.clone(),
+                status: store::Status::parse(&record.status).ok_or_else(invalid)?,
+                title: record.title.clone(),
+                problem_statement: record.problem_statement.clone(),
+                decisions_taken: record.decisions_taken.clone(),
+                alternate_decisions: record.alternate_decisions.clone(),
+                consequences: record.consequences.clone(),
+                affects: record.affects.clone(),
+                concepts: record.concepts.clone(),
+                rules: record.rules.clone(),
+                spec: record.spec.clone(),
+                supersedes: record.supersedes.clone(),
+                superseded_by: record.superseded_by.clone(),
+                created_by: record.created_by.clone(),
+                updated_by: record.updated_by.clone(),
+                created_at: DateTime::parse_rfc3339_str(&record.created_at)
+                    .map_err(|_| invalid())?,
+                updated_at: DateTime::parse_rfc3339_str(&record.updated_at)
+                    .map_err(|_| invalid())?,
+                pushed_at: None,
+            };
+            if store::upsert_hub_adr(&self.db, project.id, &doc).await? {
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Every record of the linked Project `identifier`, as the Main window lists them.
+    pub async fn adr_briefs(&self, identifier: &str) -> Result<Vec<AdrBrief>, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(store::all_adrs(&self.db, project.id)
+            .await?
+            .into_iter()
+            .map(|d| AdrBrief {
+                adr_id: d.adr_id,
+                title: d.title,
+                status: d.status.as_str().to_owned(),
+                affects: d.affects,
+            })
+            .collect())
+    }
+
+    /// ADR IDs of the linked Project `identifier` that are still `pending`.
+    pub async fn pending_adr_ids(&self, identifier: &str) -> Result<Vec<String>, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(store::all_adrs(&self.db, project.id)
+            .await?
+            .into_iter()
+            .filter(|d| d.status == store::Status::Pending)
+            .map(|d| d.adr_id)
+            .collect())
+    }
+
     /// A Task's change log, oldest first.
     pub async fn change_log(&self, task: &str) -> Result<Vec<LogEntry>, LocalDbError> {
         Ok(entries(&self.db, task).await?)
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    const IDENTIFIER: &str = "bitbucket.org/team/app";
+
+    fn record(adr_id: &str, status: &str, title: &str) -> HubAdrRecord {
+        HubAdrRecord {
+            adr_id: adr_id.into(),
+            status: status.into(),
+            title: title.into(),
+            problem_statement: "p".into(),
+            decisions_taken: "d".into(),
+            alternate_decisions: "a".into(),
+            consequences: "c".into(),
+            affects: vec!["src/".into()],
+            concepts: vec![],
+            rules: vec![],
+            spec: None,
+            supersedes: vec![],
+            superseded_by: None,
+            created_by: "sam@example.com".into(),
+            updated_by: "sam@example.com".into(),
+            created_at: "2026-12-17T10:00:00Z".into(),
+            updated_at: "2026-12-17T10:00:00Z".into(),
+        }
+    }
+
+    async fn linked_db() -> (tempfile::TempDir, LocalDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open(&Backend::File(dir.path().join("local.db")))
+            .await
+            .unwrap();
+        db.link_project(IDENTIFIER).await.unwrap();
+        (dir, db)
+    }
+
+    #[tokio::test]
+    async fn applied_hub_records_should_be_stored_as_pushed_and_upserted_not_duplicated() {
+        let (_dir, db) = linked_db().await;
+        let first = [record("A_ADR_001_x", "pending", "one")];
+        assert_eq!(db.apply_hub_adrs(IDENTIFIER, &first).await.unwrap(), 1);
+        assert!(db.unsent_adrs(IDENTIFIER).await.unwrap().is_empty());
+        let changed = [record("A_ADR_001_x", "accepted", "renamed")];
+        assert_eq!(db.apply_hub_adrs(IDENTIFIER, &changed).await.unwrap(), 1);
+        let ids = db.pending_adr_ids(IDENTIFIER).await.unwrap();
+        assert!(ids.is_empty(), "status was updated by the second apply");
+    }
+
+    #[tokio::test]
+    async fn a_status_change_should_make_the_record_unsent_until_marked_pushed() {
+        let (_dir, db) = linked_db().await;
+        db.apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "pending", "t")])
+            .await
+            .unwrap();
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted")
+            .await
+            .unwrap();
+        let unsent = db.unsent_adrs(IDENTIFIER).await.unwrap();
+        assert_eq!(unsent.len(), 1);
+        assert_eq!(unsent[0].status, "accepted");
+        let stale = unsent[0].updated_at_millis - 1;
+        assert!(
+            !db.mark_pushed(IDENTIFIER, "A_ADR_001_x", stale)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.unsent_adrs(IDENTIFIER).await.unwrap().len(), 1);
+        assert!(
+            db.mark_pushed(IDENTIFIER, "A_ADR_001_x", unsent[0].updated_at_millis)
+                .await
+                .unwrap()
+        );
+        assert!(db.unsent_adrs(IDENTIFIER).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pull_should_not_overwrite_a_record_with_unsent_local_changes() {
+        let (_dir, db) = linked_db().await;
+        db.apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "pending", "t")])
+            .await
+            .unwrap();
+        db.set_status(IDENTIFIER, "A_ADR_001_x", "accepted")
+            .await
+            .unwrap();
+        let changed = db
+            .apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "rejected", "hub")])
+            .await
+            .unwrap();
+        assert_eq!(changed, 0);
+        assert_eq!(
+            db.unsent_adrs(IDENTIFIER).await.unwrap()[0].status,
+            "accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_ids_should_list_only_pending_records() {
+        let (_dir, db) = linked_db().await;
+        db.apply_hub_adrs(
+            IDENTIFIER,
+            &[
+                record("A_ADR_001_x", "pending", "t"),
+                record("A_ADR_002_y", "accepted", "t"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.pending_adr_ids(IDENTIFIER).await.unwrap(),
+            vec!["A_ADR_001_x"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unlinked_project_and_an_invalid_record_should_be_errors() {
+        let (_dir, db) = linked_db().await;
+        assert!(matches!(
+            db.unsent_adrs("github.com/other/repo").await,
+            Err(LocalDbError::NotLinked(_))
+        ));
+        assert!(matches!(
+            db.apply_hub_adrs(IDENTIFIER, &[record("A_ADR_001_x", "bogus", "t")])
+                .await,
+            Err(LocalDbError::InvalidHubRecord(_))
+        ));
+        let mut bad_date = record("A_ADR_002_y", "pending", "t");
+        bad_date.updated_at = "not a date".into();
+        assert!(matches!(
+            db.apply_hub_adrs(IDENTIFIER, &[bad_date]).await,
+            Err(LocalDbError::InvalidHubRecord(_))
+        ));
     }
 }

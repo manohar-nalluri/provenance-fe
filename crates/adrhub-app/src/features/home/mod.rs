@@ -1,5 +1,6 @@
 // ADR: Sam-ADR-010
 // ADR: Sam-ADR-011
+// ADR: Sam-ADR-012
 //! Main window: the Imported repositories on the left, the Selected
 //! repository's ADRs in the middle and the chat pane (`features::chat`) on the
 //! right. Every text of the left and middle panes comes from `MainWindowModel`;
@@ -26,6 +27,8 @@ pub const PRODUCT_NAME: &str = "Provenance";
 pub const REPOSITORIES_LABEL: &str = "REPOSITORIES";
 pub const MISSING_FOLDER_LABEL: &str = "Folder not found";
 pub const IMPORT_LABEL: &str = "+ Import";
+pub const REFRESH_LABEL: &str = "Refresh";
+pub const SYNCING_LABEL: &str = "Syncing…";
 pub const EMPTY_STATE_LABEL: &str = "Import a repository to get started";
 pub const NO_SELECTION_LABEL: &str = "Select a repository";
 pub const SIGN_OUT_LABEL: &str = "Sign out";
@@ -547,6 +550,46 @@ fn import_pill(
         .on_click(on_import)
 }
 
+// ADR: Sam-ADR-012
+fn refresh_pill(
+    syncing: bool,
+    on_refresh: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id("refresh")
+        .debug_selector(|| "refresh-pill".to_owned())
+        .flex_none()
+        .px_4()
+        .py_2()
+        .rounded_full()
+        .bg(theme::bg())
+        .text_color(theme::muted())
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .when(!syncing, |pill| pill.cursor_pointer().on_click(on_refresh))
+        .child(if syncing {
+            SYNCING_LABEL
+        } else {
+            REFRESH_LABEL
+        })
+}
+
+fn actions(
+    import_label: &'static str,
+    on_import: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    refresh: Option<(bool, impl Fn(&ClickEvent, &mut Window, &mut App) + 'static)>,
+) -> impl IntoElement {
+    div()
+        .flex_none()
+        .flex()
+        .gap_2()
+        .when_some(refresh, |row, (syncing, on_refresh)| {
+            row.child(refresh_pill(syncing, on_refresh))
+        })
+        .child(import_pill(import_label, on_import))
+}
+
 fn chip(text: String) -> gpui::Div {
     div()
         .min_w_0()
@@ -656,6 +699,7 @@ fn conflict_card(model: ConflictCardModel) -> impl IntoElement {
 fn middle_pane(
     model: MiddlePaneModel,
     on_import: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    refresh: Option<(bool, impl Fn(&ClickEvent, &mut Window, &mut App) + 'static)>,
 ) -> impl IntoElement {
     let pane = div()
         .flex_1()
@@ -672,12 +716,11 @@ fn middle_pane(
     let detail = match model.content {
         MiddleContent::Hint(hint) => {
             return pane
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .child(import_pill(model.import_label, on_import)),
-                )
+                .child(div().flex().justify_end().child(actions(
+                    model.import_label,
+                    on_import,
+                    refresh,
+                )))
                 .child(
                     div()
                         .debug_selector(|| "middle-hint".to_owned())
@@ -727,7 +770,7 @@ fn middle_pane(
                             ),
                     ),
             )
-            .child(import_pill(model.import_label, on_import)),
+            .child(actions(model.import_label, on_import, refresh)),
     )
     .child(
         div()
@@ -760,6 +803,8 @@ fn middle_pane(
 ///     home: The home folder, shown as `~`.
 ///     on_select: Builds the click handler that selects the repository at a path.
 ///     on_import: Runs when the User clicks `+ Import`.
+///     syncing: Whether a Sync is running; the Refresh pill then shows `Syncing…`.
+///     on_refresh: Runs when the User clicks Refresh.
 ///     on_sign_out: Runs when the User clicks Sign out.
 ///     chat: The chat pane, drawn on the right while any repository is imported.
 #[allow(clippy::too_many_arguments)]
@@ -770,6 +815,8 @@ pub fn view(
     home: Option<&Path>,
     on_select: &dyn Fn(PathBuf) -> ClickHandler,
     on_import: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    syncing: bool,
+    on_refresh: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_sign_out: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     chat: Option<AnyElement>,
 ) -> impl IntoElement {
@@ -778,13 +825,14 @@ pub fn view(
         middle,
         show_chat,
     } = main_window_model(email, repositories, selected, home);
+    let refresh = (!repositories.is_empty()).then_some((syncing, on_refresh));
     div()
         .size_full()
         .flex()
         .bg(theme::bg())
         .text_color(theme::text())
         .child(left_panel(left, selected, on_select, on_sign_out))
-        .child(middle_pane(middle, on_import))
+        .child(middle_pane(middle, on_import, refresh))
         .children(chat.filter(|_| show_chat))
 }
 
@@ -1060,6 +1108,8 @@ mod tests {
         repositories: Vec<SavedRepository>,
         selected: Option<PathBuf>,
         imports: Rc<Cell<usize>>,
+        syncing: bool,
+        refreshes: Rc<Cell<usize>>,
     }
 
     impl Render for Harness {
@@ -1072,6 +1122,11 @@ mod tests {
                 None,
                 &|_| Box::new(|_, _, _| {}),
                 move |_, _, _| imports.set(imports.get() + 1),
+                self.syncing,
+                {
+                    let refreshes = self.refreshes.clone();
+                    move |_, _, _| refreshes.set(refreshes.get() + 1)
+                },
                 |_, _, _| {},
                 Some(
                     div()
@@ -1089,14 +1144,53 @@ mod tests {
         repositories: Vec<SavedRepository>,
         selected: Option<PathBuf>,
     ) -> (Rc<Cell<usize>>, &mut VisualTestContext) {
+        let (imports, _, cx) = open_syncing(cx, repositories, selected, false);
+        (imports, cx)
+    }
+
+    fn open_syncing(
+        cx: &mut TestAppContext,
+        repositories: Vec<SavedRepository>,
+        selected: Option<PathBuf>,
+        syncing: bool,
+    ) -> (Rc<Cell<usize>>, Rc<Cell<usize>>, &mut VisualTestContext) {
         let imports = Rc::new(Cell::new(0));
-        let counter = imports.clone();
+        let refreshes = Rc::new(Cell::new(0));
+        let (counter, refresh_counter) = (imports.clone(), refreshes.clone());
         let (_, cx) = cx.add_window_view(|_, _| Harness {
             repositories,
             selected,
             imports: counter,
+            syncing,
+            refreshes: refresh_counter,
         });
-        (imports, cx)
+        (imports, refreshes, cx)
+    }
+
+    #[gpui::test]
+    fn refresh_should_be_hidden_with_nothing_imported(cx: &mut TestAppContext) {
+        let (_, cx) = open(cx, Vec::new(), None);
+        assert!(cx.debug_bounds("refresh-pill").is_none());
+    }
+
+    #[gpui::test]
+    fn refresh_should_run_on_click_when_idle(cx: &mut TestAppContext) {
+        let folder = TempDir::new().unwrap();
+        let repository = existing_repository(&folder, "a", vec![]);
+        let (_, refreshes, cx) = open_syncing(cx, vec![repository], None, false);
+        let pill = cx.debug_bounds("refresh-pill").unwrap();
+        cx.simulate_click(pill.center(), Modifiers::none());
+        assert_eq!(refreshes.get(), 1);
+    }
+
+    #[gpui::test]
+    fn refresh_should_ignore_clicks_while_syncing(cx: &mut TestAppContext) {
+        let folder = TempDir::new().unwrap();
+        let repository = existing_repository(&folder, "a", vec![]);
+        let (_, refreshes, cx) = open_syncing(cx, vec![repository], None, true);
+        let pill = cx.debug_bounds("refresh-pill").unwrap();
+        cx.simulate_click(pill.center(), Modifiers::none());
+        assert_eq!(refreshes.get(), 0);
     }
 
     #[gpui::test]

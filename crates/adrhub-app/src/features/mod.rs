@@ -6,3 +6,4 @@ pub mod repo_import;
 pub mod repo_scan;
 pub mod saved_repositories;
 pub mod startup;
+pub mod sync;

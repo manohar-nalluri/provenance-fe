@@ -648,7 +648,7 @@ pub async fn set_status(
             db.collection::<Document>(ADRS)
                 .update_one(
                     doc! { "project_id": project_id, "adr_id": adr_id },
-                    doc! { "$set": { "status": status.as_str(), "updated_at": now } },
+                    doc! { "$set": { "status": status.as_str(), "updated_at": now, "pushed_at": Bson::Null } },
                 )
                 .await?
                 .matched_count
@@ -658,9 +658,98 @@ pub async fn set_status(
             d.update(ADRS, Some(project_id), "adr_id", adr_id, |doc| {
                 doc.insert("status", status.as_str());
                 doc.insert("updated_at", now);
+                doc.insert("pushed_at", Bson::Null);
             })
         })?,
     })
+}
+
+/// Decision Records the hub has not accepted as they are now (`pushed_at` empty).
+pub async fn unsent_adrs(db: &Db, project_id: ObjectId) -> Result<Vec<AdrDoc>, DbError> {
+    let mut adrs = all_adrs(db, project_id).await?;
+    adrs.retain(|adr| adr.pushed_at.is_none());
+    Ok(adrs)
+}
+
+/// Marks a record as accepted by the hub, only if it has not changed since it was sent
+/// (`updated_at` still equals `sent_updated_at`). Returns whether it was marked.
+pub async fn mark_pushed(
+    db: &Db,
+    project_id: ObjectId,
+    adr_id: &str,
+    sent_updated_at: DateTime,
+) -> Result<bool, DbError> {
+    let now = DateTime::now();
+    Ok(match db {
+        Db::Mongo(db) => db
+            .collection::<Document>(ADRS)
+            .update_one(
+                doc! { "project_id": project_id, "adr_id": adr_id, "updated_at": sent_updated_at },
+                doc! { "$set": { "pushed_at": now } },
+            )
+            .await?
+            .matched_count
+            == 1,
+        Db::File(f) => f.write(|d| {
+            let mut marked = false;
+            d.update(ADRS, Some(project_id), "adr_id", adr_id, |doc| {
+                if doc.get_datetime("updated_at").ok() == Some(&sent_updated_at) {
+                    doc.insert("pushed_at", now);
+                    marked = true;
+                }
+            })?;
+            Ok::<_, FileError>(marked)
+        })?,
+    })
+}
+
+/// Stores a record received from the hub, already marked as pushed. A record with unsent local
+/// changes is left alone. Returns whether the Local DB changed.
+pub async fn upsert_hub_adr(
+    db: &Db,
+    project_id: ObjectId,
+    received: &AdrDoc,
+) -> Result<bool, DbError> {
+    let existing = find_adr(db, project_id, &received.adr_id).await?;
+    if existing.as_ref().is_some_and(|adr| adr.pushed_at.is_none()) {
+        return Ok(false);
+    }
+    let mut adr = received.clone();
+    adr.project_id = project_id;
+    adr.pushed_at = Some(DateTime::now());
+    match (db, existing) {
+        (Db::Mongo(db), None) => {
+            db.collection::<AdrDoc>(ADRS).insert_one(&adr).await?;
+        }
+        (Db::Mongo(db), Some(_)) => {
+            let mut fields =
+                mongodb::bson::to_document(&adr).map_err(|e| FileError::document(ADRS, e))?;
+            fields.remove("project_id");
+            fields.remove("adr_id");
+            db.collection::<Document>(ADRS)
+                .update_one(
+                    doc! { "project_id": project_id, "adr_id": &adr.adr_id },
+                    doc! { "$set": fields },
+                )
+                .await?;
+        }
+        (Db::File(f), None) => f.write(|d| d.insert(ADRS, &adr).map(|_| ()))?,
+        (Db::File(f), Some(_)) => {
+            let mut fields =
+                mongodb::bson::to_document(&adr).map_err(|e| FileError::document(ADRS, e))?;
+            fields.remove("project_id");
+            fields.remove("adr_id");
+            f.write(|d| {
+                d.update(ADRS, Some(project_id), "adr_id", &adr.adr_id, |doc| {
+                    for (key, value) in fields {
+                        doc.insert(key, value);
+                    }
+                })
+                .map(|_| ())
+            })?
+        }
+    }
+    Ok(true)
 }
 
 /// Every Decision Record of the Project, any status, ordered by ADR ID.

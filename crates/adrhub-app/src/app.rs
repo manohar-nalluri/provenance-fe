@@ -1,6 +1,7 @@
 // ADR: Sam-ADR-008
 // ADR: Sam-ADR-009
 // ADR: Sam-ADR-010
+// ADR: Sam-ADR-012
 //! Process entry: opens the window and decides what it shows from the Session.
 //! At launch the Session is restored silently; the sign-in screen appears
 //! unless that works.
@@ -12,21 +13,23 @@ use adrhub_git::{GitRunner, SystemGit, normalize_remote_url, redact_credentials}
 use adrhub_sync_client::RejectReason;
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, IntoElement, Render, Rgba, SharedString,
-    Subscription, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    Subscription, Task, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use gpui_platform::application;
 
 use crate::{
     agent_services::{self, AgentServices, AgentStartFailure},
     features::{
-        chat::{self, ChatPane, ChatStore},
         auth::{Auth, EndReason, LoginView, SessionEvent},
+        chat::{self, ChatPane, ChatStore},
+        conflicts::GateStatus,
         home,
         repo_import::{
             ApiLinker, ImportEvent, ImportModel, ImportView, ImportViewEvent, LinkState, Linker,
         },
         saved_repositories::{self, Loaded, SavedRepository},
         startup::{StartupEvent, StartupView},
+        sync::{CycleReport, FAILURE_NOTICE, RealSyncer, SYNC_INTERVAL, Syncer, position},
     },
     theme,
 };
@@ -74,6 +77,7 @@ enum Storage {
 struct ImportServices {
     runner: Arc<dyn GitRunner>,
     linker: Arc<dyn Linker>,
+    syncer: Arc<dyn Syncer>,
     end_session: Arc<dyn Fn(RejectReason) + Send + Sync>,
 }
 
@@ -108,6 +112,13 @@ struct Root {
     imports: Vec<ImportSession>,
     /// Links that finished while the same email's list was still loading.
     pending: Vec<(SharedString, SavedRepository)>,
+    syncing: bool,
+    /// An Import finished while a Sync ran; run a full pull when it ends.
+    resync_full: bool,
+    /// Bumped on every sign-out, so a Sync from an earlier Session is ignored.
+    sync_generation: u64,
+    /// Runs a Sync every `SYNC_INTERVAL` while the Main window is open.
+    sync_timer: Option<Task<()>>,
     /// The signed-in User's chat pane; `None` while signed out.
     chat: Option<Entity<ChatPane>>,
 }
@@ -247,6 +258,7 @@ impl Root {
                 base_url: backend_url(),
                 provider: auth.token_provider(),
             }),
+            syncer: Arc::new(RealSyncer::new(backend_url(), auth.token_provider())),
             end_session: Arc::new(move |reason| {
                 let auth = rejecting.clone();
                 std::thread::spawn(move || auth.report_rejected(reason));
@@ -281,6 +293,10 @@ impl Root {
             popup: None,
             imports: Vec::new(),
             pending: Vec::new(),
+            syncing: false,
+            resync_full: false,
+            sync_generation: 0,
+            sync_timer: None,
             chat: None,
         }
     }
@@ -340,16 +356,126 @@ impl Root {
             self.save_saved();
         }
         let selected = selection_after(None, &self.saved);
-        let store = self.data_directory.as_deref().map(|dir| ChatStore::new(dir, &email));
+        let store = self
+            .data_directory
+            .as_deref()
+            .map(|dir| ChatStore::new(dir, &email));
         let agent = match cx.try_global::<AgentServices>() {
             Some(services) => Ok(services.agent.clone()),
-            None => Err(cx
-                .try_global::<AgentStartFailure>()
-                .map_or_else(|| "it was not started".to_owned(), |failure| failure.0.clone())),
+            None => Err(cx.try_global::<AgentStartFailure>().map_or_else(
+                || "it was not started".to_owned(),
+                |failure| failure.0.clone(),
+            )),
         };
         self.chat = Some(cx.new(|cx| ChatPane::new(agent, store, cx)));
         self.screen = Screen::SignedIn { email, selected };
         self.sync_chat(cx);
+        self.sync_timer = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SYNC_INTERVAL).await;
+                if this.update(cx, |this, cx| this.sync_now(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn sync_now(&mut self, cx: &mut Context<Self>) {
+        self.start_sync(false, cx);
+    }
+
+    /// Runs one Sync cycle off the UI thread (fetch, push unsent, pull). `full` ignores the stored
+    /// position, so a just-Imported Project is pulled in full. Ignored while a Sync runs; an
+    /// Import that arrives meanwhile is remembered.
+    fn start_sync(&mut self, full: bool, cx: &mut Context<Self>) {
+        let (Some(owner), Some(services)) = (self.saved_owner.clone(), &self.services) else {
+            return;
+        };
+        if self.saved.is_empty() {
+            return;
+        }
+        if self.syncing {
+            self.resync_full |= full;
+            return;
+        }
+        let syncer = services.syncer.clone();
+        let repositories = self.saved.clone();
+        let generation = self.sync_generation;
+        let since = if full {
+            None
+        } else {
+            self.data_directory
+                .as_deref()
+                .and_then(|directory| position::load(directory, &owner))
+        };
+        let held: Vec<String> = cx
+            .try_global::<AgentServices>()
+            .map_or_else(Vec::new, |agent| {
+                repositories
+                    .iter()
+                    .filter(|repository| {
+                        let project = ProjectId(redact_credentials(&repository.remote_url));
+                        matches!(agent.gate.status(&project), GateStatus::Held { .. })
+                    })
+                    .map(|repository| repository.remote_url.clone())
+                    .collect()
+            });
+        self.syncing = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_spawn(async move { syncer.run(&repositories, since.as_deref(), &held) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.finish_sync(owner, generation, report, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_sync(
+        &mut self,
+        owner: SharedString,
+        generation: u64,
+        report: CycleReport,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.sync_generation {
+            return;
+        }
+        self.syncing = false;
+        if self.saved_owner.as_ref() == Some(&owner) {
+            let mut changed = false;
+            for (remote_url, adrs) in report.summaries {
+                if let Some(repository) = self
+                    .saved
+                    .iter_mut()
+                    .find(|repository| repository.remote_url == remote_url)
+                    && repository.adrs != adrs
+                {
+                    repository.adrs = adrs;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.save_saved();
+            }
+            if let (Some(synced_at), Some(directory)) = (&report.synced_at, &self.data_directory)
+                && let Err(message) = position::save(directory, &owner, synced_at)
+            {
+                eprintln!("provenance: the sync position was not saved: {message}");
+            }
+            if let (Some(reason), Some(services)) = (report.rejected, &self.services) {
+                (services.end_session)(reason);
+            } else if report.failures > 0 {
+                self.add_notice(FAILURE_NOTICE.into());
+            }
+            if std::mem::take(&mut self.resync_full) {
+                self.start_sync(true, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -359,7 +485,10 @@ impl Root {
             return;
         };
         let selection = match &self.screen {
-            Screen::SignedIn { selected: Some(path), .. } => self
+            Screen::SignedIn {
+                selected: Some(path),
+                ..
+            } => self
                 .saved
                 .iter()
                 .find(|repository| &repository.path == path)
@@ -516,6 +645,7 @@ impl Root {
                     *selected = selection_after(selected.take(), &self.saved);
                 }
                 self.sync_chat(cx);
+                self.start_sync(true, cx);
             }
             cx.notify();
         } else if matches!(&self.screen, Screen::Starting { email: starting, .. } if *starting == email)
@@ -539,6 +669,9 @@ impl Root {
     /// Forgets the in-memory list and closes the popup; the saved file stays.
     fn end_signed_in_state(&mut self, cx: &mut Context<Self>) {
         self.popup = None;
+        self.sync_timer = None;
+        self.syncing = false;
+        self.sync_generation += 1;
         self.saved.clear();
         self.saved_owner = None;
         self.storage = Storage::Unavailable;
@@ -637,6 +770,8 @@ impl Render for Root {
                     self.scan_root.as_deref(),
                     &on_select,
                     cx.listener(|this, _, _, cx| this.open_import(cx)),
+                    self.syncing,
+                    cx.listener(|this, _, _, cx| this.sync_now(cx)),
                     cx.listener(|this, _, _, _| {
                         if let Some(auth) = this.auth.clone() {
                             std::thread::spawn(move || auth.sign_out());
@@ -738,6 +873,47 @@ mod tests {
         }
     }
 
+    /// Stands in for the whole Sync cycle in app-level tests; the cycle itself is tested in
+    /// `features::sync`.
+    struct FakeSyncer {
+        reply: Result<LinkedProject, CallError>,
+        calls: AtomicUsize,
+        since_seen: Mutex<Vec<Option<String>>>,
+    }
+
+    impl Syncer for FakeSyncer {
+        fn run(
+            &self,
+            repositories: &[SavedRepository],
+            since: Option<&str>,
+            _: &[String],
+        ) -> CycleReport {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.since_seen
+                .lock()
+                .unwrap()
+                .push(since.map(str::to_owned));
+            match &self.reply {
+                Ok(project) => CycleReport {
+                    summaries: repositories
+                        .iter()
+                        .map(|repository| (repository.remote_url.clone(), project.adrs.clone()))
+                        .collect(),
+                    synced_at: Some(format!("t{call}")),
+                    ..CycleReport::default()
+                },
+                Err(CallError::AuthRejected(reason)) => CycleReport {
+                    rejected: Some(*reason),
+                    ..CycleReport::default()
+                },
+                Err(_) => CycleReport {
+                    failures: 1,
+                    ..CycleReport::default()
+                },
+            }
+        }
+    }
+
     struct NoToken;
 
     impl TokenProvider for NoToken {
@@ -760,6 +936,7 @@ mod tests {
     struct Setup {
         root: Entity<Root>,
         linker: Arc<FakeLinker>,
+        syncer: Arc<FakeSyncer>,
         rejected: Arc<Mutex<Vec<RejectReason>>>,
         scan_folder: TempDir,
         data_folder: TempDir,
@@ -773,13 +950,20 @@ mod tests {
     ) -> Setup {
         let scan_folder = TempDir::new().unwrap();
         let data_folder = TempDir::new().unwrap();
+        let reply_for_syncer = reply.clone();
         let linker = Arc::new(FakeLinker {
             reply,
             calls: AtomicUsize::new(0),
         });
+        let syncer = Arc::new(FakeSyncer {
+            reply: reply_for_syncer,
+            calls: AtomicUsize::new(0),
+            since_seen: Mutex::new(Vec::new()),
+        });
         let rejected = Arc::new(Mutex::new(Vec::new()));
         let recorder = rejected.clone();
         let services = ImportServices {
+            syncer: syncer.clone(),
             runner: Arc::new(WritableGit),
             linker: linker_override.unwrap_or_else(|| linker.clone() as Arc<dyn Linker>),
             end_session: Arc::new(move |reason| recorder.lock().unwrap().push(reason)),
@@ -799,6 +983,7 @@ mod tests {
         Setup {
             root,
             linker,
+            syncer,
             rejected,
             scan_folder,
             data_folder,
@@ -839,6 +1024,11 @@ mod tests {
         let mut files: Vec<_> = fs::read_dir(folder)
             .unwrap()
             .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                !path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains("sync-position"))
+            })
             .collect();
         files.sort();
         files.iter().map(|path| fs::read(path).unwrap()).collect()
@@ -1542,5 +1732,222 @@ mod tests {
             storage_for(Some(folder.path().to_path_buf()), &loaded),
             Storage::Blocked
         );
+    }
+
+    fn adr(adr_id: &str) -> adrhub_sync_client::AdrSummary {
+        adrhub_sync_client::AdrSummary {
+            adr_id: adr_id.into(),
+            title: "t".into(),
+            status: "accepted".into(),
+            affects: Vec::new(),
+        }
+    }
+
+    fn project_with(adrs: Vec<adrhub_sync_client::AdrSummary>) -> Result<LinkedProject, CallError> {
+        Ok(LinkedProject {
+            project_id: "p9".into(),
+            identifier: "NEW".into(),
+            adrs,
+        })
+    }
+
+    fn signed_in_with_one_saved(
+        cx: &mut TestAppContext,
+        reply: Result<LinkedProject, CallError>,
+    ) -> Setup {
+        let setup = setup_with(cx, reply, true, None);
+        let mut repository = saved("/r/a", "git@bitbucket.org:team/a.git");
+        repository.adrs = vec![adr("old")];
+        saved_repositories::save(setup.data_folder.path(), EMAIL, &[repository]).unwrap();
+        sign_in(&setup, cx);
+        setup
+    }
+
+    fn sync_and_settle(setup: &Setup, cx: &mut TestAppContext) {
+        setup.root.update(cx, |root, cx| root.sync_now(cx));
+        cx.run_until_parked();
+    }
+
+    fn saved_adrs(setup: &Setup, cx: &mut TestAppContext) -> Vec<String> {
+        setup.root.read_with(cx, |root, _| {
+            root.saved[0]
+                .adrs
+                .iter()
+                .map(|a| a.adr_id.clone())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn import_should_store_the_adrs_from_the_project_link(cx: &mut TestAppContext) {
+        let setup = setup_with(cx, project_with(vec![adr("fresh")]), true, None);
+        make_bitbucket_repo(setup.scan_folder.path(), "a");
+        sign_in(&setup, cx);
+        open_import_and_link_all(&setup, cx);
+        assert_eq!(saved_adrs(&setup, cx), vec!["fresh".to_owned()]);
+        let on_disk = saved_repositories::load(setup.data_folder.path(), EMAIL).repositories;
+        assert_eq!(on_disk[0].adrs, vec![adr("fresh")]);
+    }
+
+    #[gpui::test]
+    fn sync_should_replace_the_adrs_save_them_and_stop_showing_syncing(cx: &mut TestAppContext) {
+        let setup = signed_in_with_one_saved(cx, project_with(vec![adr("fresh")]));
+        sync_and_settle(&setup, cx);
+        assert_eq!(saved_adrs(&setup, cx), vec!["fresh".to_owned()]);
+        let on_disk = saved_repositories::load(setup.data_folder.path(), EMAIL).repositories;
+        assert_eq!(on_disk[0].adrs, vec![adr("fresh")]);
+        setup.root.read_with(cx, |root, _| {
+            assert!(!root.syncing && root.notices.is_empty());
+        });
+        assert_eq!(setup.syncer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    fn sync_should_run_every_interval_and_not_before(cx: &mut TestAppContext) {
+        let setup = signed_in_with_one_saved(cx, project_with(vec![adr("fresh")]));
+        cx.executor().advance_clock(SYNC_INTERVAL / 2);
+        cx.run_until_parked();
+        assert_eq!(setup.syncer.calls.load(Ordering::SeqCst), 0);
+        cx.executor().advance_clock(SYNC_INTERVAL / 2);
+        cx.run_until_parked();
+        assert_eq!(setup.syncer.calls.load(Ordering::SeqCst), 1);
+        cx.executor().advance_clock(SYNC_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(setup.syncer.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[gpui::test]
+    fn sync_should_stop_after_sign_out(cx: &mut TestAppContext) {
+        let setup = signed_in_with_one_saved(cx, project_with(vec![adr("fresh")]));
+        setup.root.update(cx, |root, cx| root.show_login(None, cx));
+        cx.executor().advance_clock(SYNC_INTERVAL * 2);
+        cx.run_until_parked();
+        assert_eq!(setup.syncer.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui::test]
+    fn sync_should_do_nothing_with_nothing_imported(cx: &mut TestAppContext) {
+        let setup = setup(cx);
+        sign_in(&setup, cx);
+        sync_and_settle(&setup, cx);
+        assert_eq!(setup.syncer.calls.load(Ordering::SeqCst), 0);
+        setup.root.read_with(cx, |root, _| assert!(!root.syncing));
+    }
+
+    #[gpui::test]
+    fn a_sync_started_while_syncing_should_be_ignored(cx: &mut TestAppContext) {
+        let setup = signed_in_with_one_saved(cx, project_with(vec![adr("fresh")]));
+        setup.root.update(cx, |root, cx| {
+            root.sync_now(cx);
+            root.sync_now(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(setup.syncer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    fn a_failed_sync_should_keep_the_old_adrs_and_show_one_notice(cx: &mut TestAppContext) {
+        let failure = CallError::Api(adrhub_sync_client::ApiFailure {
+            status: 0,
+            code: "network_error".into(),
+            message: "down".into(),
+        });
+        let setup = signed_in_with_one_saved(cx, Err(failure));
+        sync_and_settle(&setup, cx);
+        sync_and_settle(&setup, cx);
+        assert_eq!(saved_adrs(&setup, cx), vec!["old".to_owned()]);
+        setup.root.read_with(cx, |root, _| {
+            assert_eq!(root.notices.len(), 1);
+            assert!(!root.syncing);
+        });
+    }
+
+    #[gpui::test]
+    fn a_rejected_session_during_sync_should_end_the_session_and_keep_the_adrs(
+        cx: &mut TestAppContext,
+    ) {
+        let setup =
+            signed_in_with_one_saved(cx, Err(CallError::AuthRejected(RejectReason::Expired)));
+        sync_and_settle(&setup, cx);
+        assert_eq!(*setup.rejected.lock().unwrap(), vec![RejectReason::Expired]);
+        assert_eq!(saved_adrs(&setup, cx), vec!["old".to_owned()]);
+    }
+
+    #[gpui::test]
+    fn a_sync_finishing_after_sign_out_should_not_touch_the_list_or_the_file(
+        cx: &mut TestAppContext,
+    ) {
+        let setup = signed_in_with_one_saved(cx, project_with(vec![adr("fresh")]));
+        setup.root.update(cx, |root, cx| {
+            root.sync_now(cx);
+            root.show_login(None, cx);
+        });
+        cx.run_until_parked();
+        setup.root.read_with(cx, |root, _| {
+            assert!(root.saved.is_empty() && !root.syncing);
+        });
+        let on_disk = saved_repositories::load(setup.data_folder.path(), EMAIL).repositories;
+        assert_eq!(on_disk[0].adrs, vec![adr("old")]);
+    }
+
+    #[gpui::test]
+    fn a_sync_from_a_previous_session_should_not_touch_the_new_session_of_the_same_email(
+        cx: &mut TestAppContext,
+    ) {
+        let setup = signed_in_with_one_saved(cx, project_with(vec![adr("fresh")]));
+        setup.root.update(cx, |root, cx| {
+            root.sync_now(cx);
+            root.show_login(None, cx);
+        });
+        sign_in(&setup, cx);
+        setup.root.update(cx, |root, cx| {
+            root.syncing = true;
+            let stale_generation = root.sync_generation - 1;
+            root.finish_sync(
+                EMAIL.into(),
+                stale_generation,
+                CycleReport {
+                    rejected: Some(RejectReason::Expired),
+                    ..CycleReport::default()
+                },
+                cx,
+            );
+        });
+        setup.root.read_with(cx, |root, _| assert!(root.syncing));
+        assert!(setup.rejected.lock().unwrap().is_empty());
+        assert_eq!(saved_adrs(&setup, cx), vec!["old".to_owned()]);
+    }
+
+    #[gpui::test]
+    fn import_should_start_a_full_sync(cx: &mut TestAppContext) {
+        let setup = setup_with(cx, project_with(vec![adr("fresh")]), true, None);
+        make_bitbucket_repo(setup.scan_folder.path(), "a");
+        sign_in(&setup, cx);
+        open_import_and_link_all(&setup, cx);
+        assert_eq!(setup.syncer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*setup.syncer.since_seen.lock().unwrap(), vec![None]);
+    }
+
+    #[gpui::test]
+    fn refresh_should_sync_since_the_position_the_last_sync_stored(cx: &mut TestAppContext) {
+        let setup = signed_in_with_one_saved(cx, project_with(vec![adr("fresh")]));
+        sync_and_settle(&setup, cx);
+        sync_and_settle(&setup, cx);
+        assert_eq!(
+            *setup.syncer.since_seen.lock().unwrap(),
+            vec![None, Some("t1".to_owned())]
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_sync_should_not_move_the_stored_position(cx: &mut TestAppContext) {
+        let failure = CallError::Api(adrhub_sync_client::ApiFailure {
+            status: 0,
+            code: "network_error".into(),
+            message: "down".into(),
+        });
+        let setup = signed_in_with_one_saved(cx, Err(failure));
+        sync_and_settle(&setup, cx);
+        assert_eq!(position::load(setup.data_folder.path(), EMAIL), None);
     }
 }
