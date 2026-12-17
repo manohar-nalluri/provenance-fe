@@ -127,6 +127,12 @@ pub enum ToolError {
          (or its MongoDB) is running."
     )]
     Db(#[from] mongodb::error::Error),
+    #[error(
+        "The Local DB could not be readied for this version of ADR Hub ({0}), so nothing was \
+         written. Reading still works. Ask the developer to check the ADR Hub logs and MongoDB \
+         permissions, then try again."
+    )]
+    NotPrepared(mongodb::error::Error),
 }
 
 /// Turns a tool's outcome into what the Agent receives.

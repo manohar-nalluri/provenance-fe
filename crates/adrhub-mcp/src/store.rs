@@ -249,15 +249,18 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
     Ok(())
 }
 
-/// Readies the Local DB for this version: renames an old `glossary` to `concepts`, backfills
-/// `keys` (and `updated_by`) on Concepts written before them, drops the old case-insensitive
-/// index on the Concept name, then creates the indexes. Idempotent; run once at startup.
-/// Concepts that already collide are reported, not fixed, and the server keeps running.
+/// Readies the Local DB for this version: renames an old `glossary` to `concepts` (or, if
+/// both exist, merges it in), backfills `keys` (and `updated_by`) on Concepts written before
+/// them, creates the indexes, then drops
+/// the old case-insensitive index on the Concept name once the unique `keys` index replaces
+/// it. Idempotent; run once at startup. Concepts that already collide are reported, not
+/// fixed, and the server keeps running.
 pub async fn prepare(db: &Database) -> Result<(), mongodb::error::Error> {
     rename_legacy_glossary(db).await?;
     backfill_concept_keys(db).await?;
-    drop_concept_name_index(db).await?;
-    ensure_indexes(db).await
+    merge_legacy_glossary(db).await?;
+    ensure_indexes(db).await?;
+    drop_concept_name_index(db).await
 }
 
 async fn rename_legacy_glossary(db: &Database) -> Result<(), mongodb::error::Error> {
@@ -312,7 +315,144 @@ async fn backfill_concept_keys(db: &Database) -> Result<(), mongodb::error::Erro
     Ok(())
 }
 
-/// Drops the index on (`project_id`, `concept`) that guarded Concept names before `keys`.
+/// Merges an old `glossary` left beside `concepts` (an older server wrote to it after the
+/// rename, or the rename raced) into `concepts`, then drops it. A glossary Concept whose name
+/// matches a Concept's (as [`concept_key`]) adds its Aliases to it; any other becomes a new
+/// Concept. A name or Alias another Concept already has is skipped with a warning, so one name
+/// still means one Concept. Idempotent: re-merging adds nothing, and the drop ends it.
+async fn merge_legacy_glossary(db: &Database) -> Result<(), mongodb::error::Error> {
+    let names = db
+        .list_collection_names()
+        .filter(doc! { "name": LEGACY_GLOSSARY })
+        .await?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    let glossary = db.collection::<Document>(LEGACY_GLOSSARY);
+    let concepts = db.collection::<Document>(CONCEPTS);
+    let old: Vec<Document> = glossary.find(doc! {}).await?.try_collect().await?;
+    for entry in old {
+        let (Ok(project_id), Ok(name)) =
+            (entry.get_object_id("project_id"), entry.get_str("concept"))
+        else {
+            tracing::warn!(
+                "not merging a `{LEGACY_GLOSSARY}` Concept without a Project or name: {entry}"
+            );
+            continue;
+        };
+        let name = tidy_concept(name);
+        let aliases: Vec<String> = entry
+            .get_array("aliases")
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(tidy_concept)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let known: Vec<Document> = concepts
+            .find(doc! { "project_id": project_id })
+            .await?
+            .try_collect()
+            .await?;
+        let keys_of = |c: &Document| -> Vec<String> {
+            c.get_array("keys")
+                .map(|k| {
+                    k.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let owner_of = |key: &str| {
+            known
+                .iter()
+                .find(|c| keys_of(c).iter().any(|k| k == key))
+                .and_then(|c| c.get_str("concept").ok())
+        };
+        let target = known.iter().find(|c| {
+            c.get_str("concept")
+                .is_ok_and(|n| concept_key(n) == concept_key(&name))
+        });
+        if target.is_none()
+            && let Some(owner) = owner_of(&concept_key(&name))
+        {
+            tracing::warn!(
+                "not merging the old Concept `{name}`: it is already an Alias of `{owner}`"
+            );
+            continue;
+        }
+        // The Aliases to add: not already this Concept's, and not another Concept's.
+        let mut have: Vec<String> = target.map(keys_of).unwrap_or_default();
+        have.push(concept_key(&name));
+        let mut add = Vec::new();
+        for alias in aliases {
+            let key = concept_key(&alias);
+            if have.contains(&key) {
+                continue;
+            }
+            if let Some(owner) = owner_of(&key) {
+                tracing::warn!(
+                    "not merging the Alias `{alias}` of the old Concept `{name}`: it already \
+                     names `{owner}`"
+                );
+                continue;
+            }
+            have.push(key);
+            add.push(alias);
+        }
+        let written = match target {
+            Some(target) => {
+                if add.is_empty() {
+                    continue;
+                }
+                let keys: Vec<String> = add.iter().map(|a| concept_key(a)).collect();
+                let id = target.get("_id").cloned().unwrap_or(Bson::Null);
+                concepts
+                    .update_one(
+                        doc! { "_id": id },
+                        doc! {
+                            "$push": { "aliases": { "$each": &add } },
+                            "$addToSet": { "keys": { "$each": keys } },
+                            "$set": { "updated_at": DateTime::now(), "pushed_at": Bson::Null },
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+            }
+            None => {
+                let mut merged = entry.clone();
+                merged.remove("_id");
+                if !merged.contains_key("updated_by")
+                    && let Ok(creator) = entry.get_str("created_by")
+                {
+                    merged.insert("updated_by", creator);
+                }
+                merged.insert("keys", concept_keys(&name, &add));
+                merged.insert("concept", name.as_str());
+                merged.insert("aliases", add);
+                concepts.insert_one(merged).await.map(|_| ())
+            }
+        };
+        match written {
+            Ok(()) => {}
+            // Another server merged the same names first.
+            Err(e) if command_code(&e) == Some(11000) => {
+                tracing::warn!("not merging the old Concept `{name}`: {e}");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    glossary.drop().await?;
+    tracing::info!("merged the `{LEGACY_GLOSSARY}` collection into `{CONCEPTS}`");
+    Ok(())
+}
+
+/// Drops the old case-insensitive unique index on (`project_id`, `concept`) that guarded
+/// Concept names before `keys`, but only once the unique (`project_id`, `keys`) index is built:
+/// until then (old Concepts collide) the old index is the only guard left. An index on the
+/// same fields without the old collation is not ours to drop.
 async fn drop_concept_name_index(db: &Database) -> Result<(), mongodb::error::Error> {
     let concepts = db.collection::<Document>(CONCEPTS);
     let indexes: Vec<IndexModel> = match concepts.list_indexes().await {
@@ -321,9 +461,18 @@ async fn drop_concept_name_index(db: &Database) -> Result<(), mongodb::error::Er
         Err(e) if command_code(&e) == Some(26) => return Ok(()),
         Err(e) => return Err(e),
     };
+    let keys_built = indexes.iter().any(|i| {
+        i.keys == doc! { "project_id": 1, "keys": 1 }
+            && i.options.as_ref().and_then(|o| o.unique) == Some(true)
+    });
+    if !keys_built {
+        return Ok(());
+    }
     for index in indexes {
         if index.keys == doc! { "project_id": 1, "concept": 1 }
-            && let Some(name) = index.options.and_then(|o| o.name)
+            && let Some(options) = index.options
+            && options.collation.is_some()
+            && let Some(name) = options.name
         {
             concepts.drop_index(name).await?;
         }
@@ -1133,8 +1282,8 @@ fn as_exists(err: ConceptError, name: &str) -> ConceptError {
 
 /// Appends `aliases` (tidied, none of them already the Concept's) to the Concept named exactly
 /// `concept`, recording `email` as its last updater and marking the Concept unsent (empty
-/// `pushed_at`). All or nothing: the unique `keys` index
-/// refuses the batch if another Concept has any of these names.
+/// `pushed_at`). All or nothing: refused as [`ConceptError::Taken`] if another Concept has any
+/// of these names.
 pub async fn add_aliases(
     db: &Database,
     project_id: ObjectId,
@@ -1148,6 +1297,11 @@ pub async fn add_aliases(
     let Some(room) = MAX_ALIASES.checked_sub(aliases.len()) else {
         return Err(ConceptError::TooManyAliases);
     };
+    // Checked first as well, so a Project whose old Concepts kept the unique index from
+    // being built still refuses; the index alone settles concurrent writers.
+    if let Some(taken) = clash(db, project_id, &aliases, Some(concept)).await? {
+        return Err(taken);
+    }
     let result = db
         .collection::<ConceptDoc>(CONCEPTS)
         .update_one(

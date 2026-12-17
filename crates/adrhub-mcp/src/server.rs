@@ -79,18 +79,42 @@ impl AdrHub {
         &self.shared.db
     }
 
-    /// Resolves the call's Project from `repo_path`, else the client's first MCP root.
+    /// Resolves a reading call's Project from `repo_path`, else the client's first MCP root.
+    /// Reads work even if the Local DB could not be readied (see [`store::prepare`]).
     async fn resolve(
         &self,
         repo_path: Option<&str>,
         peer: &Peer<RoleServer>,
+    ) -> Result<Ctx, ToolError> {
+        self.resolve_for(repo_path, peer, Access::Read).await
+    }
+
+    /// Like [`AdrHub::resolve`], for a call that writes: refused unless the Local DB is ready.
+    async fn resolve_to_write(
+        &self,
+        repo_path: Option<&str>,
+        peer: &Peer<RoleServer>,
+    ) -> Result<Ctx, ToolError> {
+        self.resolve_for(repo_path, peer, Access::Write).await
+    }
+
+    async fn resolve_for(
+        &self,
+        repo_path: Option<&str>,
+        peer: &Peer<RoleServer>,
+        access: Access,
     ) -> Result<Ctx, ToolError> {
         let path = match repo_path.map(str::trim).filter(|p| !p.is_empty()) {
             Some(p) => PathBuf::from(p),
             None => first_root(peer).await?,
         };
         let repo = project::read_repo(&path, self.shared.git_global_config.as_deref()).await?;
-        self.shared.prepare().await?;
+        if let Err(e) = self.shared.prepare().await {
+            match access {
+                Access::Write => return Err(ToolError::NotPrepared(e)),
+                Access::Read => tracing::warn!("could not ready the Local DB; reading as is: {e}"),
+            }
+        }
         let project = store::find_project(self.db(), &repo.identifier)
             .await?
             .ok_or_else(|| ToolError::ProjectNotLinked(repo.identifier.clone()))?;
@@ -99,6 +123,13 @@ impl AdrHub {
             repo,
         })
     }
+}
+
+/// Whether a tool call only reads the Local DB or also writes to it.
+#[derive(Debug, Clone, Copy)]
+enum Access {
+    Read,
+    Write,
 }
 
 /// The first root the client advertises, as a local path.
@@ -818,7 +849,7 @@ impl AdrHub {
     ) -> Result<String, ToolError> {
         let repo_path = args.repo_path.clone();
         let new = args.validate()?;
-        let ctx = self.resolve(repo_path.as_deref(), peer).await?;
+        let ctx = self.resolve_to_write(repo_path.as_deref(), peer).await?;
         let adr = store::create_adr(self.db(), ctx.project_id, &ctx.repo.email, &new).await?;
         Ok(render::adr(&adr, &ctx.repo.identifier))
     }
@@ -862,7 +893,7 @@ impl AdrHub {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         let new = args.record.validate()?;
-        let ctx = self.resolve(repo_path.as_deref(), peer).await?;
+        let ctx = self.resolve_to_write(repo_path.as_deref(), peer).await?;
         let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
         let import = store::Import {
             status,
@@ -908,7 +939,9 @@ impl AdrHub {
                 "skip_adr_file is only for the ADR Hub app's reconciliation Tasks.".to_owned(),
             )
         })?;
-        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let ctx = self
+            .resolve_to_write(args.repo_path.as_deref(), peer)
+            .await?;
         let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
         reconciliation::record(
             self.db(),
@@ -962,7 +995,9 @@ impl AdrHub {
         for alias in &aliases {
             check_concept_name("aliases", alias)?;
         }
-        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let ctx = self
+            .resolve_to_write(args.repo_path.as_deref(), peer)
+            .await?;
         let created =
             store::create_concept(self.db(), ctx.project_id, &ctx.repo.email, &name, &aliases)
                 .await
@@ -1008,7 +1043,9 @@ impl AdrHub {
         for alias in &aliases {
             check_concept_name("aliases", alias)?;
         }
-        let ctx = self.resolve(args.repo_path.as_deref(), peer).await?;
+        let ctx = self
+            .resolve_to_write(args.repo_path.as_deref(), peer)
+            .await?;
         let known = store::concepts(self.db(), ctx.project_id).await?;
         let entry = resolve_concept(&ctx, &known, &args.concept)?;
         let concept = entry.concept.clone();
@@ -1170,7 +1207,7 @@ impl AdrHub {
     ) -> Result<String, ToolError> {
         let repo_path = args.repo_path.clone();
         let new = args.validate()?;
-        let ctx = self.resolve(repo_path.as_deref(), peer).await?;
+        let ctx = self.resolve_to_write(repo_path.as_deref(), peer).await?;
         let spec = store::create_spec(self.db(), ctx.project_id, &ctx.repo.email, &new).await?;
         Ok(render::spec(&spec, &ctx.repo.identifier))
     }

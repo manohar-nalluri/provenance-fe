@@ -227,6 +227,225 @@ async fn concepts_that_already_collide_are_reported_not_fatal() {
 }
 
 #[tokio::test]
+async fn an_alias_taken_by_another_concept_is_refused_while_old_collisions_remain() {
+    // The old collision on `Billing` keeps the unique index from being built.
+    let mut env = TestEnv::seeded(|db| async move {
+        seed_glossary(
+            db,
+            &[
+                ("Tax Rounding", &["Billing", "Rounding Mode"]),
+                ("Invoicing", &["billing"]),
+            ],
+        )
+        .await;
+    })
+    .await;
+    let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    let agent = env.connect().await;
+
+    let err = add_aliases(&agent, &sam, "Invoicing", &["Invoices", "rounding mode"])
+        .await
+        .err();
+
+    assert!(err.contains("Tax Rounding"), "{err}");
+    let text = concepts_text(&agent, &sam).await;
+    assert_eq!(aliases_of(&text, "Invoicing"), ["billing"], "{text}");
+}
+
+/// Writes Concepts straight into `concepts`, as this version stores them (with `keys`), for
+/// the Project `seed_glossary` linked.
+async fn seed_concepts(db: &Database, concepts: &[(&str, &[&str])]) {
+    let project = db
+        .collection::<Document>("projects")
+        .find_one(doc! { "identifier": PROJECT })
+        .await
+        .expect("read project")
+        .expect("project linked");
+    let project_id = project.get_object_id("_id").expect("project _id");
+    for (name, aliases) in concepts {
+        let now = DateTime::now();
+        let keys: Vec<String> = std::iter::once(*name)
+            .chain(aliases.iter().copied())
+            .map(str::to_lowercase)
+            .collect();
+        db.collection::<Document>("concepts")
+            .insert_one(doc! {
+                "project_id": project_id,
+                "concept": *name,
+                "aliases": aliases.to_vec(),
+                "keys": keys,
+                "created_by": "new@example.com",
+                "updated_by": "new@example.com",
+                "created_at": now,
+                "updated_at": now,
+                "pushed_at": now,
+            })
+            .await
+            .expect("seed concept");
+    }
+}
+
+#[tokio::test]
+async fn an_old_glossary_left_beside_concepts_is_merged_into_them() {
+    let mut env = TestEnv::seeded(|db| async move {
+        seed_glossary(
+            db.clone(),
+            &[
+                // Same Concept, other case and spacing: its Aliases are added.
+                ("tax  rounding", &["Rounding Mode", "tax"]),
+                // `billing` is Invoicing's: skipped, the rest kept.
+                ("Payroll", &["billing", "Wages"]),
+                ("Refunds", &[]),
+                // Already an Alias of Invoicing: cannot be its own Concept.
+                ("invoices", &["Bills"]),
+            ],
+        )
+        .await;
+        seed_concepts(
+            &db,
+            &[
+                ("Tax Rounding", &["Tax"]),
+                ("Invoicing", &["Billing", "Invoices"]),
+            ],
+        )
+        .await;
+    })
+    .await;
+    let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    let agent = env.connect().await;
+
+    let text = concepts_text(&agent, &sam).await;
+
+    assert_eq!(
+        aliases_of(&text, "Tax Rounding"),
+        ["Tax", "Rounding Mode"],
+        "{text}"
+    );
+    assert_eq!(aliases_of(&text, "Payroll"), ["Wages"], "{text}");
+    assert_eq!(aliases_of(&text, "Refunds"), Vec::<String>::new(), "{text}");
+    assert_eq!(
+        aliases_of(&text, "Invoicing"),
+        ["Billing", "Invoices"],
+        "{text}"
+    );
+    assert!(!text.contains("Bills"), "{text}");
+    assert_eq!(text.matches("\n- ").count(), 4, "{text}");
+    // The merged Tax Rounding is news to the hub.
+    let merged = env.concept_doc("Tax Rounding").await;
+    assert_eq!(merged.get("pushed_at"), Some(&mongodb::bson::Bson::Null));
+    // The old collection is gone, so the merge is not repeated.
+    let names = env
+        .raw_db()
+        .list_collection_names()
+        .await
+        .expect("collections");
+    assert!(!names.contains(&"glossary".to_owned()), "{names:?}");
+    // The namespace holds across both: a merged Alias is taken.
+    let err = add_aliases(&agent, &sam, "Refunds", &["wages"]).await.err();
+    assert!(err.contains("Payroll"), "{err}");
+}
+
+fn name_index() -> Document {
+    doc! { "project_id": 1, "concept": 1 }
+}
+
+fn keys_index() -> Document {
+    doc! { "project_id": 1, "keys": 1 }
+}
+
+#[tokio::test]
+async fn the_old_name_index_is_replaced_once_the_keys_index_is_built() {
+    let mut env = TestEnv::seeded(|db| async move {
+        seed_glossary(db, &[("Tax Rounding", &["Rounding Mode"])]).await;
+    })
+    .await;
+    let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    let agent = env.connect().await;
+    concepts_text(&agent, &sam).await;
+
+    let indexes = env.index_keys("concepts").await;
+
+    assert!(indexes.contains(&keys_index()), "{indexes:?}");
+    assert!(!indexes.contains(&name_index()), "{indexes:?}");
+}
+
+#[tokio::test]
+async fn the_old_name_index_stays_while_old_collisions_keep_the_keys_index_out() {
+    let mut env = TestEnv::seeded(|db| async move {
+        seed_glossary(
+            db,
+            &[("Tax Rounding", &["Billing"]), ("Invoicing", &["billing"])],
+        )
+        .await;
+    })
+    .await;
+    let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    let agent = env.connect().await;
+    concepts_text(&agent, &sam).await;
+
+    let indexes = env.index_keys("concepts").await;
+
+    assert!(!indexes.contains(&keys_index()), "{indexes:?}");
+    assert!(indexes.contains(&name_index()), "{indexes:?}");
+}
+
+#[tokio::test]
+async fn a_name_index_without_the_old_collation_is_not_dropped() {
+    let mut env = TestEnv::seeded(|db| async move {
+        seed_glossary(db.clone(), &[("Tax Rounding", &[])]).await;
+        db.collection::<Document>("glossary")
+            .drop_index("project_id_1_concept_1")
+            .await
+            .expect("drop old index");
+        db.collection::<Document>("glossary")
+            .create_index(IndexModel::builder().keys(name_index()).build())
+            .await
+            .expect("plain name index");
+    })
+    .await;
+    let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    let agent = env.connect().await;
+    concepts_text(&agent, &sam).await;
+
+    let indexes = env.index_keys("concepts").await;
+
+    assert!(indexes.contains(&keys_index()), "{indexes:?}");
+    assert!(indexes.contains(&name_index()), "{indexes:?}");
+}
+
+#[tokio::test]
+async fn a_local_db_that_cannot_be_readied_still_serves_reads() {
+    let mut env = TestEnv::seeded(|db| async move {
+        seed_glossary(db.clone(), &[("Tax Rounding", &["Rounding Mode"])]).await;
+        // Something this version cannot prepare: indexes cannot be built on a view.
+        db.create_collection("specs")
+            .view_on("adrs".to_owned())
+            .pipeline(Vec::<Document>::new())
+            .await
+            .expect("specs view");
+    })
+    .await;
+    let sam = env.repo(Some(ORIGIN), Some("sam@example.com"));
+    let agent = env.connect().await;
+
+    let text = concepts_text(&agent, &sam).await;
+    assert!(
+        text.contains("- Tax Rounding (aliases: Rounding Mode)\n"),
+        "{text}"
+    );
+
+    let err = call(
+        &agent,
+        "create_concept",
+        json!({ "repo_path": sam, "concept": "Invoicing" }),
+    )
+    .await
+    .err();
+    assert!(err.contains("could not be readied"), "{err}");
+    assert!(!concepts_text(&agent, &sam).await.contains("Invoicing"));
+}
+
+#[tokio::test]
 async fn concept_names_and_aliases_are_at_most_100_characters() {
     let mut env = TestEnv::new().await;
     env.link_project(PROJECT).await;
