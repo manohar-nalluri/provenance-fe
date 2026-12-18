@@ -616,7 +616,6 @@ fn left_panel(
     on_select: &dyn Fn(PathBuf) -> ClickHandler,
     on_sign_out: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_mcp_info: Option<ClickHandler>,
-    mcp_active: bool,
 ) -> impl IntoElement {
     div()
         .debug_selector(|| "left-panel".to_owned())
@@ -660,12 +659,10 @@ fn left_panel(
                     repository_row(row, is_selected, on_click)
                 })),
         )
-        .children(on_mcp_info.map(|open| crate::features::mcp_server::open_row(mcp_active, open)))
-        .child(ProfileCard::new(
-            model.profile,
-            model.sign_out_label,
-            on_sign_out,
-        ))
+        .child(
+            ProfileCard::new(model.profile, model.sign_out_label, on_sign_out)
+                .mcp_server(on_mcp_info),
+        )
 }
 
 fn import_pill(
@@ -758,7 +755,9 @@ fn tab_pill(tab: TabModel, on_tab: Rc<dyn Fn(ListTab, &mut App)>) -> impl IntoEl
         .debug_selector(move || format!("tab-{which:?}"))
         .cursor_pointer()
         .on_click(move |_, _, cx| on_tab(which, cx))
-        .flex_1()
+        // Each tab is as wide as its label plus a share of the spare width, so no label is
+        // cut while there is room; only a very narrow window shortens them.
+        .flex_grow(1.0)
         .min_w_0()
         .flex()
         .justify_center()
@@ -1524,6 +1523,8 @@ fn middle_pane(
             .flex_col()
             .gap_2()
             .overflow_y_scroll()
+            // Reconciliation leads the All list: until it runs nothing is enforced.
+            .children(reconciliation.filter(|_| list.tab == ListTab::All))
             .children(
                 detail
                     .conflict_card
@@ -1556,13 +1557,11 @@ fn middle_pane(
                     }),
             )
             .when(list.tab == ListTab::All, |column| {
-                column
-                    .children(
-                        detail
-                            .conflict_card
-                            .map(|card| conflict_card(*card, on_resolve)),
-                    )
-                    .children(reconciliation)
+                column.children(
+                    detail
+                        .conflict_card
+                        .map(|card| conflict_card(*card, on_resolve)),
+                )
             }),
     );
 
@@ -1631,7 +1630,7 @@ pub fn view(
         .flex()
         .bg(theme::bg())
         .text_color(theme::text())
-        .child(left_panel(left, selected, on_select, on_sign_out, on_mcp_info, mcp.is_some()))
+        .child(left_panel(left, selected, on_select, on_sign_out, on_mcp_info))
         .when_some(mcp, |window, mcp| window.child(mcp))
         .when(!mcp_open, |window| window.child(middle_pane(
             middle,

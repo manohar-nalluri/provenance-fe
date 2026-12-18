@@ -76,16 +76,19 @@ pub enum Kind {
     Adrs,
     Specs,
     Glossary,
+    /// The repository's Reconciliation card and Blocked Paths.
+    Reconciliation,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Adrs, Kind::Specs, Kind::Glossary];
+    pub const ALL: [Kind; 4] = [Kind::Adrs, Kind::Specs, Kind::Glossary, Kind::Reconciliation];
 
     pub fn label(self) -> &'static str {
         match self {
             Kind::Adrs => "ADRs",
             Kind::Specs => "Specs",
             Kind::Glossary => "Glossary",
+            Kind::Reconciliation => "Reconciliation",
         }
     }
 
@@ -94,6 +97,7 @@ impl Kind {
             Kind::Adrs => "Search ADRs",
             Kind::Specs => "Search specs",
             Kind::Glossary => "Search the glossary",
+            Kind::Reconciliation => "Search ADRs",
         }
     }
 }
@@ -211,7 +215,7 @@ pub fn picker(browser: &Browser, on_event: EventHandler) -> AnyElement {
     div()
         .relative()
         .flex_none()
-        .w(px(140.0))
+        .w(px(170.0))
         .child(button)
         .children(menu)
         .into_any_element()
@@ -381,7 +385,7 @@ pub fn list(
     on_event: EventHandler,
 ) -> AnyElement {
     let rows: Vec<AnyElement> = match kind {
-        Kind::Adrs => Vec::new(),
+        Kind::Adrs | Kind::Reconciliation => Vec::new(),
         Kind::Specs => knowledge
             .specs
             .iter()
@@ -445,7 +449,7 @@ pub fn list(
             .collect(),
     };
     let total = match kind {
-        Kind::Adrs => 0,
+        Kind::Adrs | Kind::Reconciliation => 0,
         Kind::Specs => knowledge.specs.len(),
         Kind::Glossary => knowledge.glossary.len(),
     };

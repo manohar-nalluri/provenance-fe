@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, FontWeight, IntoElement, SharedString, Window, div, prelude::*,
+    AnyElement, App, FontWeight, IntoElement, SharedString, div, prelude::*,
     px,
 };
 
@@ -114,52 +114,6 @@ pub fn info(addr: Option<std::net::SocketAddr>, running: bool) -> McpInfo {
             detail: guardrails::local_skill_text(),
         }],
     }
-}
-
-/// The card at the bottom of the left panel that opens the inspector.
-pub fn open_row(
-    active: bool,
-    on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id("mcp-server-open")
-        .debug_selector(|| "mcp-server-open".to_owned())
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap_3()
-        .px_3()
-        .py_2p5()
-        .rounded_xl()
-        .border_1()
-        .border_color(if active { theme::accent() } else { theme::border() })
-        .bg(theme::surface())
-        .cursor_pointer()
-        .hover(|hover| hover.bg(theme::surface_hover()))
-        .child(
-            div()
-                .size(px(28.0))
-                .flex_none()
-                .rounded_lg()
-                .bg(theme::track())
-                .flex()
-                .justify_center()
-                .items_center()
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme::accent())
-                .child("MCP"),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(OPEN_LABEL))
-                .child(div().text_xs().text_color(theme::muted()).truncate().child(OPEN_HINT)),
-        )
-        .on_click(on_open)
 }
 
 /// The tab labels with their counts, in order.

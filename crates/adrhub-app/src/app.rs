@@ -1241,22 +1241,36 @@ impl Render for Root {
                     .and_then(|repository| self.knowledge.get(&repository.remote_url))
                     .cloned()
                     .unwrap_or_default();
-                let knowledge_list = (self.browser.kind != knowledge::Kind::Adrs).then(|| {
-                    knowledge::list(
+                let reconciliation_shown = self.browser.kind == knowledge::Kind::Reconciliation;
+                let knowledge_list = match self.browser.kind {
+                    knowledge::Kind::Adrs => None,
+                    // Reconciliation takes the list's place; the search box is hidden.
+                    knowledge::Kind::Reconciliation => Some(
+                        div()
+                            .id("reconciliation-view")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(self.reconciliation.clone())
+                            .into_any_element(),
+                    ),
+                    _ => Some(knowledge::list(
                         self.browser.kind,
                         &selected_knowledge,
                         &query,
                         self.browser.expanded.as_deref(),
                         on_browse.clone(),
-                    )
-                });
+                    )),
+                };
                 let search_row = self.search.clone().map(|search| {
                     div()
                         .flex()
                         .items_start()
                         .gap_2()
                         .child(knowledge::picker(&self.browser, on_browse.clone()))
-                        .child(div().flex_1().min_w_0().child(search))
+                        .when(!reconciliation_shown, |row| {
+                            row.child(div().flex_1().min_w_0().child(search))
+                        })
                         .into_any_element()
                 });
                 let inspector = self.mcp.as_ref().map(|state| {
@@ -1307,7 +1321,8 @@ impl Render for Root {
                     cx.listener(|this, _, _, cx| this.guardrails_clicked(cx)),
                     &on_accept_checks,
                     self.chat.clone().map(|chat| chat.into_any_element()),
-                    self.reconciliation.clone().map(|card| card.into_any_element()),
+                    // Reconciliation is reached from the list dropdown, not the All tab.
+                    None,
                     selected_conflicts,
                     &self.resolving,
                     on_resolve,

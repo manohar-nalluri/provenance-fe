@@ -1,6 +1,6 @@
 // ADR: Sam-ADR-013
 //! The signed-in User at the bottom of the left panel: Google photo and name; clicking
-//! opens a menu above it with the email and Sign out.
+//! opens a menu above it with the email, the MCP server inspector and Sign out.
 
 use std::{path::PathBuf, rc::Rc};
 
@@ -71,6 +71,8 @@ pub struct ProfileCard {
     profile: Profile,
     sign_out_label: &'static str,
     on_sign_out: SignOut,
+    /// Opens the MCP server inspector; `None` leaves it out of the menu.
+    on_mcp_server: Option<SignOut>,
 }
 
 impl ProfileCard {
@@ -83,7 +85,17 @@ impl ProfileCard {
             profile,
             sign_out_label,
             on_sign_out: Rc::new(on_sign_out),
+            on_mcp_server: None,
         }
+    }
+
+    /// Adds "MCP server" to the menu.
+    pub fn mcp_server(
+        mut self,
+        on_open: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    ) -> Self {
+        self.on_mcp_server = on_open.map(|f| Rc::new(f) as SignOut);
+        self
     }
 }
 
@@ -167,6 +179,59 @@ impl RenderOnce for ProfileCard {
 
         let on_sign_out = self.on_sign_out;
         let close_after_click = dismiss.clone();
+        let mcp_item = self.on_mcp_server.map(|on_open| {
+            let close = dismiss.clone();
+            div()
+                .id("profile-mcp-server")
+                .debug_selector(|| "mcp-server-open".to_owned())
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1p5()
+                .rounded_lg()
+                .cursor_pointer()
+                .hover(|hover| hover.bg(theme::bg()))
+                .child(
+                    div()
+                        .flex_none()
+                        .px_1()
+                        .rounded_md()
+                        .bg(theme::track())
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::accent())
+                        .child("MCP"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text())
+                                .child(crate::features::mcp_server::OPEN_LABEL),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::muted())
+                                .truncate()
+                                .child(crate::features::mcp_server::OPEN_HINT),
+                        ),
+                )
+                .on_click(move |event, window, cx| {
+                    close.update(cx, |state, cx| {
+                        state.open = false;
+                        cx.notify();
+                    });
+                    on_open(event, window, cx)
+                })
+        });
         let menu = div()
             .id("profile-menu")
             .debug_selector(|| "profile-menu".to_owned())
@@ -196,6 +261,9 @@ impl RenderOnce for ProfileCard {
                     .child(self.profile.email.clone()),
             )
             .child(div().h(px(1.0)).bg(theme::border()))
+            .when_some(mcp_item, |menu, item| {
+                menu.child(item).child(div().h(px(1.0)).bg(theme::border()))
+            })
             .child(
                 div()
                     .id("sign-out")
