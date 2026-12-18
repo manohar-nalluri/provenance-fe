@@ -308,6 +308,8 @@ fn row(
                 .child(if open { "Hide details" } else { "View details" }),
         );
     div()
+        // Rows keep their height and the list scrolls; shrinking them to fit clips their text.
+        .flex_none()
         .flex()
         .flex_col()
         .overflow_hidden()

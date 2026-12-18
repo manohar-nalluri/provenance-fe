@@ -758,11 +758,16 @@ fn tab_pill(tab: TabModel, on_tab: Rc<dyn Fn(ListTab, &mut App)>) -> impl IntoEl
         .debug_selector(move || format!("tab-{which:?}"))
         .cursor_pointer()
         .on_click(move |_, _, cx| on_tab(which, cx))
-        .px_4()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .justify_center()
+        .px_2()
         .py_1p5()
         .rounded_lg()
         .text_sm()
         .whitespace_nowrap()
+        .overflow_hidden()
         .when(tab.active, |pill| {
             pill.bg(theme::surface())
                 .text_color(theme::text())
@@ -776,7 +781,7 @@ fn tab_pill(tab: TabModel, on_tab: Rc<dyn Fn(ListTab, &mut App)>) -> impl IntoEl
             pill.text_color(theme::muted())
                 .hover(|hover| hover.text_color(theme::text()))
         })
-        .child(tab.label)
+        .child(div().min_w_0().truncate().child(tab.label))
 }
 
 pub const ACCEPT_RULE_CHECKS_LABEL: &str = "Accept";
@@ -985,16 +990,34 @@ fn adr_row_header(row: AdrRowModel, on_accept: Option<ClickHandler>) -> impl Int
     let (status_text, status_fill) = row.status.colors();
     let waiting = row.rule_checks_label.clone().zip(on_accept);
     let adr_id = row.adr_id.clone();
+    let status_pill = div()
+        .flex_none()
+        .px_3()
+        .py_1()
+        .rounded_full()
+        .bg(status_fill)
+        .text_color(status_text)
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .child(row.status_label);
+    // The ID can be long (`2de321e1_ADR_001_call-services-…`): it shortens with an ellipsis so
+    // the status always shows, and the title gets the full width below.
     div()
         .flex()
-        .items_center()
-        .gap_3()
+        .flex_col()
+        .gap_2()
         .px_5()
         .py_4()
-        .child(chip(row.adr_id).flex_none())
         .child(
             div()
-                .flex_1()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().min_w_0().flex().child(chip(row.adr_id)))
+                .child(status_pill),
+        )
+        .child(
+            div()
                 .min_w_0()
                 .flex()
                 .flex_col()
@@ -1003,7 +1026,7 @@ fn adr_row_header(row: AdrRowModel, on_accept: Option<ClickHandler>) -> impl Int
                     div()
                         .text_base()
                         .font_weight(FontWeight::BOLD)
-                        .truncate()
+                        .line_height(px(22.0))
                         .child(row.title),
                 )
                 .when(!row.affects.is_empty(), |column| {
@@ -1046,18 +1069,6 @@ fn adr_row_header(row: AdrRowModel, on_accept: Option<ClickHandler>) -> impl Int
                             ),
                     )
                 }),
-        )
-        .child(
-            div()
-                .flex_none()
-                .px_3()
-                .py_1()
-                .rounded_full()
-                .bg(status_fill)
-                .text_color(status_text)
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .child(row.status_label),
         )
 }
 
@@ -1485,7 +1496,6 @@ fn middle_pane(
     .child(
         div()
             .flex()
-            .flex_wrap()
             .gap_1()
             .p_1()
             .rounded_xl()

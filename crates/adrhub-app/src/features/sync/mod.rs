@@ -443,7 +443,15 @@ fn push_repository(
     let Ok(unsent) = store.unsent(identifier) else {
         return Ok(failures + 1);
     };
-    for adr in unsent {
+    // A record with an open conflict waits for the User's choice: the hub refuses the local
+    // copy (422), so pushing it would fail on every cycle until then.
+    let waiting: std::collections::HashSet<String> = store
+        .open_conflicts(identifier)
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|conflict| [conflict.hub.adr_id, conflict.local.adr_id])
+        .collect();
+    for adr in unsent.into_iter().filter(|adr| !waiting.contains(&adr.adr_id)) {
         match hub.push(&repository.project_id, &adr.adr_id, &input_of(&adr)) {
             Ok(()) => {
                 if store
@@ -454,7 +462,10 @@ fn push_repository(
                 }
             }
             Err(CallError::AuthRejected(reason)) => return Err(reason),
-            Err(_) => failures += 1,
+            Err(error) => {
+                eprintln!("provenance: sync could not push ADR {}: {error}", adr.adr_id);
+                failures += 1;
+            }
         }
     }
     Ok(failures)
@@ -486,7 +497,10 @@ fn push_concepts(
                 }
             }
             Err(CallError::AuthRejected(reason)) => return Err(reason),
-            Err(_) => failures += 1,
+            Err(error) => {
+                eprintln!("provenance: sync could not push Concept {}: {error}", concept.concept);
+                failures += 1;
+            }
         }
     }
     Ok(failures)
@@ -516,7 +530,10 @@ fn push_specs(
                 }
             }
             Err(CallError::AuthRejected(reason)) => return Err(reason),
-            Err(_) => failures += 1,
+            Err(error) => {
+                eprintln!("provenance: sync could not push Spec {}: {error}", spec.spec_id);
+                failures += 1;
+            }
         }
     }
     Ok(failures)
@@ -586,7 +603,10 @@ fn run_cycle_within(
             report.rejected = Some(reason);
             return report;
         }
-        Err(_) => report.failures += 1,
+        Err(error) => {
+            eprintln!("provenance: sync could not pull from the hub: {error}");
+            report.failures += 1;
+        }
     }
     for repository in repositories {
         if let Ok(briefs) = store.briefs(&repository.identifier) {
@@ -1563,6 +1583,26 @@ mod tests {
         };
         let (report, log) = run(page(vec![]), None, vec!["A"], vec!["A"], git, None);
         assert_eq!(log, ["push:p1:A", "marked:A", "pull:-"]);
+        assert_eq!(report.failures, 0);
+    }
+
+    #[test]
+    fn a_record_with_an_open_conflict_should_wait_for_the_user_instead_of_failing_each_sync() {
+        let log: Log = Arc::default();
+        let hub = FakeHub { log: log.clone(), pull: page(vec![]), push_error: Some(network_error) };
+        let mut store = FakeStore::new(log.clone(), vec!["A"], vec![]);
+        store.conflicts = vec![conflict_doc()];
+        let report = run_cycle(
+            &hub,
+            &store,
+            &online(vec![]),
+            &FakeResolver { verdict: Verdict::Unresolved { reason: String::new() }, log: log.clone() },
+            &[repository()],
+            None,
+            &[],
+        );
+        let log = log.lock().unwrap().clone();
+        assert!(!log.iter().any(|entry| entry.starts_with("push:")), "{log:?}");
         assert_eq!(report.failures, 0);
     }
 
