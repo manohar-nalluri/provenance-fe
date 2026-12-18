@@ -99,16 +99,24 @@ fn seed_adrs(project_id: mongodb::bson::oid::ObjectId, now: DateTime) -> Vec<Adr
     ]
 }
 
-async fn insert_unsent(db: &Db, adr: &AdrDoc) -> Result<(), DbError> {
+async fn insert_doc<T: serde::Serialize + Send + Sync>(
+    db: &Db,
+    collection: &str,
+    doc: &T,
+) -> Result<(), DbError> {
     match db {
         Db::Mongo(db) => {
-            db.collection::<AdrDoc>(store::ADRS).insert_one(adr).await?;
+            db.collection::<T>(collection).insert_one(doc).await?;
         }
         Db::File(file) => file
-            .write(|docs| docs.insert(store::ADRS, adr).map(|_| ()))
+            .write(|docs| docs.insert(collection, doc).map(|_| ()))
             .map_err(|e: FileError| DbError::from(e))?,
     }
     Ok(())
+}
+
+async fn insert_unsent(db: &Db, adr: &AdrDoc) -> Result<(), DbError> {
+    insert_doc(db, store::ADRS, adr).await
 }
 
 /// Links the Project `identifier` and inserts the seed Decision Records that are not there yet,
@@ -136,6 +144,17 @@ pub async fn seed_local_adrs(backend: &Backend, identifier: &str) -> Result<usiz
         Some(mocks) => crate::seed_hunt::to_docs(mocks, project.id, now),
         None => seed_adrs(project.id, now),
     };
+    // Specs and glossary concepts the hub lacks, stored before the ADRs that cite them.
+    for concept in crate::seed_hunt::concepts(identifier, project.id) {
+        if !store::concepts(&db, project.id).await?.iter().any(|c| c.concept == concept.concept) {
+            insert_doc(&db, store::CONCEPTS, &concept).await?;
+        }
+    }
+    for spec in crate::seed_hunt::specs(identifier, project.id, now) {
+        if store::find_spec(&db, project.id, &spec.spec_id).await?.is_none() {
+            insert_doc(&db, store::SPECS, &spec).await?;
+        }
+    }
     for adr in adrs {
         if store::find_adr(&db, project.id, &adr.adr_id)
             .await?
