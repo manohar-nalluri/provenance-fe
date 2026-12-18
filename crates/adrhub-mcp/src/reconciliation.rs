@@ -257,6 +257,12 @@ pub struct AdrBrief {
     pub affects: Vec<String>,
     /// Rule Checks still waiting for the User's review (they only warn until accepted).
     pub pending_rule_checks: usize,
+    pub problem_statement: String,
+    pub decisions_taken: String,
+    pub alternate_decisions: String,
+    pub consequences: String,
+    pub concepts: Vec<String>,
+    pub rules: Vec<String>,
 }
 
 /// A Decision Record received from the hub (`GET /sync`).
@@ -809,6 +815,12 @@ impl LocalDb {
                 title: d.title,
                 status: d.status.as_str().to_owned(),
                 affects: d.affects,
+                problem_statement: d.problem_statement,
+                decisions_taken: d.decisions_taken,
+                alternate_decisions: d.alternate_decisions,
+                consequences: d.consequences,
+                concepts: d.concepts,
+                rules: d.rules,
             })
             .collect())
     }

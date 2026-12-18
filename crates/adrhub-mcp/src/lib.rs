@@ -13,6 +13,7 @@ mod ids;
 mod project;
 pub mod reconciliation;
 mod render;
+pub mod seed_hunt;
 pub mod seed_local;
 pub mod rule_check;
 mod server;

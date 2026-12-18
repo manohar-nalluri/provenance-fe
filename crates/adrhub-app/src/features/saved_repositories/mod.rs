@@ -199,6 +199,7 @@ mod tests {
                 status: "Accepted".to_string(),
                 affects: vec!["src".to_string()],
                 pending_rule_checks: 0,
+                detail: Default::default(),
             }],
             guardrails: None,
         }

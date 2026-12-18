@@ -147,6 +147,8 @@ struct Root {
     conflicts: HashMap<String, Vec<home::ConflictRowModel>>,
     /// Ids of the conflicts whose resolution is running.
     resolving: HashSet<String>,
+    /// The Selected repository's list tab and opened record.
+    list: home::ListState,
 }
 
 fn home_folder() -> Option<PathBuf> {
@@ -345,6 +347,7 @@ impl Root {
             reconciliation: None,
             conflicts: HashMap::new(),
             resolving: HashSet::new(),
+            list: home::ListState::default(),
         }
     }
 
@@ -716,6 +719,7 @@ impl Root {
     fn select(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if let Screen::SignedIn { selected, .. } = &mut self.screen {
             *selected = Some(path.clone());
+            self.list = home::ListState::default();
             self.check_guardrails(&path);
             self.sync_chat(cx);
             cx.notify();
@@ -1170,6 +1174,27 @@ impl Render for Root {
                     selected_conflicts,
                     &self.resolving,
                     on_resolve,
+                    self.list.clone(),
+                    {
+                        let tab_root = cx.entity();
+                        let toggle_root = cx.entity();
+                        home::ListHandlers {
+                            on_tab: Rc::new(move |tab, cx| {
+                                tab_root.update(cx, |this, cx| {
+                                    this.list.tab = tab;
+                                    cx.notify();
+                                })
+                            }),
+                            on_toggle: Rc::new(move |adr_id, cx| {
+                                toggle_root.update(cx, |this, cx| {
+                                    this.list.expanded =
+                                        (this.list.expanded.as_deref() != Some(adr_id.as_str()))
+                                            .then_some(adr_id);
+                                    cx.notify();
+                                })
+                            }),
+                        }
+                    },
                 );
                 let dialog = self.guardrails_dialog.as_ref().map(|(d, _)| d.clone());
                 div()
@@ -2333,6 +2358,7 @@ mod tests {
             status: "accepted".into(),
             affects: Vec::new(),
             pending_rule_checks: 0,
+            detail: Default::default(),
         }
     }
 
@@ -2368,6 +2394,8 @@ mod tests {
             local_title: "Local".to_owned(),
             kind_text: "Same ADR, different content".to_owned(),
             agent_reason: None,
+            ids: String::new(),
+            diffs: Vec::new(),
         }
     }
 

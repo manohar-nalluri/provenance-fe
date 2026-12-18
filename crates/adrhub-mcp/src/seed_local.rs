@@ -131,7 +131,12 @@ pub async fn seed_local_adrs(backend: &Backend, identifier: &str) -> Result<usiz
         .await?
         .ok_or_else(|| LocalDbError::NotLinked(identifier.to_owned()))?;
     let mut inserted = 0;
-    for adr in seed_adrs(project.id, DateTime::now()) {
+    let now = DateTime::now();
+    let adrs = match crate::seed_hunt::mocks(identifier) {
+        Some(mocks) => crate::seed_hunt::to_docs(mocks, project.id, now),
+        None => seed_adrs(project.id, now),
+    };
+    for adr in adrs {
         if store::find_adr(&db, project.id, &adr.adr_id)
             .await?
             .is_none()

@@ -590,6 +590,14 @@ fn run_cycle_within(
                     status: b.status,
                     affects: b.affects,
                     pending_rule_checks: b.pending_rule_checks,
+                    detail: adrhub_sync_client::AdrDetail {
+                        problem_statement: b.problem_statement,
+                        decisions_taken: b.decisions_taken,
+                        alternate_decisions: b.alternate_decisions,
+                        consequences: b.consequences,
+                        concepts: b.concepts,
+                        rules: b.rules,
+                    },
                 })
                 .collect();
             report.summaries.push((repository.remote_url.clone(), adrs));

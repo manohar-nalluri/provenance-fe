@@ -18,6 +18,20 @@ pub struct AdrSummary {
     /// the hub.
     #[serde(default)]
     pub pending_rule_checks: usize,
+    /// The record's full text, filled in from the Local DB, never sent by the hub.
+    #[serde(default)]
+    pub detail: AdrDetail,
+}
+
+/// A Decision Record's text, shown when the User opens it in the list.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdrDetail {
+    pub problem_statement: String,
+    pub decisions_taken: String,
+    pub alternate_decisions: String,
+    pub consequences: String,
+    pub concepts: Vec<String>,
+    pub rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,6 +296,7 @@ pub(crate) mod tests {
                 status: "accepted".into(),
                 affects: vec!["src/".into()],
                 pending_rule_checks: 0,
+                detail: Default::default(),
             }]
         );
         let request = handle.join().unwrap().remove(0);

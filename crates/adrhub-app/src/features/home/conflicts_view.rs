@@ -4,7 +4,10 @@
 
 use std::collections::HashSet;
 
-use adrhub_mcp::conflict::{ConflictDoc, ConflictKind};
+use adrhub_mcp::{
+    conflict::{ConflictDoc, ConflictKind},
+    AdrDoc,
+};
 
 pub const THEIRS_LABEL: &str = "Theirs";
 pub const SUPERSEDED_LABEL: &str = "Superseded";
@@ -20,6 +23,40 @@ pub struct ConflictRowModel {
     pub local_title: String,
     pub kind_text: String,
     pub agent_reason: Option<String>,
+    /// The hub and local ADR IDs being compared, as `hub ↔ local`.
+    pub ids: String,
+    /// Every field whose hub and local values differ.
+    pub diffs: Vec<FieldDiff>,
+}
+
+/// One field that differs between the hub record and the local one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDiff {
+    pub field: &'static str,
+    pub hub: String,
+    pub local: String,
+}
+
+fn field_diffs(hub: &AdrDoc, local: &AdrDoc) -> Vec<FieldDiff> {
+    let list = |items: &[String]| if items.is_empty() { "none".to_owned() } else { items.join("; ") };
+    let status = |adr: &AdrDoc| adr.status.as_str().to_owned();
+    let fields: [(&'static str, String, String); 10] = [
+        ("Status", status(hub), status(local)),
+        ("Title", hub.title.clone(), local.title.clone()),
+        ("Problem", hub.problem_statement.clone(), local.problem_statement.clone()),
+        ("Decisions", hub.decisions_taken.clone(), local.decisions_taken.clone()),
+        ("Alternatives", hub.alternate_decisions.clone(), local.alternate_decisions.clone()),
+        ("Consequences", hub.consequences.clone(), local.consequences.clone()),
+        ("Affects", list(&hub.affects), list(&local.affects)),
+        ("Concepts", list(&hub.concepts), list(&local.concepts)),
+        ("Rules", list(&hub.rules), list(&local.rules)),
+        ("Author", hub.created_by.clone(), local.created_by.clone()),
+    ];
+    fields
+        .into_iter()
+        .filter(|(_, hub, local)| hub != local)
+        .map(|(field, hub, local)| FieldDiff { field, hub, local })
+        .collect()
 }
 
 impl ConflictRowModel {
@@ -64,6 +101,8 @@ pub fn conflict_row(conflict: &ConflictDoc) -> ConflictRowModel {
             .agent_reason
             .clone()
             .filter(|reason| !reason.trim().is_empty()),
+        ids: format!("hub {} ↔ local {}", conflict.hub.adr_id, conflict.local.adr_id),
+        diffs: field_diffs(&conflict.hub, &conflict.local),
     }
 }
 
