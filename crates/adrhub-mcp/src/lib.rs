@@ -35,9 +35,10 @@ pub use db::{DbError, FileError};
 pub use mongodb::bson::oid::ObjectId;
 pub use reconciliation::{
     AdrBrief, ApplyOutcome, Choice, HubAdrRecord, HubConceptRecord, HubSpecRecord, LocalDb,
-    PERMISSION_PROMPT_TOOL, TASK_HEADER, UnsentAdr, UnsentConcept, UnsentSpec,
+    APP_HEADER, PERMISSION_PROMPT_TOOL, TASK_HEADER, UnsentAdr, UnsentConcept, UnsentSpec,
 };
 pub use store::AdrDoc;
+pub use server::{CatalogEntry, prompt_catalog, server_instructions, tool_catalog};
 
 /// Header carrying the checkout a Chat's connection is pinned to (ADR 0008): every tool call
 /// on that connection works on this Project only.

@@ -380,8 +380,12 @@ async fn existing_concepts_are_reused_in_the_glossarys_spelling() {
     assert!(!text.contains("ROUNDING"), "{text}");
 }
 
+/// The tools only the Mac app may call: they change a record's status or close a conflict for
+/// the User, so they refuse any call without the app's header.
+const APP_ONLY_TOOLS: [&str; 3] = ["resolve_conflict", "set_adr_status", "accept_rule_checks"];
+
 #[tokio::test]
-async fn no_tool_edits_a_record_or_sets_its_status() {
+async fn no_agent_tool_edits_a_record_or_sets_its_status() {
     let env = TestEnv::new().await;
     let agent = env.connect().await;
 
@@ -391,9 +395,25 @@ async fn no_tool_edits_a_record_or_sets_its_status() {
         names.contains(&"create_adr") && names.contains(&"get_adr"),
         "{names:?}"
     );
-    for name in &names {
+    for name in names.iter().filter(|name| !APP_ONLY_TOOLS.contains(name)) {
         for banned in ["update", "edit", "set_status", "accept", "reject", "delete"] {
             assert!(!name.contains(banned), "unexpected tool {name}");
         }
+    }
+}
+
+#[tokio::test]
+async fn app_only_tools_refuse_an_agent() {
+    let env = TestEnv::new().await;
+    let agent = env.connect().await;
+    // Refused before the repo is looked at, so any path will do.
+    let repo = "/nowhere";
+    for (tool, args) in [
+        ("resolve_conflict", json!({ "repo_path": repo, "conflict_id": "6b2490f235ff3a1fe452a16c", "choice": "theirs" })),
+        ("set_adr_status", json!({ "repo_path": repo, "id": "X", "status": "accepted" })),
+        ("accept_rule_checks", json!({ "repo_path": repo, "id": "X" })),
+    ] {
+        let text = call(&agent, tool, args).await.err();
+        assert!(text.contains("only for the ADR Hub Mac app"), "{tool}: {text}");
     }
 }

@@ -38,6 +38,8 @@ use crate::{
             view::{DialogEvent, GuardrailsDialog},
         },
         home,
+        mcp_server,
+        search::SearchField,
         menu_bar::{self, login_item},
         repo_import::{
             self, ApiLinker, ImportEvent, ImportModel, ImportView, ImportViewEvent, LinkState, Linker,
@@ -149,6 +151,10 @@ struct Root {
     resolving: HashSet<String>,
     /// The Selected repository's list tab and opened record.
     list: home::ListState,
+    /// The search box above the Selected repository's list; made on first draw.
+    search: Option<Entity<SearchField>>,
+    /// The read-only MCP server inspector, while it replaces the ADR list.
+    mcp: Option<mcp_server::Inspector>,
 }
 
 fn home_folder() -> Option<PathBuf> {
@@ -348,6 +354,8 @@ impl Root {
             conflicts: HashMap::new(),
             resolving: HashSet::new(),
             list: home::ListState::default(),
+            search: None,
+            mcp: None,
         }
     }
 
@@ -657,6 +665,8 @@ impl Root {
         match outcome {
             Ok(rows) => {
                 self.conflicts.insert(remote_url, rows);
+                // Reload the list with the new statuses and send the result to the hub now.
+                self.sync_now(cx);
             }
             Err(message) => {
                 self.add_notice(format!("Could not settle the conflict: {message}").into());
@@ -720,6 +730,10 @@ impl Root {
         if let Screen::SignedIn { selected, .. } = &mut self.screen {
             *selected = Some(path.clone());
             self.list = home::ListState::default();
+            self.mcp = None;
+            if let Some(search) = &self.search {
+                search.update(cx, |search, cx| search.clear(cx));
+            }
             self.check_guardrails(&path);
             self.sync_chat(cx);
             cx.notify();
@@ -1097,26 +1111,54 @@ fn notice_stack(notices: &[SharedString], cx: &mut Context<Root>) -> impl IntoEl
         .gap_2()
         .children(notices.iter().enumerate().map(|(index, notice)| {
             div()
+                .id(("notice", index))
+                // A notice floats over the panes: it takes every click on it, so nothing under
+                // it (the chat's New chat button) is pressed as well.
+                .occlude()
                 .flex()
-                .items_start()
+                .items_center()
                 .gap_3()
-                .p_3()
-                .rounded_md()
+                .pl_4()
+                .pr_2()
+                .py_2()
+                .rounded_xl()
                 .border_1()
-                .border_color(theme::border())
+                .border_color(theme::warning_border())
                 .bg(theme::warning_bg())
+                .shadow_lg()
                 .text_color(theme::warning_text())
                 .text_sm()
-                .child(div().flex_1().child(notice.clone()))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(
+                    div()
+                        .size(px(18.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(theme::warning_text())
+                        .text_color(theme::warning_bg())
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("!"),
+                )
+                .child(div().flex_1().min_w_0().child(notice.clone()))
                 .child(
                     div()
                         .id(("dismiss-notice", index))
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .rounded_lg()
                         .cursor_pointer()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .hover(|hover| hover.bg(theme::warning_border()))
                         .child(DISMISS_LABEL)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.dismiss_notice(index, cx)),
-                        ),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.dismiss_notice(index, cx)
+                        })),
                 )
         }))
 }
@@ -1124,6 +1166,12 @@ fn notice_stack(notices: &[SharedString], cx: &mut Context<Root>) -> impl IntoEl
 impl Render for Root {
     // ADR: Sam-ADR-014
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if matches!(self.screen, Screen::SignedIn { .. }) && self.search.is_none() {
+            let search = cx.new(SearchField::new);
+            // Typing in the box re-filters the list.
+            cx.observe(&search, |_, _, cx| cx.notify()).detach();
+            self.search = Some(search);
+        }
         match &self.screen {
             Screen::Restoring => centered("Checking your session…").into_any_element(),
             Screen::SignedOut(login) => login.clone().into_any_element(),
@@ -1153,6 +1201,37 @@ impl Render for Root {
                 let on_resolve: home::ResolveHandler = Rc::new(move |id, choice, cx| {
                     root.update(cx, |this, cx| this.resolve_conflict(id, choice, cx))
                 });
+                let inspector = self.mcp.as_ref().map(|state| {
+                    let info = match cx.try_global::<AgentServices>() {
+                        Some(services) => {
+                            mcp_server::info(Some(services.server_addr()), services.runs_server())
+                        }
+                        None => mcp_server::info(None, false),
+                    };
+                    let root = cx.entity();
+                    mcp_server::inspector(
+                        info,
+                        state,
+                        Rc::new(move |event, cx| {
+                            root.update(cx, |this, cx| {
+                                match event {
+                                    mcp_server::Event::Close => this.mcp = None,
+                                    mcp_server::Event::Show(tab) => {
+                                        if let Some(state) = &mut this.mcp {
+                                            state.show(tab);
+                                        }
+                                    }
+                                    mcp_server::Event::Toggle(name) => {
+                                        if let Some(state) = &mut this.mcp {
+                                            state.toggle(name);
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            })
+                        }),
+                    )
+                });
                 let main_window = home::view(
                     &profile,
                     &self.saved,
@@ -1174,7 +1253,14 @@ impl Render for Root {
                     selected_conflicts,
                     &self.resolving,
                     on_resolve,
-                    self.list.clone(),
+                    home::ListState {
+                        query: self
+                            .search
+                            .as_ref()
+                            .map(|search| search.read(cx).query().to_owned())
+                            .unwrap_or_default(),
+                        ..self.list.clone()
+                    },
                     {
                         let tab_root = cx.entity();
                         let toggle_root = cx.entity();
@@ -1195,6 +1281,12 @@ impl Render for Root {
                             }),
                         }
                     },
+                    self.search.clone().map(|search| search.into_any_element()),
+                    Some(Box::new(cx.listener(|this, _, _, cx| {
+                        this.mcp.get_or_insert_with(mcp_server::Inspector::default);
+                        cx.notify();
+                    }))),
+                    inspector,
                 );
                 let dialog = self.guardrails_dialog.as_ref().map(|(d, _)| d.clone());
                 div()
@@ -1235,11 +1327,11 @@ pub fn run() {
 }
 
 fn open_main_window(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
+    let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(720.0), px(560.0))),
+            window_min_size: Some(size(px(980.0), px(600.0))),
             ..Default::default()
         },
         |_, cx| cx.new(Root::new),
@@ -2435,6 +2527,8 @@ mod tests {
         setup
             .root
             .read_with(cx, |root, _| assert!(root.resolving.contains("aa")));
+        // The Sync that follows a resolution reads the Local DB, where `aa` is closed now.
+        *setup.syncer.open_conflicts.lock().unwrap() = vec![conflict_row("bb")];
         cx.run_until_parked();
 
         assert_eq!(

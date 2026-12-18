@@ -209,14 +209,14 @@ const CARET_WIDTH: f32 = 1.5;
 
 /// The input's text with a caret drawn at a byte index as a thin bar, so it never moves the
 /// text and does not depend on any font having a caret character.
-pub(super) struct CaretText {
+pub(crate) struct CaretText {
     text: StyledText,
     caret: Option<usize>,
     color: Rgba,
 }
 
 impl CaretText {
-    pub(super) fn new(text: StyledText, caret: Option<usize>, color: Rgba) -> Self {
+    pub(crate) fn new(text: StyledText, caret: Option<usize>, color: Rgba) -> Self {
         Self { text, caret, color }
     }
 }

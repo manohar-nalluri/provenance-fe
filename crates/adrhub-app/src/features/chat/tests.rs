@@ -273,9 +273,8 @@ fn an_agent_that_could_not_start_says_why(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_pane_draws_suggestions_only_while_the_chat_is_empty(cx: &mut TestAppContext) {
+fn an_empty_chat_shows_only_the_input_and_no_suggestions(cx: &mut TestAppContext) {
     let driver = Arc::new(FakeDriver::new());
-    driver.push_script(FakeScript::new().on_user_message(fixture("chat_turn")));
     let agent = agent(&driver);
     cx.executor().allow_parking();
     let (pane, vcx) = cx.add_window_view(|_, cx| ChatPane::new(Ok(agent), None, cx));
@@ -288,24 +287,8 @@ fn the_pane_draws_suggestions_only_while_the_chat_is_empty(cx: &mut TestAppConte
     }
     pane.update(vcx, |p, cx| p.select(Some(selection("/r/shop")), cx));
     vcx.run_until_parked();
-    assert!(vcx.debug_bounds("chat-suggestion-0").is_some());
     assert!(vcx.debug_bounds("chat-input").is_some());
-
-    let chip = vcx.debug_bounds("chat-suggestion-0").unwrap();
-    vcx.simulate_click(chip.center(), gpui::Modifiers::none());
-    for _ in 0..500 {
-        vcx.run_until_parked();
-        if pane.read_with(vcx, |p, _| turn_over(p)) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(
-        pane.read_with(vcx, |p, _| p.transcript().unwrap().entries[0].clone()),
-        Entry::User(SUGGESTIONS[0].into())
-    );
     assert!(vcx.debug_bounds("chat-suggestion-0").is_none());
-    assert!(vcx.debug_bounds("new-chat").is_some());
 }
 
 #[gpui::test]

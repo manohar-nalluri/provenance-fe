@@ -23,8 +23,10 @@ pub struct AdrSummary {
     pub detail: AdrDetail,
 }
 
-/// A Decision Record's text, shown when the User opens it in the list.
+/// A Decision Record's text and metadata, shown when the User opens it in the list.
+/// Every field defaults, so details saved before a field existed still load.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AdrDetail {
     pub problem_statement: String,
     pub decisions_taken: String,
@@ -32,6 +34,15 @@ pub struct AdrDetail {
     pub consequences: String,
     pub concepts: Vec<String>,
     pub rules: Vec<String>,
+    /// Spec ID of the linked Spec; empty when there is none.
+    pub spec: String,
+    pub supersedes: Vec<String>,
+    /// ADR ID of the record that replaced this one; empty when none has.
+    pub superseded_by: String,
+    pub created_by: String,
+    pub updated_by: String,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -4,14 +4,30 @@
 use std::sync::mpsc::Sender;
 
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::Retained, sel,
 };
-use objc2_app_kit::{NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
+use objc2_app_kit::{
+    NSCellImagePosition, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength,
+};
+use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString};
 
 use super::{
     LOGIN_LABEL, MenuModel, OPEN_LABEL, QUIT_LABEL, START_LABEL, STOP_LABEL, Toggle,
 };
+
+/// The logo, 36 px for an 18 pt menu bar icon on Retina screens.
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/brand/menu-bar-logo.png");
+const LOGO_POINTS: f64 = 18.0;
+
+/// The logo as an image for the menu bar button; `None` if AppKit cannot read it.
+fn logo() -> Option<Retained<NSImage>> {
+    let data = NSData::with_bytes(LOGO_PNG);
+    let image = NSImage::initWithData(NSImage::alloc(), &data)?;
+    image.setSize(NSSize::new(LOGO_POINTS, LOGO_POINTS));
+    Some(image)
+}
 
 /// What the User clicked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +100,12 @@ impl StatusItem {
     /// Shows `model`: the title and a freshly built menu.
     pub fn show(&self, model: &MenuModel) {
         if let Some(button) = self.item.button(self.mtm) {
+            if button.image().is_none()
+                && let Some(logo) = logo()
+            {
+                button.setImage(Some(&logo));
+                button.setImagePosition(NSCellImagePosition::ImageOnly);
+            }
             button.setTitle(&NSString::from_str(model.title));
         }
         let menu = NSMenu::new(self.mtm);

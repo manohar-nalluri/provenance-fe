@@ -12,8 +12,9 @@ pub mod status_item;
 
 pub const UP: &str = "🟢";
 pub const DOWN: &str = "🔴";
-pub const TITLE_UP: &str = "🟢 Provenance";
-pub const TITLE_DOWN: &str = "🔴 Provenance";
+/// The menu bar shows only the logo; the server and Local DB status are in its menu.
+pub const TITLE_UP: &str = "";
+pub const TITLE_DOWN: &str = "";
 pub const SERVER_LABEL: &str = "ADR Hub MCP server";
 pub const LOCAL_DB_LABEL: &str = "Local DB";
 pub const START_LABEL: &str = "Start";

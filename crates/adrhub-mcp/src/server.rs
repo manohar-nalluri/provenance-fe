@@ -23,7 +23,7 @@ use crate::{
     guidance::{INSTRUCTIONS, Topic},
     ids,
     project::{self, RepoInfo},
-    reconciliation::{self, LogEntry, Outcome, TASK_HEADER},
+    reconciliation::{self, APP_HEADER, Choice, LocalDb, LogEntry, Outcome, TASK_HEADER},
     PROJECT_HEADER,
     render,
     rule_check::{self, CheckStatus, RuleCheck},
@@ -704,6 +704,41 @@ pub struct RecordBlockedPathsArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ResolveConflictArgs {
+    /// Absolute path of the repo (or any folder inside it).
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// The conflict's id, as shown by the app.
+    pub conflict_id: String,
+    /// `theirs` keeps the hub's record; `superseded` creates a new, accepted record from the
+    /// local version that Supersedes the hub's.
+    pub choice: String,
+    /// Why, for the change log.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetAdrStatusArgs {
+    /// Absolute path of the repo (or any folder inside it).
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// The record's ADR ID.
+    pub id: String,
+    /// `accepted`, `rejected` or `pending`. Superseded is only reached by Superseding.
+    pub status: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AcceptRuleChecksArgs {
+    /// Absolute path of the repo (or any folder inside it).
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// The record's ADR ID.
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct PermissionPromptArgs {
     /// The tool asking for permission.
     pub tool_name: String,
@@ -717,6 +752,56 @@ pub struct PermissionPromptArgs {
 }
 
 /// The Mac app's Task a call is made for, from the `x-adrhub-task` header.
+/// Refuses a call that did not come from the Mac app.
+fn app_only(extensions: &Extensions, tool: &str) -> Result<(), ToolError> {
+    let from_app = extensions
+        .get::<http::request::Parts>()
+        .and_then(|parts| parts.headers.get(APP_HEADER))
+        .is_some();
+    if from_app {
+        Ok(())
+    } else {
+        Err(ToolError::Invalid(format!(
+            "{tool} is only for the ADR Hub Mac app; the User decides this in the app."
+        )))
+    }
+}
+
+/// The local version of a conflict as `create_adr` input that Supersedes the hub's record and,
+/// for an overlap, the local record too.
+fn superseding_args(conflict: &crate::conflict::ConflictDoc) -> CreateAdrArgs {
+    let local = &conflict.local;
+    let mut supersedes = vec![conflict.hub.adr_id.clone()];
+    if let crate::conflict::ConflictKind::OverlappingAffects { local_adr_id } = &conflict.kind {
+        supersedes.push(local_adr_id.clone());
+    }
+    let functional_name = local
+        .adr_id
+        .splitn(4, '_')
+        .nth(3)
+        .filter(|name| !name.trim().is_empty())
+        .map_or_else(|| local.title.clone(), str::to_owned);
+    CreateAdrArgs {
+        repo_path: None,
+        functional_name,
+        title: local.title.clone(),
+        problem_statement: local.problem_statement.clone(),
+        decisions_taken: local.decisions_taken.clone(),
+        alternate_decisions: Some(local.alternate_decisions.clone()),
+        consequences: Some(local.consequences.clone()),
+        affects: local.affects.clone(),
+        concepts: local.concepts.clone(),
+        rules: local.rules.clone(),
+        rule_checks: Vec::new(),
+        spec: local.spec.clone(),
+        supersedes,
+    }
+}
+
+fn local_error(e: reconciliation::LocalDbError) -> ToolError {
+    ToolError::Invalid(e.to_string())
+}
+
 fn task_of(extensions: &Extensions) -> Option<String> {
     let parts = extensions.get::<http::request::Parts>()?;
     let task = parts.headers.get(TASK_HEADER)?.to_str().ok()?.trim();
@@ -1005,6 +1090,58 @@ impl AdrHub {
             self.record_blocked(args, &Caller::new(peer, &extensions), task_of(&extensions))
                 .await,
         ))
+    }
+
+    #[tool(
+        description = "Use only from the ADR Hub Mac app, when the User resolves a Sync conflict: \
+        `theirs` keeps the hub's record; `superseded` creates an accepted record from the local \
+        version that Supersedes the hub's. Agents must not call this; it refuses them."
+    )]
+    async fn resolve_conflict(
+        &self,
+        Parameters(args): Parameters<ResolveConflictArgs>,
+        peer: Peer<RoleServer>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = Caller::new(peer, &extensions);
+        Ok(respond(match app_only(&extensions, "resolve_conflict") {
+            Ok(()) => self.resolve_sync_conflict(args, &caller).await,
+            Err(e) => Err(e),
+        }))
+    }
+
+    #[tool(
+        description = "Use only from the ADR Hub Mac app, when the User accepts or rejects a \
+        record. Agents must not call this; it refuses them."
+    )]
+    async fn set_adr_status(
+        &self,
+        Parameters(args): Parameters<SetAdrStatusArgs>,
+        peer: Peer<RoleServer>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = Caller::new(peer, &extensions);
+        Ok(respond(match app_only(&extensions, "set_adr_status") {
+            Ok(()) => self.adr_status(args, &caller).await,
+            Err(e) => Err(e),
+        }))
+    }
+
+    #[tool(
+        description = "Use only from the ADR Hub Mac app, when the User accepts a record's Pending \
+        Rule Checks after reviewing them. Agents must not call this; it refuses them."
+    )]
+    async fn accept_rule_checks(
+        &self,
+        Parameters(args): Parameters<AcceptRuleChecksArgs>,
+        peer: Peer<RoleServer>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = Caller::new(peer, &extensions);
+        Ok(respond(match app_only(&extensions, "accept_rule_checks") {
+            Ok(()) => self.rule_checks_accepted(args, &caller).await,
+            Err(e) => Err(e),
+        }))
     }
 
     #[tool(
@@ -1360,6 +1497,90 @@ impl AdrHub {
         )
         .await?;
         Ok(format!("Imported `{file}`.\n{}", report.join("\n")))
+    }
+
+    async fn resolve_sync_conflict(
+        &self,
+        args: ResolveConflictArgs,
+        caller: &Caller,
+    ) -> Result<String, ToolError> {
+        let ctx = self.resolve_to_write(args.repo_path.as_deref(), caller).await?;
+        let conflict_id = ObjectId::parse_str(args.conflict_id.trim())
+            .map_err(|_| ToolError::Invalid(format!("`{}` is not a conflict id.", args.conflict_id)))?;
+        let reason = args.reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+        let local = LocalDb::from_db(self.db().clone());
+        let identifier = ctx.repo.identifier.as_str();
+        match args.choice.trim().to_ascii_lowercase().as_str() {
+            "theirs" => {
+                local
+                    .resolve_conflict(identifier, conflict_id, Choice::Theirs, reason)
+                    .await
+                    .map_err(local_error)?;
+                Ok("Resolved: the hub's record was kept.".to_owned())
+            }
+            "superseded" => {
+                let conflict = local
+                    .begin_superseding(identifier, conflict_id)
+                    .await
+                    .map_err(local_error)?;
+                let new = superseding_args(&conflict).validate()?;
+                let adr = match store::create_adr(self.db(), ctx.project_id, &ctx.repo.email, &new).await? {
+                    store::Created::New(adr) | store::Created::UpdatedInPlace(adr) => adr,
+                };
+                local
+                    .set_status(identifier, &adr.adr_id, "accepted")
+                    .await
+                    .map_err(local_error)?;
+                local
+                    .finish_superseding(identifier, conflict_id, &adr.adr_id, reason)
+                    .await
+                    .map_err(local_error)?;
+                Ok(format!(
+                    "Resolved: `{}` now Supersedes `{}` and is accepted.\n**ID:** {}",
+                    adr.adr_id, conflict.hub.adr_id, adr.adr_id
+                ))
+            }
+            other => Err(ToolError::Invalid(format!(
+                "`choice` must be `theirs` or `superseded`, not `{other}`."
+            ))),
+        }
+    }
+
+    async fn adr_status(&self, args: SetAdrStatusArgs, caller: &Caller) -> Result<String, ToolError> {
+        let status = args.status.trim().to_ascii_lowercase();
+        if !matches!(status.as_str(), "accepted" | "rejected" | "pending") {
+            return Err(ToolError::Invalid(format!(
+                "`status` must be accepted, rejected or pending, not `{}`.",
+                args.status
+            )));
+        }
+        let ctx = self.resolve_to_write(args.repo_path.as_deref(), caller).await?;
+        let found = LocalDb::from_db(self.db().clone())
+            .set_status(&ctx.repo.identifier, args.id.trim(), &status)
+            .await
+            .map_err(local_error)?;
+        if found {
+            Ok(format!("`{}` is now {status}.", args.id.trim()))
+        } else {
+            Err(ToolError::Invalid(format!("No record `{}` in this Project.", args.id.trim())))
+        }
+    }
+
+    async fn rule_checks_accepted(
+        &self,
+        args: AcceptRuleChecksArgs,
+        caller: &Caller,
+    ) -> Result<String, ToolError> {
+        let ctx = self.resolve_to_write(args.repo_path.as_deref(), caller).await?;
+        let any = LocalDb::from_db(self.db().clone())
+            .accept_rule_checks(&ctx.repo.identifier, args.id.trim())
+            .await
+            .map_err(local_error)?;
+        Ok(if any {
+            format!("Accepted the Rule Checks of `{}`.", args.id.trim())
+        } else {
+            format!("`{}` had no Rule Checks waiting.", args.id.trim())
+        })
     }
 
     async fn record_blocked(
@@ -1730,6 +1951,112 @@ fn list_limit(limit: Option<u32>) -> Result<usize, ToolError> {
              {DEFAULT_LIST_LIMIT}."
         ))),
         Some(n) => Ok(usize::try_from(n).map_or(MAX_LIST_LIMIT, |n| n.min(MAX_LIST_LIMIT))),
+    }
+}
+
+/// One tool or prompt the server offers, for showing in the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogEntry {
+    pub name: String,
+    pub description: String,
+    /// Markdown with everything an Agent gets: a tool's parameters, a prompt's full text.
+    pub detail: String,
+}
+
+/// The instructions every Agent receives when it connects.
+pub fn server_instructions() -> &'static str {
+    crate::guidance::INSTRUCTIONS
+}
+
+/// A tool's input schema as a Markdown table of its parameters.
+fn parameters_table(schema: &serde_json::Map<String, serde_json::Value>) -> String {
+    use serde_json::Value;
+    let Some(Value::Object(properties)) = schema.get("properties") else {
+        return "Takes no parameters.".to_owned();
+    };
+    if properties.is_empty() {
+        return "Takes no parameters.".to_owned();
+    }
+    let required: Vec<&str> = match schema.get("required") {
+        Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    fn type_of(property: &Value) -> String {
+        match property.get("type") {
+            Some(Value::String(t)) => t.clone(),
+            Some(Value::Array(ts)) => ts
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|t| *t != "null")
+                .collect::<Vec<_>>()
+                .join(" or "),
+            _ => ["anyOf", "oneOf"]
+                .iter()
+                .find_map(|key| property.get(*key).and_then(Value::as_array))
+                .map(|options| {
+                    options
+                        .iter()
+                        .map(type_of)
+                        .filter(|t| !t.is_empty() && t != "null")
+                        .collect::<Vec<_>>()
+                        .join(" or ")
+                })
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "object".to_owned()),
+        }
+    }
+    let mut table = "| Parameter | Type | Required | Description |\n|---|---|---|---|\n".to_owned();
+    for (name, property) in properties {
+        let description = property
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .replace('\n', " ")
+            .replace('|', "/");
+        let needed = if required.contains(&name.as_str()) { "Yes" } else { "No" };
+        table.push_str(&format!("| `{name}` | {} | {needed} | {description} |\n", type_of(property)));
+    }
+    table
+}
+
+/// Every tool the server exposes, sorted by name, with the description Agents see.
+pub fn tool_catalog() -> Vec<CatalogEntry> {
+    AdrHub::tool_router()
+        .list_all()
+        .into_iter()
+        .map(|tool| CatalogEntry {
+            name: tool.name.to_string(),
+            description: tool.description.map(|d| d.to_string()).unwrap_or_default(),
+            detail: parameters_table(&tool.input_schema),
+        })
+        .collect()
+}
+
+/// Every prompt the server exposes (one per guide topic), with its one-line summary.
+pub fn prompt_catalog() -> Vec<CatalogEntry> {
+    Topic::ALL
+        .iter()
+        .map(|t| CatalogEntry {
+            name: t.prompt_name().to_owned(),
+            description: t.summary().to_owned(),
+            detail: t.text(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn the_catalog_lists_the_served_tools_with_descriptions_and_one_prompt_per_topic() {
+        let tools = tool_catalog();
+        assert!(tools.iter().any(|t| t.name == "get_adr"));
+        assert!(tools.iter().all(|t| !t.description.is_empty()), "{tools:?}");
+        assert!(tools.windows(2).all(|w| w[0].name <= w[1].name));
+        let prompts = prompt_catalog();
+        assert_eq!(prompts.len(), Topic::ALL.len());
+        assert!(prompts.iter().any(|p| p.name == "adr-review"));
     }
 }
 

@@ -115,11 +115,13 @@ async fn every_tool_is_the_specs_and_says_when_to_use_it() {
     let tools = agent.list_all_tools().await.expect("list tools");
     let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     names.sort_unstable();
-    // The spec's tool list, plus the Mac app's reconciliation tools: no tool edits a Decision
-    // Record or Spec, or Supersedes a Spec.
+    // The spec's tool list, plus the Mac app's reconciliation tools and its app-only tools
+    // (resolve_conflict, set_adr_status, accept_rule_checks), which refuse Agents: no Agent tool
+    // edits a Decision Record or Spec, or Supersedes a Spec.
     assert_eq!(
         names,
         [
+            "accept_rule_checks",
             "add_aliases",
             "create_adr",
             "create_concept",
@@ -138,6 +140,8 @@ async fn every_tool_is_the_specs_and_says_when_to_use_it() {
             "list_specs",
             "permission_prompt",
             "record_blocked_paths",
+            "resolve_conflict",
+            "set_adr_status",
             "skip_adr_file",
         ]
     );

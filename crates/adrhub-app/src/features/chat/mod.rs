@@ -6,8 +6,9 @@
 //! boundary (enforced by `adrhub-agent` and adrhub-mcp ADR 0008). Replies keep arriving
 //! while another repository is selected.
 
-mod draft;
-mod input;
+pub(crate) mod draft;
+pub(crate) mod input;
+pub(crate) mod markdown;
 mod store;
 mod transcript;
 mod view;
@@ -32,10 +33,6 @@ pub const SEND_LABEL: &str = "Send";
 pub const STOP_LABEL: &str = "Stop";
 pub const CHECKING_LABEL: &str = "Checking Claude Code…";
 pub const THINKING_LABEL: &str = "Thinking…";
-pub const SUGGESTIONS: [&str; 2] = [
-    "Which ADRs affect this folder?",
-    "What terms does this project's Concept Glossary define?",
-];
 
 /// Whether the Agent can be used at all on this Mac.
 #[derive(Debug, Clone, PartialEq, Eq)]

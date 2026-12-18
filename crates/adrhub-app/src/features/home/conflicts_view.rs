@@ -9,8 +9,8 @@ use adrhub_mcp::{
     AdrDoc,
 };
 
-pub const THEIRS_LABEL: &str = "Theirs";
-pub const SUPERSEDED_LABEL: &str = "Superseded";
+pub const THEIRS_LABEL: &str = "Accept their changes";
+pub const SUPERSEDED_LABEL: &str = "Supersede";
 pub const NO_CONFLICTS_LABEL: &str = "No open conflicts";
 pub const CONFLICTS_TAB_LABEL: &str = "Conflicts";
 

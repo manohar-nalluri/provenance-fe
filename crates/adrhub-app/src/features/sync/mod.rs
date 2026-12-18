@@ -3,6 +3,7 @@
 //! to the hub, then pulls what changed on the hub. The shipped app uses the real hub, Local DB
 //! and git; the traits exist so the cycle's ordering and failures are unit-testable.
 
+mod via_server;
 pub mod position;
 
 use std::{
@@ -597,6 +598,13 @@ fn run_cycle_within(
                         consequences: b.consequences,
                         concepts: b.concepts,
                         rules: b.rules,
+                        spec: b.spec,
+                        supersedes: b.supersedes,
+                        superseded_by: b.superseded_by,
+                        created_by: b.created_by,
+                        updated_by: b.updated_by,
+                        created_at: b.created_at,
+                        updated_at: b.updated_at,
                     },
                 })
                 .collect();
@@ -680,6 +688,10 @@ impl Hub for ApiHub {
 pub struct LocalDbStore {
     db: LocalDb,
     runtime: tokio::runtime::Runtime,
+    /// The ADR Hub server's `/mcp` URL; Superseding records are created through it.
+    server_url: Option<String>,
+    /// Each linked Project's checkout, by identifier, as the last Sync saw it.
+    checkouts: std::sync::Mutex<std::collections::HashMap<String, PathBuf>>,
 }
 
 impl LocalDbStore {
@@ -691,7 +703,61 @@ impl LocalDbStore {
         let db = runtime
             .block_on(LocalDb::open(backend))
             .map_err(|e| e.to_string())?;
-        Ok(Self { db, runtime })
+        Ok(Self {
+            db,
+            runtime,
+            server_url: None,
+            checkouts: Default::default(),
+        })
+    }
+
+    /// Creates Superseding records through the ADR Hub server at `url` (its `/mcp` endpoint).
+    pub fn with_server(mut self, url: String) -> Self {
+        self.server_url = Some(url);
+        self
+    }
+
+    /// Remembers where each repository is checked out, for the server's `repo_path`.
+    pub fn remember_checkouts(&self, repositories: &[SavedRepository]) {
+        let mut checkouts = self.checkouts.lock().unwrap();
+        for repository in repositories {
+            checkouts.insert(repository.identifier.clone(), repository.path.clone());
+        }
+    }
+
+    /// Runs one of the ADR Hub server's app-only tools for the Project `identifier`, with its
+    /// checkout as `repo_path`.
+    fn call_server(
+        &self,
+        url: &str,
+        identifier: &str,
+        tool: &str,
+        arguments: impl FnOnce(&Path) -> serde_json::Value,
+    ) -> Result<String, String> {
+        let repo = self
+            .checkouts
+            .lock()
+            .unwrap()
+            .get(identifier)
+            .cloned()
+            .ok_or_else(|| format!("no checkout known for {identifier}; Sync once and try again"))?;
+        self.runtime
+            .block_on(via_server::call_app_tool(url, tool, arguments(&repo)))
+    }
+
+    /// Accepts a record's Pending Rule Checks through the server.
+    pub fn accept_rule_checks_through_server(&self, identifier: &str, adr_id: &str) -> Result<bool, String> {
+        match self.server_url.as_deref() {
+            Some(url) => self
+                .call_server(url, identifier, "accept_rule_checks", |repo| {
+                    via_server::accept_rule_checks_args(repo, adr_id)
+                })
+                .map(|answer| via_server::accepted_some(&answer)),
+            None => self
+                .runtime
+                .block_on(self.db.accept_rule_checks(identifier, adr_id))
+                .map_err(|e| e.to_string()),
+        }
     }
 }
 
@@ -775,6 +841,13 @@ impl Store for LocalDbStore {
         choice: Choice,
         reason: Option<&str>,
     ) -> Result<(), String> {
+        if let Some(url) = self.server_url.as_deref() {
+            return self
+                .call_server(url, identifier, "resolve_conflict", |repo| {
+                    via_server::resolve_conflict_args(repo, &conflict_id.to_hex(), choice, reason)
+                })
+                .map(|_| ());
+        }
         self.runtime
             .block_on(
                 self.db
@@ -801,6 +874,13 @@ impl Store for LocalDbStore {
             .map_err(|e| e.to_string())
     }
     fn accept(&self, identifier: &str, adr_id: &str) -> Result<(), String> {
+        if let Some(url) = self.server_url.as_deref() {
+            return self
+                .call_server(url, identifier, "set_adr_status", |repo| {
+                    via_server::set_status_args(repo, adr_id, "accepted")
+                })
+                .map(|_| ());
+        }
         self.runtime
             .block_on(self.db.set_status(identifier, adr_id, "accepted"))
             .map(|_| ())
@@ -856,6 +936,8 @@ pub struct RealSyncer {
     hub: Arc<ApiHub>,
     resolver: Arc<dyn ConflictResolver>,
     backend: Result<adrhub_mcp::Backend, String>,
+    /// The ADR Hub server's `/mcp` URL on this Mac.
+    server_url: Option<String>,
     store: std::sync::OnceLock<Result<Arc<LocalDbStore>, String>>,
 }
 
@@ -868,6 +950,9 @@ impl RealSyncer {
         Self {
             hub: Arc::new(ApiHub { base_url, provider }),
             resolver,
+            server_url: adrhub_mcp::Config::from_env()
+                .ok()
+                .map(|config| format!("http://127.0.0.1:{}/mcp", config.port)),
             backend: adrhub_mcp::Config::from_env()
                 .map(|config| config.backend)
                 .map_err(|error| error.to_string()),
@@ -882,7 +967,12 @@ impl RealSyncer {
             .get_or_init(|| {
                 self.backend
                     .clone()
-                    .and_then(|backend| LocalDbStore::open(&backend).map(Arc::new))
+                    .and_then(|backend| LocalDbStore::open(&backend))
+                    .map(|store| match self.server_url.clone() {
+                        Some(url) => store.with_server(url),
+                        None => store,
+                    })
+                    .map(Arc::new)
             })
             .as_ref()
             .map_err(Clone::clone)
@@ -894,13 +984,15 @@ impl Syncer for RealSyncer {
         let store = self.store.get_or_init(|| {
             self.backend
                 .clone()
-                .and_then(|backend| LocalDbStore::open(&backend).map(Arc::new))
+                .and_then(|backend| LocalDbStore::open(&backend))
+                    .map(|store| match self.server_url.clone() {
+                        Some(url) => store.with_server(url),
+                        None => store,
+                    })
+                    .map(Arc::new)
         });
         let store = store.as_ref().map_err(Clone::clone)?;
-        store
-            .runtime
-            .block_on(store.db.accept_rule_checks(identifier, adr_id))
-            .map_err(|e| e.to_string())
+        store.accept_rule_checks_through_server(identifier, adr_id)
     }
 
     fn run(
@@ -910,7 +1002,9 @@ impl Syncer for RealSyncer {
         held: &[String],
     ) -> CycleReport {
         match self.local_store() {
-            Ok(store) => run_cycle(
+            Ok(store) => {
+                store.remember_checkouts(repositories);
+                run_cycle(
                 self.hub.as_ref(),
                 store.as_ref(),
                 &SystemRepoGit,
@@ -918,7 +1012,8 @@ impl Syncer for RealSyncer {
                 repositories,
                 since,
                 held,
-            ),
+            )
+            }
             Err(_) => CycleReport {
                 failures: 1,
                 ..CycleReport::default()

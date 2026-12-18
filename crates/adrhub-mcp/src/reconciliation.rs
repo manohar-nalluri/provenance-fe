@@ -26,6 +26,10 @@ pub const RECONCILIATION_LOG: &str = "reconciliation_log";
 /// HTTP header naming the Mac app's Task (its Conversation id) a call is made for.
 pub const TASK_HEADER: &str = "x-adrhub-task";
 
+/// Sent by the Mac app on its own calls, for the tools only the app may use (resolving
+/// conflicts, accepting records and Rule Checks).
+pub const APP_HEADER: &str = "x-adrhub-app";
+
 /// The tool headless Tasks use as their permission prompt tool; it denies everything.
 pub const PERMISSION_PROMPT_TOOL: &str = "permission_prompt";
 
@@ -248,6 +252,29 @@ pub struct UnsentConcept {
     pub updated_at_millis: i64,
 }
 
+/// A Spec as the Main window shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecBrief {
+    pub spec_id: String,
+    pub title: String,
+    /// Markdown.
+    pub content: String,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// A Concept of the Glossary as the Main window shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConceptBrief {
+    pub concept: String,
+    pub aliases: Vec<String>,
+    pub created_by: String,
+    pub updated_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// A Decision Record's list-row fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdrBrief {
@@ -263,6 +290,25 @@ pub struct AdrBrief {
     pub consequences: String,
     pub concepts: Vec<String>,
     pub rules: Vec<String>,
+    /// Spec ID of the linked Spec; empty when there is none.
+    pub spec: String,
+    pub supersedes: Vec<String>,
+    /// ADR ID of the record that replaced this one; empty when none has.
+    pub superseded_by: String,
+    pub created_by: String,
+    pub updated_by: String,
+    /// `YYYY-MM-DD HH:MM UTC`.
+    pub created_at: String,
+    /// `YYYY-MM-DD HH:MM UTC`.
+    pub updated_at: String,
+}
+
+/// `YYYY-MM-DD HH:MM UTC`, for showing a record's dates; empty if it cannot be written.
+fn short_time(at: DateTime) -> String {
+    at.try_to_rfc3339_string()
+        .ok()
+        .and_then(|s| s.get(..16).map(|minutes| format!("{} UTC", minutes.replace('T', " "))))
+        .unwrap_or_default()
 }
 
 /// A Decision Record received from the hub (`GET /sync`).
@@ -371,6 +417,11 @@ pub struct LocalDb {
 impl LocalDb {
     /// Opens the Local DB. The file is created, with every collection of the hub's schema, if it
     /// doesn't exist yet; a MongoDB server is contacted lazily, on the first call.
+    /// The Local DB the ADR Hub server already has open.
+    pub(crate) fn from_db(db: Db) -> Self {
+        Self { db, git_global_config: None }
+    }
+
     pub async fn open(backend: &Backend) -> Result<Self, DbError> {
         Ok(Self {
             db: Db::open(backend).await?,
@@ -799,6 +850,60 @@ impl LocalDb {
         Ok(())
     }
 
+    /// First half of resolving an open conflict as Superseded through the ADR Hub server: puts
+    /// the hub's version in the Local DB and returns the conflict, so the caller can create the
+    /// Superseding record with the server's `create_adr`. Nothing is closed yet.
+    pub async fn begin_superseding(
+        &self,
+        identifier: &str,
+        conflict_id: ObjectId,
+    ) -> Result<conflict::ConflictDoc, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        let conflict = store::find_conflict(&self.db, conflict_id)
+            .await?
+            .filter(|found| found.project_id == project.id)
+            .ok_or(LocalDbError::ConflictNotFound)?;
+        if conflict.state != conflict::ConflictState::Open {
+            return Err(LocalDbError::ConflictNotOpen);
+        }
+        store::upsert_hub_adr(&self.db, project.id, &conflict.hub).await?;
+        Ok(conflict)
+    }
+
+    /// Second half: closes the conflict as Superseded by `new_adr_id`, which the ADR Hub server
+    /// has already created, and logs it.
+    pub async fn finish_superseding(
+        &self,
+        identifier: &str,
+        conflict_id: ObjectId,
+        new_adr_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(), LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        let conflict = store::find_conflict(&self.db, conflict_id)
+            .await?
+            .filter(|found| found.project_id == project.id)
+            .ok_or(LocalDbError::ConflictNotFound)?;
+        record(
+            &self.db,
+            &LogEntry {
+                task: format!("conflict:{conflict_id}"),
+                project_id: project.id,
+                file: conflict.hub.adr_id.clone(),
+                outcome: Outcome::ConflictResolved {
+                    choice: "superseded".to_owned(),
+                    new_adr_id: Some(new_adr_id.to_owned()),
+                },
+                reason: reason.unwrap_or_default().to_owned(),
+                at: DateTime::now(),
+            },
+        )
+        .await?;
+        store::set_conflict_state(&self.db, conflict_id, conflict::ConflictState::ResolvedSuperseded)
+            .await?;
+        Ok(())
+    }
+
     /// Every record of the linked Project `identifier`, as the Main window lists them.
     pub async fn adr_briefs(&self, identifier: &str) -> Result<Vec<AdrBrief>, LocalDbError> {
         let project = self.project_of(identifier).await?;
@@ -821,6 +926,47 @@ impl LocalDb {
                 consequences: d.consequences,
                 concepts: d.concepts,
                 rules: d.rules,
+                spec: d.spec.unwrap_or_default(),
+                supersedes: d.supersedes,
+                superseded_by: d.superseded_by.unwrap_or_default(),
+                created_by: d.created_by,
+                updated_by: d.updated_by,
+                created_at: short_time(d.created_at),
+                updated_at: short_time(d.updated_at),
+            })
+            .collect())
+    }
+
+    /// Every Spec of the linked Project `identifier`, newest first.
+    pub async fn spec_briefs(&self, identifier: &str) -> Result<Vec<SpecBrief>, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        let (specs, _) = store::list_specs(&self.db, project.id, None, usize::MAX).await?;
+        Ok(specs
+            .into_iter()
+            .map(|s| SpecBrief {
+                spec_id: s.spec_id,
+                title: s.title,
+                content: s.content,
+                created_by: s.created_by,
+                created_at: short_time(s.created_at),
+                updated_at: short_time(s.updated_at),
+            })
+            .collect())
+    }
+
+    /// Every Concept of the linked Project `identifier`'s Glossary, by name.
+    pub async fn concept_briefs(&self, identifier: &str) -> Result<Vec<ConceptBrief>, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        Ok(store::concepts(&self.db, project.id)
+            .await?
+            .into_iter()
+            .map(|c| ConceptBrief {
+                concept: c.concept,
+                aliases: c.aliases,
+                created_by: c.created_by,
+                updated_by: c.updated_by,
+                created_at: short_time(c.created_at),
+                updated_at: short_time(c.updated_at),
             })
             .collect())
     }

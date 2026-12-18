@@ -17,7 +17,7 @@ use gpui::{
 
 use super::{
     Availability, ChatPane, CHECKING_LABEL, Decision, Entry, INPUT_PLACEHOLDER, NEW_CHAT_LABEL,
-    NO_SELECTION_PLACEHOLDER, Permission, SUGGESTIONS, THINKING_LABEL,
+    NO_SELECTION_PLACEHOLDER, Permission, THINKING_LABEL,
     input::{CaretText, InputCapture},
 };
 use crate::{
@@ -26,6 +26,8 @@ use crate::{
 };
 
 pub const CHAT_PANE_WIDTH: f32 = 440.0;
+/// The chat shrinks down to this in a narrow window.
+pub const CHAT_PANE_MIN_WIDTH: f32 = 320.0;
 const MAX_INPUT_LINES: usize = 6;
 const INPUT_LINE_HEIGHT: f32 = 20.0;
 const ACTION_BUTTON_SIZE: f32 = 30.0;
@@ -114,8 +116,14 @@ fn bubble(text: String, from_user: bool) -> impl IntoElement {
                 .text_color(theme::pill_text())
                 .font_weight(FontWeight::MEDIUM)
         })
-        .when(!from_user, |b| b.self_start().bg(theme::bg()).text_color(theme::text()))
-        .child(text)
+        .when(!from_user, |b| {
+            // The Agent writes Markdown; show it formatted, never its markers.
+            b.self_start()
+                .bg(theme::bg())
+                .text_color(theme::text())
+                .child(super::markdown::render(&text))
+        })
+        .when(from_user, |b| b.child(text))
 }
 
 fn muted_line(text: String) -> impl IntoElement {
@@ -214,39 +222,6 @@ impl Render for ChatPane {
             .overflow_y_scroll()
             .children(lines);
 
-        let suggestions = (selected && transcript.is_empty() && self.availability == Availability::Ready).then(|| {
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .px_1()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::muted())
-                        .child("SUGGESTED"),
-                )
-                .children(SUGGESTIONS.iter().enumerate().map(|(i, text)| {
-                    div()
-                        .id(("chat-suggestion", i))
-                        .debug_selector(move || format!("chat-suggestion-{i}"))
-                        .px_4()
-                        .py_2()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(theme::border())
-                        .bg(theme::surface())
-                        .text_sm()
-                        .text_color(theme::text())
-                        .cursor_pointer()
-                        .hover(|h| h.bg(theme::surface_hover()).border_color(theme::accent()))
-                        .child(*text)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.send(text, cx)))
-                }))
-        });
-
         let footer = match (&self.availability, selected) {
             (Availability::Unavailable(why), _) => div()
                 .debug_selector(|| "chat-unavailable".to_owned())
@@ -268,7 +243,8 @@ impl Render for ChatPane {
         div()
             .debug_selector(|| "chat-pane".to_owned())
             .w(px(CHAT_PANE_WIDTH))
-            .flex_none()
+            .min_w(px(CHAT_PANE_MIN_WIDTH))
+            .flex_shrink(1.0)
             .h_full()
             .flex()
             .flex_col()
@@ -287,7 +263,6 @@ impl Render for ChatPane {
                     .pt_4()
                     .pb_5()
                     .child(body)
-                    .children(suggestions)
                     .child(footer),
             )
     }

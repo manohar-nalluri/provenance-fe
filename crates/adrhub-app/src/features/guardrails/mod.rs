@@ -691,6 +691,28 @@ description: Check a change in this repository against its Decision Records (Pro
 Follow `.provenance/guardrails.md` at the repository root.
 ";
 
+/// The app's own Decision Review skill as its `SKILL.md` front matter states it:
+/// `(name, description, folder relative to the repository root)`.
+pub fn local_skill() -> (&'static str, &'static str, &'static str) {
+    let field = |key: &str| {
+        LOCAL_SKILL
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .map(str::trim)
+            .unwrap_or_default()
+    };
+    (field("name:"), field("description:"), LOCAL_SKILL_DIR)
+}
+
+/// What the Decision Review skill gives an Agent, as Markdown: its `SKILL.md` and the
+/// Guardrails file it points to.
+pub fn local_skill_text() -> String {
+    let skill = LOCAL_SKILL.split("---").nth(2).unwrap_or(LOCAL_SKILL).trim();
+    let guide = guardrails_file(Path::new("provenance"));
+    let guide = guide.split_once("\n").map_or(guide.as_str(), |(_, rest)| rest);
+    format!("**`{LOCAL_SKILL_DIR}/SKILL.md`**\n\n{skill}\n\n**`{GUARDRAILS_FILE}`**\n\n{guide}")
+}
+
 /// The absolute path git uses for `name` inside the repository's git folder (honours
 /// worktrees and `core.hooksPath`).
 fn git_path(repo: &Path, name: &str) -> Result<PathBuf, GuardrailsError> {

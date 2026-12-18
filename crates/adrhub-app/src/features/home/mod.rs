@@ -37,6 +37,10 @@ use crate::{features::saved_repositories::SavedRepository, theme};
 use profile::ProfileCard;
 
 const LEFT_PANEL_WIDTH: f32 = 300.0;
+/// The left panel and the chat give up width down to these before the middle pane does.
+const LEFT_PANEL_MIN_WIDTH: f32 = 240.0;
+/// The middle pane never gets narrower than this, so its header and notices stay readable.
+pub const MIDDLE_PANE_MIN_WIDTH: f32 = 420.0;
 const BRAND_MARK_SIZE: f32 = 40.0;
 const BADGE_SIZE: f32 = 28.0;
 
@@ -71,6 +75,7 @@ pub struct StatusCounts {
     pub accepted: usize,
     pub proposed: usize,
     pub rejected: usize,
+    pub superseded: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +135,7 @@ pub enum ListTab {
     Accepted,
     Proposed,
     Rejected,
+    Superseded,
 }
 
 impl ListTab {
@@ -141,6 +147,7 @@ impl ListTab {
             Self::Accepted => status == AdrStatus::Accepted,
             Self::Proposed => status == AdrStatus::Proposed,
             Self::Rejected => status == AdrStatus::Rejected,
+            Self::Superseded => status == AdrStatus::Superseded,
         }
     }
 }
@@ -151,6 +158,8 @@ pub struct ListState {
     pub tab: ListTab,
     /// ADR ID of the record whose details are open.
     pub expanded: Option<String>,
+    /// What the User typed in the search box; only matching records are listed.
+    pub query: String,
 }
 
 /// What clicking a tab or a record does.
@@ -183,6 +192,8 @@ pub struct AdrRowModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryPaneModel {
     pub name: String,
+    /// The linked Project's identifier, shown in an opened record.
+    pub project: String,
     pub remote_url: String,
     pub adr_count_label: String,
     pub guardrails: GuardrailsModel,
@@ -270,6 +281,7 @@ impl MainWindowModel {
             MiddleContent::Hint(hint) => texts.push(hint),
             MiddleContent::Repository(RepositoryPaneModel {
                 name,
+                project,
                 remote_url,
                 adr_count_label,
                 guardrails,
@@ -279,6 +291,7 @@ impl MainWindowModel {
                 conflicts_empty_text,
             }) => {
                 texts.extend([name.as_str(), remote_url, adr_count_label]);
+                texts.push(project);
                 texts.extend(guardrails.warning);
                 texts.push(guardrails.action_label);
                 texts.extend(tabs.iter().map(|tab| tab.label.as_str()));
@@ -352,8 +365,8 @@ pub fn repository_rows(
     rows
 }
 
-/// Counts ADRs per status tab. `pending` counts as Proposed; superseded and
-/// unknown statuses count only in `all`.
+/// Counts ADRs per status tab. `pending` counts as Proposed; unknown statuses
+/// count only in `all`.
 ///
 /// Args:
 ///     adrs: The Imported repository's ADRs.
@@ -370,7 +383,8 @@ pub fn status_counts(adrs: &[AdrSummary]) -> StatusCounts {
             AdrStatus::Accepted => counts.accepted += 1,
             AdrStatus::Proposed => counts.proposed += 1,
             AdrStatus::Rejected => counts.rejected += 1,
-            AdrStatus::Superseded | AdrStatus::Other => {}
+            AdrStatus::Superseded => counts.superseded += 1,
+            AdrStatus::Other => {}
         }
     }
     counts
@@ -391,6 +405,7 @@ fn tabs(counts: StatusCounts, conflict_count: usize) -> Vec<TabModel> {
         tab(format!("Accepted {}", counts.accepted), ListTab::Accepted),
         tab(format!("Proposed {}", counts.proposed), ListTab::Proposed),
         tab(format!("Rejected {}", counts.rejected), ListTab::Rejected),
+        tab(format!("Superseded {}", counts.superseded), ListTab::Superseded),
     ]
 }
 
@@ -428,6 +443,7 @@ fn repository_pane(
     let conflict_card = conflicts_view::conflict_card_model(conflicts, resolving).map(Box::new);
     RepositoryPaneModel {
         name: repository_name(&repository.path),
+        project: repository.identifier.clone(),
         remote_url: redact_credentials(&repository.remote_url),
         adr_count_label: adr_count_label(repository.adrs.len()),
         guardrails: guardrails_model(repository),
@@ -599,11 +615,14 @@ fn left_panel(
     selected: Option<&Path>,
     on_select: &dyn Fn(PathBuf) -> ClickHandler,
     on_sign_out: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_mcp_info: Option<ClickHandler>,
+    mcp_active: bool,
 ) -> impl IntoElement {
     div()
         .debug_selector(|| "left-panel".to_owned())
         .w(px(LEFT_PANEL_WIDTH))
-        .flex_none()
+        .min_w(px(LEFT_PANEL_MIN_WIDTH))
+        .flex_shrink(1.0)
         .h_full()
         .flex()
         .flex_col()
@@ -641,6 +660,7 @@ fn left_panel(
                     repository_row(row, is_selected, on_click)
                 })),
         )
+        .children(on_mcp_info.map(|open| crate::features::mcp_server::open_row(mcp_active, open)))
         .child(ProfileCard::new(
             model.profile,
             model.sign_out_label,
@@ -767,8 +787,9 @@ fn adr_list_row(
     on_accept: Option<ClickHandler>,
     expanded: bool,
     on_toggle: Rc<dyn Fn(String, &mut App)>,
+    project: &str,
 ) -> impl IntoElement {
-    let detail = row.detail.clone();
+    let detail = expanded.then(|| adr_detail(&row, project));
     let toggle_id = row.adr_id.clone();
     let selector = format!("adr-row-{toggle_id}");
     let header = adr_row_header(row, on_accept);
@@ -787,7 +808,7 @@ fn adr_list_row(
         .when(expanded, |row| row.shadow_sm())
         .on_click(move |_, _, cx| on_toggle(toggle_id.clone(), cx))
         .child(header)
-        .when(expanded, |row| row.child(adr_detail(detail)))
+        .children(detail)
 }
 
 /// A labelled paragraph of an opened record; empty values are skipped.
@@ -808,7 +829,51 @@ fn detail_field(label: &'static str, value: String) -> Option<gpui::Div> {
     })
 }
 
-fn adr_detail(detail: AdrDetail) -> impl IntoElement {
+/// Whether a record matches the search `query` on any of its fields: ID, title, status,
+/// affected paths, Project, Spec ID, supersede links, authors, dates and all of its text.
+fn row_matches(row: &AdrRowModel, project: &str, query: &str) -> bool {
+    let d = &row.detail;
+    let fields = [
+        row.adr_id.as_str(),
+        &row.title,
+        &row.status_label,
+        &row.affects,
+        project,
+        &d.problem_statement,
+        &d.decisions_taken,
+        &d.alternate_decisions,
+        &d.consequences,
+        &d.spec,
+        &d.superseded_by,
+        &d.created_by,
+        &d.updated_by,
+        &d.created_at,
+        &d.updated_at,
+    ];
+    let lists = d.concepts.iter().chain(&d.rules).chain(&d.supersedes).map(String::as_str);
+    crate::features::search::matches(query, fields.into_iter().chain(lists))
+}
+
+/// One fact in an opened record's grid; "—" when the record has no value for it.
+fn fact(label: &'static str, value: String) -> impl IntoElement {
+    let value = if value.trim().is_empty() { "—".to_owned() } else { value };
+    div()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::muted())
+                .child(label),
+        )
+        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(value))
+}
+
+/// An opened record: every fact about it, then its text.
+fn adr_detail(row: &AdrRowModel, project: &str) -> gpui::Div {
     let AdrDetail {
         problem_statement,
         decisions_taken,
@@ -816,26 +881,96 @@ fn adr_detail(detail: AdrDetail) -> impl IntoElement {
         consequences,
         concepts,
         rules,
-    } = detail;
-    let fields = [
+        spec,
+        supersedes,
+        superseded_by,
+        created_by,
+        updated_by,
+        created_at,
+        updated_at,
+    } = row.detail.clone();
+    let facts = div()
+        .grid()
+        .grid_cols(2)
+        .gap_x_6()
+        .gap_y_3()
+        .p_4()
+        .rounded_lg()
+        .bg(theme::bg())
+        .child(fact("ADR ID", row.adr_id.clone()))
+        .child(fact("Status", row.status_label.clone()))
+        .child(fact("Project", project.to_owned()))
+        .child(fact("Spec ID", spec))
+        .child(fact("Supersedes", supersedes.join(", ")))
+        .child(fact("Superseded by", superseded_by))
+        .child(fact("Created by", created_by))
+        .child(fact("Created", created_at))
+        .child(fact("Updated by", updated_by))
+        .child(fact("Updated", updated_at))
+        .child(fact("Affects", row.affects.clone()));
+    let text = [
         detail_field("Problem", problem_statement),
         detail_field("Decisions", decisions_taken),
         detail_field("Alternatives", alternate_decisions),
         detail_field("Consequences", consequences),
-        detail_field("Rules", rules.join("; ")),
-        detail_field("Concepts", concepts.join(", ")),
     ];
-    let empty = fields.iter().all(Option::is_none);
+    let empty = text.iter().all(Option::is_none) && rules.is_empty() && concepts.is_empty();
     div()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_4()
         .px_5()
         .pb_5()
         .pt_4()
         .border_t_1()
         .border_color(theme::border())
-        .children(fields.into_iter().flatten())
+        .child(facts)
+        .children(text.into_iter().flatten())
+        .when(!rules.is_empty(), |column| {
+            column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::muted())
+                            .child("Rules"),
+                    )
+                    .children(rules.into_iter().map(|rule| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_sm()
+                            .child(div().flex_none().text_color(theme::accent()).child("•"))
+                            .child(div().flex_1().min_w_0().child(rule))
+                    })),
+            )
+        })
+        .when(!concepts.is_empty(), |column| {
+            column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::muted())
+                            .child("Concepts"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .children(concepts.into_iter().map(|concept| chip(concept).flex_none())),
+                    ),
+            )
+        })
         .when(empty, |column| {
             column.child(
                 div()
@@ -1126,7 +1261,7 @@ fn diff_block(diff: &FieldDiff) -> impl IntoElement {
 /// The yellow notice at the top of the middle pane, above the repository name, while
 /// Guardrails are missing or out of date. It sits inside the pane's padding so it lines up
 /// with everything under it.
-fn guardrails_banner(warning: &'static str) -> impl IntoElement {
+fn guardrails_banner(warning: &'static str, action: impl IntoElement) -> impl IntoElement {
     // The labels start with "! "; the icon circle stands in for it.
     let text = warning.strip_prefix("! ").unwrap_or(warning);
     div()
@@ -1134,10 +1269,12 @@ fn guardrails_banner(warning: &'static str) -> impl IntoElement {
         .w_full()
         .flex_none()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_3()
-        .px_4()
-        .py_2p5()
+        .pl_4()
+        .pr_2()
+        .py_2()
         .rounded_xl()
         .bg(theme::warning_bg())
         .border_1()
@@ -1159,10 +1296,45 @@ fn guardrails_banner(warning: &'static str) -> impl IntoElement {
                 .font_weight(FontWeight::BOLD)
                 .child("!"),
         )
-        .child(div().flex_1().min_w_0().child(text))
+        .child(div().flex_1().min_w(px(200.0)).child(text))
+        .child(action)
 }
 
-/// The Guardrails line under the repository name: the pill that adds or removes them.
+/// The button that adds or removes Guardrails. `on_notice` styles it for the yellow notice.
+fn guardrails_action(
+    label: &'static str,
+    on_notice: bool,
+    on_guardrails: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id("guardrails-action")
+        .debug_selector(|| "guardrails-action".to_owned())
+        .flex_none()
+        .px_3()
+        .py_1p5()
+        .rounded_lg()
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .when(on_notice, |button| {
+            button
+                .bg(theme::warning_text())
+                .text_color(theme::warning_bg())
+                .hover(|hover| hover.opacity(0.88))
+        })
+        .when(!on_notice, |button| {
+            button
+                .border_1()
+                .border_color(theme::border())
+                .text_color(theme::text())
+                .hover(|hover| hover.bg(theme::surface_hover()))
+        })
+        .child(label)
+        .on_click(on_guardrails)
+}
+
+/// The Guardrails line under the repository name, once they are added: Remove Guardrails.
 fn guardrails_line(
     model: GuardrailsModel,
     on_guardrails: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1173,23 +1345,7 @@ fn guardrails_line(
         .flex()
         .items_center()
         .gap_2()
-        .child(
-            div()
-                .id("guardrails-action")
-                .debug_selector(|| "guardrails-action".to_owned())
-                .flex_none()
-                .px_3()
-                .py_1()
-                .rounded_full()
-                .border_1()
-                .border_color(theme::border())
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .hover(|hover| hover.bg(theme::surface_hover()))
-                .child(model.action_label)
-                .on_click(on_guardrails),
-        )
+        .child(guardrails_action(model.action_label, false, on_guardrails))
 }
 
 // ADR: Sam-ADR-014
@@ -1203,10 +1359,11 @@ fn middle_pane(
     on_resolve: ResolveHandler,
     list: ListState,
     handlers: ListHandlers,
+    search: Option<AnyElement>,
 ) -> impl IntoElement {
     let outer = div()
         .flex_1()
-        .min_w_0()
+        .min_w(px(MIDDLE_PANE_MIN_WIDTH))
         .h_full()
         .flex()
         .flex_col()
@@ -1242,10 +1399,41 @@ fn middle_pane(
         }
         MiddleContent::Repository(detail) => detail,
     };
+    let project = detail.project.clone();
+    let tab_rows: Vec<AdrRowModel> = detail
+        .adr_rows
+        .iter()
+        .filter(|row| list.tab.shows(row.status))
+        .cloned()
+        .collect();
+    let shown_rows: Vec<AdrRowModel> = tab_rows
+        .iter()
+        .filter(|row| row_matches(row, &project, &list.query))
+        .cloned()
+        .collect();
+    let no_match = !list.query.trim().is_empty() && !tab_rows.is_empty() && shown_rows.is_empty();
 
-    let warning = detail.guardrails.warning;
+    // While Guardrails need attention their button sits at the right of the yellow notice;
+    // once they are added, Remove Guardrails stays under the repository name.
+    let (banner, guardrails_row): (Option<AnyElement>, Option<AnyElement>) =
+        match detail.guardrails.warning {
+            Some(warning) => (
+                Some(
+                    guardrails_banner(
+                        warning,
+                        guardrails_action(detail.guardrails.action_label, true, on_guardrails),
+                    )
+                    .into_any_element(),
+                ),
+                None,
+            ),
+            None => (
+                None,
+                Some(guardrails_line(detail.guardrails, on_guardrails).into_any_element()),
+            ),
+        };
     let pane = pane
-        .when_some(warning, |pane, warning| pane.child(guardrails_banner(warning)))
+        .children(banner)
         .child(
         div()
             .flex()
@@ -1283,10 +1471,11 @@ fn middle_pane(
                                     .child(detail.adr_count_label),
                             ),
                     )
-                    .child(guardrails_line(detail.guardrails, on_guardrails)),
+                    .children(guardrails_row),
             )
             .child(actions(model.import_label, on_import, refresh)),
     )
+    .children(search)
     .child(
         div()
             .flex()
@@ -1326,18 +1515,28 @@ fn middle_pane(
                     .filter(|_| list.tab == ListTab::Conflicts)
                     .map(|card| conflict_card(*card, on_resolve.clone())),
             )
+            .when(no_match, |column| {
+                column.child(
+                    div()
+                        .debug_selector(|| "no-search-results".to_owned())
+                        .py_6()
+                        .flex()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(theme::muted())
+                        .child(format!("No ADRs match \u{201c}{}\u{201d}", list.query.trim())),
+                )
+            })
             .children(
-                detail
-                    .adr_rows
+                shown_rows
                     .into_iter()
-                    .filter(|row| list.tab.shows(row.status))
                     .map(|row| {
                         let on_accept = row
                             .rule_checks_label
                             .is_some()
                             .then(|| on_accept_checks(row.adr_id.clone()));
                         let expanded = list.expanded.as_deref() == Some(row.adr_id.as_str());
-                        adr_list_row(row, on_accept, expanded, handlers.on_toggle.clone())
+                        adr_list_row(row, on_accept, expanded, handlers.on_toggle.clone(), &project)
                     }),
             )
             .when(list.tab == ListTab::All, |column| {
@@ -1374,6 +1573,9 @@ fn middle_pane(
 ///     conflicts: The open conflicts of the Selected repository's Project.
 ///     resolving: Ids of the conflicts being resolved right now.
 ///     on_resolve: Runs with the conflict id and the User's choice.
+///     search: The search box, drawn above the tabs while a repository is selected.
+///     on_mcp_info: Opens the MCP server inspector; `None` hides the row that opens it.
+///     mcp: The MCP server inspector, drawn in place of the ADR list while it is open.
 // ADR: Sam-ADR-014
 #[allow(clippy::too_many_arguments)]
 pub fn view(
@@ -1395,6 +1597,9 @@ pub fn view(
     on_resolve: ResolveHandler,
     list: ListState,
     handlers: ListHandlers,
+    search: Option<AnyElement>,
+    on_mcp_info: Option<ClickHandler>,
+    mcp: Option<AnyElement>,
 ) -> impl IntoElement {
     let MainWindowModel {
         left,
@@ -1402,13 +1607,15 @@ pub fn view(
         show_chat,
     } = main_window_model(profile, repositories, selected, home, conflicts, resolving);
     let refresh = (!repositories.is_empty()).then_some((syncing, on_refresh));
+    let mcp_open = mcp.is_some();
     div()
         .size_full()
         .flex()
         .bg(theme::bg())
         .text_color(theme::text())
-        .child(left_panel(left, selected, on_select, on_sign_out))
-        .child(middle_pane(
+        .child(left_panel(left, selected, on_select, on_sign_out, on_mcp_info, mcp.is_some()))
+        .when_some(mcp, |window, mcp| window.child(mcp))
+        .when(!mcp_open, |window| window.child(middle_pane(
             middle,
             on_import,
             refresh,
@@ -1418,7 +1625,8 @@ pub fn view(
             on_resolve,
             list,
             handlers,
-        ))
+            search,
+        )))
         .children(chat.filter(|_| show_chat))
 }
 
@@ -1531,7 +1739,7 @@ mod tests {
     }
 
     #[test]
-    fn status_counts_should_group_pending_with_proposed_and_count_superseded_only_in_all() {
+    fn status_counts_should_group_pending_with_proposed_and_count_superseded_on_its_own() {
         let counts = status_counts(&[
             adr("A-1", "accepted", &[]),
             adr("A-2", "proposed", &[]),
@@ -1547,8 +1755,36 @@ mod tests {
                 accepted: 2,
                 proposed: 2,
                 rejected: 1,
+                superseded: 1,
             }
         );
+    }
+
+    #[test]
+    fn search_should_match_a_record_on_any_field() {
+        let mut summary = adr("APP-ADR-007", "superseded", &["billing/tax/"]);
+        summary.detail.spec = "APP-SPEC-002".to_owned();
+        summary.detail.created_by = "a1b2c3".to_owned();
+        summary.detail.consequences = "Rounding moves to each line".to_owned();
+        summary.detail.concepts = vec!["Banker's rounding".to_owned()];
+        summary.detail.superseded_by = "APP-ADR-009".to_owned();
+        let row = adr_row(&summary);
+        for query in [
+            "",
+            "adr-007",
+            "Title of",
+            "superseded",
+            "billing/tax",
+            "github.com/team/app",
+            "app-spec-002",
+            "a1b2c3",
+            "each LINE",
+            "banker",
+            "adr-009",
+        ] {
+            assert!(row_matches(&row, "github.com/team/app", query), "{query} should match");
+        }
+        assert!(!row_matches(&row, "github.com/team/app", "cents"));
     }
 
     #[test]
@@ -1682,6 +1918,7 @@ mod tests {
                 ("Accepted 1", false),
                 ("Proposed 1", false),
                 ("Rejected 0", false),
+                ("Superseded 1", false),
             ]
         );
         assert_eq!(
@@ -1806,6 +2043,9 @@ mod tests {
                 Rc::new(move |id, choice, _| resolved.borrow_mut().push((id, choice))),
                 ListState::default(),
                 ListHandlers::noop(),
+                None,
+                None,
+                None,
             )
         }
     }
