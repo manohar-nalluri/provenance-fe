@@ -48,15 +48,20 @@ pub fn success_text() -> Rgba {
 pub fn warning_text() -> Rgba {
     rgb(0x7A5A06)
 }
-/// The full-width Guardrails banner at the top of the middle pane: a strong yellow.
-pub fn alert_bg() -> Rgba {
-    rgb(0xFACC15)
-}
-pub fn alert_text() -> Rgba {
-    rgb(0x422006)
-}
 pub fn danger_text() -> Rgba {
     rgb(0x9A3420)
+}
+/// The track behind the segmented tabs.
+pub fn track() -> Rgba {
+    rgb(0xF1ECE7)
+}
+/// A soft border on red-tinted surfaces (the conflict card).
+pub fn danger_border() -> Rgba {
+    rgb(0xF2C6BA)
+}
+/// A soft border on yellow-tinted surfaces (the Guardrails notice).
+pub fn warning_border() -> Rgba {
+    rgb(0xEED9A0)
 }
 pub fn pill() -> Rgba {
     rgb(0x1A1A1A)

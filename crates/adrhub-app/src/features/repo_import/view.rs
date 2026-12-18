@@ -540,20 +540,7 @@ fn brand_header() -> impl IntoElement {
         .flex()
         .items_center()
         .gap_3()
-        .child(
-            div()
-                .size(px(BRAND_MARK_SIZE))
-                .flex_none()
-                .rounded_lg()
-                .bg(theme::accent())
-                .flex()
-                .justify_center()
-                .items_center()
-                .text_lg()
-                .font_weight(FontWeight::EXTRA_BOLD)
-                .text_color(theme::pill_text())
-                .child("P"),
-        )
+        .child(crate::assets::brand_mark(BRAND_MARK_SIZE))
         .child(
             div()
                 .flex()

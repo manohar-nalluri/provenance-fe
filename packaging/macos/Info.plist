@@ -11,6 +11,8 @@
 	<string>io.foxsense.provenance.dev</string>
 	<key>CFBundleExecutable</key>
 	<string>provenance-fe</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>

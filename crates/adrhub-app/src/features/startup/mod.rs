@@ -61,6 +61,7 @@ impl Render for StartupView {
             .gap_6()
             .bg(theme::bg())
             .text_color(theme::text())
+            .child(crate::assets::brand_mark(120.0))
             .child(
                 div()
                     .text_2xl()

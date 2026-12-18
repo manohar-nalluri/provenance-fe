@@ -20,6 +20,11 @@ if [ "$(basename "$binary")" = "provenance-fe" ]; then
   bundle="$(dirname "$binary")/Provenance.app"
   mkdir -p "$bundle/Contents/MacOS"
   cp "$info_plist" "$bundle/Contents/Info.plist"
+  app_icon="$(dirname "$info_plist")/AppIcon.icns"
+  if [ -f "$app_icon" ]; then
+    mkdir -p "$bundle/Contents/Resources"
+    cp "$app_icon" "$bundle/Contents/Resources/AppIcon.icns"
+  fi
   # Replace, never overwrite in place: a running copy would crash.
   rm -f "$bundle/Contents/MacOS/provenance-fe"
   cp "$binary" "$bundle/Contents/MacOS/provenance-fe"

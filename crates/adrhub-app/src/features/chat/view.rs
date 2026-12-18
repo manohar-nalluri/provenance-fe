@@ -21,7 +21,7 @@ use super::{
     input::{CaretText, InputCapture},
 };
 use crate::{
-    assets::{SEND_ICON, STOP_ICON},
+    assets::{SEND_ICON, STOP_ICON, brand_mark},
     theme,
 };
 
@@ -103,11 +103,17 @@ fn button(id: impl Into<SharedString>, label: &'static str, primary: bool) -> gp
 fn bubble(text: String, from_user: bool) -> impl IntoElement {
     div()
         .max_w_full()
-        .px_3()
-        .py_2()
-        .rounded_xl()
+        .px_4()
+        .py_2p5()
+        .rounded_2xl()
         .text_sm()
-        .when(from_user, |b| b.self_end().bg(theme::pill()).text_color(theme::pill_text()))
+        .line_height(px(20.0))
+        .when(from_user, |b| {
+            b.self_end()
+                .bg(theme::pill())
+                .text_color(theme::pill_text())
+                .font_weight(FontWeight::MEDIUM)
+        })
         .when(!from_user, |b| b.self_start().bg(theme::bg()).text_color(theme::text()))
         .child(text)
 }
@@ -132,11 +138,44 @@ impl Render for ChatPane {
         let selected = self.selection.is_some();
 
         let header = div()
+            .flex_none()
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
-            .child(div().font_weight(FontWeight::BOLD).truncate().child(self.title()))
+            .gap_3()
+            .px_5()
+            .pt_6()
+            .pb_4()
+            .border_b_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(brand_mark(28.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .truncate()
+                                    .child(self.title()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    .truncate()
+                                    .child("Answers from this repository's decisions"),
+                            ),
+                    ),
+            )
             .when(selected && !transcript.is_empty(), |h| {
                 h.child(
                     button("new-chat", NEW_CHAT_LABEL, false)
@@ -176,22 +215,36 @@ impl Render for ChatPane {
             .children(lines);
 
         let suggestions = (selected && transcript.is_empty() && self.availability == Availability::Ready).then(|| {
-            div().flex().flex_col().gap_2().children(SUGGESTIONS.iter().enumerate().map(|(i, text)| {
-                div()
-                    .id(("chat-suggestion", i))
-                    .debug_selector(move || format!("chat-suggestion-{i}"))
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(theme::border())
-                    .text_xs()
-                    .text_color(theme::muted())
-                    .cursor_pointer()
-                    .hover(|h| h.bg(theme::surface_hover()))
-                    .child(*text)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.send(text, cx)))
-            }))
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::muted())
+                        .child("SUGGESTED"),
+                )
+                .children(SUGGESTIONS.iter().enumerate().map(|(i, text)| {
+                    div()
+                        .id(("chat-suggestion", i))
+                        .debug_selector(move || format!("chat-suggestion-{i}"))
+                        .px_4()
+                        .py_2()
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(theme::surface())
+                        .text_sm()
+                        .text_color(theme::text())
+                        .cursor_pointer()
+                        .hover(|h| h.bg(theme::surface_hover()).border_color(theme::accent()))
+                        .child(*text)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.send(text, cx)))
+                }))
         });
 
         let footer = match (&self.availability, selected) {
@@ -219,24 +272,33 @@ impl Render for ChatPane {
             .h_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
             .bg(theme::surface())
             .border_l_1()
             .border_color(theme::border())
             .child(header)
-            .child(body)
-            .children(suggestions)
-            .child(footer)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .px_5()
+                    .pt_4()
+                    .pb_5()
+                    .child(body)
+                    .children(suggestions)
+                    .child(footer),
+            )
     }
 }
 
 fn disabled_input(placeholder: &'static str) -> gpui::Div {
     div()
         .min_w_0()
-        .px_3()
-        .py_2()
-        .rounded_xl()
+        .px_4()
+        .py_3()
+        .rounded_2xl()
         .border_1()
         .border_color(theme::border())
         .bg(theme::bg())
@@ -274,13 +336,14 @@ impl ChatPane {
             .flex()
             .flex_col()
             .gap_1()
-            .px_3()
-            .pt_2()
-            .pb_2()
-            .rounded_xl()
+            .px_4()
+            .pt_3()
+            .pb_3()
+            .rounded_2xl()
             .border_1()
             .border_color(if shown { theme::accent() } else { theme::border() })
-            .bg(theme::bg())
+            .bg(theme::surface())
+            .shadow_sm()
             .cursor_text()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))

@@ -14,7 +14,7 @@ mod profile;
 
 pub use avatar::{cache_path, download as download_avatar, fetch_over_network};
 pub use conflicts_view::{
-    ConflictCardModel, ConflictRowModel, conflict_row, conflicts_tab_label,
+    ConflictCardModel, ConflictRowModel, FieldDiff, conflict_row, conflicts_tab_label,
 };
 pub use profile::Profile;
 
@@ -26,10 +26,10 @@ use std::{
 
 use adrhub_git::redact_credentials;
 use adrhub_mcp::Choice;
-use adrhub_sync_client::AdrSummary;
+use adrhub_sync_client::{AdrDetail, AdrSummary};
 use gpui::{
     AnyElement, App, ClickEvent, FontWeight, IntoElement, Rgba, SharedString, Window, div,
-    prelude::*, px,
+    prelude::*, px, rgb,
 };
 
 use crate::{features::saved_repositories::SavedRepository, theme};
@@ -118,6 +118,52 @@ pub struct LeftPanelModel {
 pub struct TabModel {
     pub label: String,
     pub active: bool,
+    pub tab: ListTab,
+}
+
+/// Which records the Selected repository's list shows.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ListTab {
+    #[default]
+    All,
+    Conflicts,
+    Accepted,
+    Proposed,
+    Rejected,
+}
+
+impl ListTab {
+    /// Whether a record with `status` is listed under this tab.
+    fn shows(self, status: AdrStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Conflicts => false,
+            Self::Accepted => status == AdrStatus::Accepted,
+            Self::Proposed => status == AdrStatus::Proposed,
+            Self::Rejected => status == AdrStatus::Rejected,
+        }
+    }
+}
+
+/// The list's tab and the record opened in it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ListState {
+    pub tab: ListTab,
+    /// ADR ID of the record whose details are open.
+    pub expanded: Option<String>,
+}
+
+/// What clicking a tab or a record does.
+#[derive(Clone)]
+pub struct ListHandlers {
+    pub on_tab: Rc<dyn Fn(ListTab, &mut App)>,
+    pub on_toggle: Rc<dyn Fn(String, &mut App)>,
+}
+
+impl ListHandlers {
+    pub fn noop() -> Self {
+        Self { on_tab: Rc::new(|_, _| {}), on_toggle: Rc::new(|_, _| {}) }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +176,8 @@ pub struct AdrRowModel {
     pub status: AdrStatus,
     /// "N Rule Checks to review", while some wait for the User to accept them.
     pub rule_checks_label: Option<String>,
+    /// Shown when the User opens the record.
+    pub detail: AdrDetail,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,13 +384,13 @@ fn adr_count_label(count: usize) -> String {
 // ADR: Sam-ADR-010
 // ADR: Sam-ADR-014
 fn tabs(counts: StatusCounts, conflict_count: usize) -> Vec<TabModel> {
-    let tab = |label: String, active: bool| TabModel { label, active };
+    let tab = |label: String, tab: ListTab| TabModel { label, active: tab == ListTab::All, tab };
     vec![
-        tab(format!("All {}", counts.all), true),
-        tab(conflicts_tab_label(conflict_count), false),
-        tab(format!("Accepted {}", counts.accepted), false),
-        tab(format!("Proposed {}", counts.proposed), false),
-        tab(format!("Rejected {}", counts.rejected), false),
+        tab(format!("All {}", counts.all), ListTab::All),
+        tab(conflicts_tab_label(conflict_count), ListTab::Conflicts),
+        tab(format!("Accepted {}", counts.accepted), ListTab::Accepted),
+        tab(format!("Proposed {}", counts.proposed), ListTab::Proposed),
+        tab(format!("Rejected {}", counts.rejected), ListTab::Rejected),
     ]
 }
 
@@ -367,6 +415,7 @@ fn adr_row(adr: &AdrSummary) -> AdrRowModel {
         status_label,
         status,
         rule_checks_label,
+        detail: adr.detail.clone(),
     }
 }
 
@@ -449,25 +498,25 @@ fn brand_header(product_name: &'static str) -> impl IntoElement {
         .flex()
         .items_center()
         .gap_3()
+        .px_1()
+        .child(crate::assets::brand_mark(BRAND_MARK_SIZE))
         .child(
             div()
-                .size(px(BRAND_MARK_SIZE))
-                .flex_none()
-                .rounded_xl()
-                .bg(theme::accent())
                 .flex()
-                .justify_center()
-                .items_center()
-                .text_xl()
-                .font_weight(FontWeight::EXTRA_BOLD)
-                .text_color(theme::pill_text())
-                .child("P"),
-        )
-        .child(
-            div()
-                .text_lg()
-                .font_weight(FontWeight::BOLD)
-                .child(product_name),
+                .flex_col()
+                .child(
+                    div()
+                        .text_lg()
+                        .line_height(px(22.0))
+                        .font_weight(FontWeight::BOLD)
+                        .child(product_name),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child("Architecture decisions"),
+                ),
         )
 }
 
@@ -559,30 +608,23 @@ fn left_panel(
         .flex()
         .flex_col()
         .gap_4()
-        .p_4()
-        .bg(theme::surface())
-        .border_r_1()
-        .border_color(theme::border())
+        .px_4()
+        .pt_5()
+        .pb_4()
+        .bg(theme::bg())
         .child(brand_header(model.product_name))
         .child(
             div()
+                .mt_2()
                 .flex()
                 .items_center()
                 .justify_between()
-                .px_1()
+                .px_2()
                 .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::BOLD)
                 .text_color(theme::muted())
                 .child(model.repositories_label)
-                .child(
-                    div()
-                        .px_2()
-                        .rounded_full()
-                        .bg(theme::bg())
-                        .border_1()
-                        .border_color(theme::border())
-                        .child(model.repository_count),
-                ),
+                .child(model.repository_count),
         )
         .child(
             div()
@@ -616,13 +658,14 @@ fn import_pill(
         .flex_none()
         .px_4()
         .py_2()
-        .rounded_full()
+        .rounded_lg()
         .bg(theme::pill())
         .text_color(theme::pill_text())
         .text_sm()
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::BOLD)
         .whitespace_nowrap()
         .cursor_pointer()
+        .hover(|hover| hover.opacity(0.88))
         .child(label)
         .on_click(on_import)
 }
@@ -638,13 +681,20 @@ fn refresh_pill(
         .flex_none()
         .px_4()
         .py_2()
-        .rounded_full()
-        .bg(theme::bg())
-        .text_color(theme::muted())
+        .rounded_lg()
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::surface())
+        .text_color(theme::text())
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
-        .when(!syncing, |pill| pill.cursor_pointer().on_click(on_refresh))
+        .when(syncing, |pill| pill.text_color(theme::muted()))
+        .when(!syncing, |pill| {
+            pill.cursor_pointer()
+                .hover(|hover| hover.bg(theme::surface_hover()))
+                .on_click(on_refresh)
+        })
         .child(if syncing {
             SYNCING_LABEL
         } else {
@@ -673,26 +723,38 @@ fn chip(text: String) -> gpui::Div {
         .px_2()
         .py_0p5()
         .rounded_md()
-        .bg(theme::bg())
-        .border_1()
-        .border_color(theme::border())
+        .bg(theme::track())
         .text_xs()
-        .text_color(theme::muted())
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text())
         .truncate()
         .child(text)
 }
 
-fn tab_pill(tab: TabModel) -> impl IntoElement {
+fn tab_pill(tab: TabModel, on_tab: Rc<dyn Fn(ListTab, &mut App)>) -> impl IntoElement {
+    let which = tab.tab;
     div()
-        .px_3()
-        .py_1()
-        .rounded_full()
+        .id(SharedString::from(format!("tab-{which:?}")))
+        .debug_selector(move || format!("tab-{which:?}"))
+        .cursor_pointer()
+        .on_click(move |_, _, cx| on_tab(which, cx))
+        .px_4()
+        .py_1p5()
+        .rounded_lg()
         .text_sm()
+        .whitespace_nowrap()
         .when(tab.active, |pill| {
-            pill.bg(theme::pill()).text_color(theme::pill_text())
+            pill.bg(theme::surface())
+                .text_color(theme::text())
+                .font_weight(FontWeight::BOLD)
+                .shadow_sm()
         })
-        .when(!tab.active, |pill| {
-            pill.bg(theme::bg()).text_color(theme::muted())
+        .when(!tab.active && which == ListTab::Conflicts, |pill| {
+            pill.text_color(theme::accent()).font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!tab.active && which != ListTab::Conflicts, |pill| {
+            pill.text_color(theme::muted())
+                .hover(|hover| hover.text_color(theme::text()))
         })
         .child(tab.label)
 }
@@ -700,7 +762,91 @@ fn tab_pill(tab: TabModel) -> impl IntoElement {
 pub const ACCEPT_RULE_CHECKS_LABEL: &str = "Accept";
 
 /// One Decision Record in the list; `on_accept` accepts its Rule Checks waiting for review.
-fn adr_list_row(row: AdrRowModel, on_accept: Option<ClickHandler>) -> impl IntoElement {
+fn adr_list_row(
+    row: AdrRowModel,
+    on_accept: Option<ClickHandler>,
+    expanded: bool,
+    on_toggle: Rc<dyn Fn(String, &mut App)>,
+) -> impl IntoElement {
+    let detail = row.detail.clone();
+    let toggle_id = row.adr_id.clone();
+    let selector = format!("adr-row-{toggle_id}");
+    let header = adr_row_header(row, on_accept);
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector)
+        .flex()
+        .flex_col()
+        .flex_none()
+        .rounded_xl()
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::surface())
+        .cursor_pointer()
+        .hover(|hover| hover.border_color(rgb(0xD9CFC6)))
+        .when(expanded, |row| row.shadow_sm())
+        .on_click(move |_, _, cx| on_toggle(toggle_id.clone(), cx))
+        .child(header)
+        .when(expanded, |row| row.child(adr_detail(detail)))
+}
+
+/// A labelled paragraph of an opened record; empty values are skipped.
+fn detail_field(label: &'static str, value: String) -> Option<gpui::Div> {
+    (!value.trim().is_empty()).then(|| {
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::muted())
+                    .child(label),
+            )
+            .child(div().text_sm().child(value))
+    })
+}
+
+fn adr_detail(detail: AdrDetail) -> impl IntoElement {
+    let AdrDetail {
+        problem_statement,
+        decisions_taken,
+        alternate_decisions,
+        consequences,
+        concepts,
+        rules,
+    } = detail;
+    let fields = [
+        detail_field("Problem", problem_statement),
+        detail_field("Decisions", decisions_taken),
+        detail_field("Alternatives", alternate_decisions),
+        detail_field("Consequences", consequences),
+        detail_field("Rules", rules.join("; ")),
+        detail_field("Concepts", concepts.join(", ")),
+    ];
+    let empty = fields.iter().all(Option::is_none);
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .px_5()
+        .pb_5()
+        .pt_4()
+        .border_t_1()
+        .border_color(theme::border())
+        .children(fields.into_iter().flatten())
+        .when(empty, |column| {
+            column.child(
+                div()
+                    .text_sm()
+                    .text_color(theme::muted())
+                    .child("No details yet. Refresh to load them."),
+            )
+        })
+}
+
+fn adr_row_header(row: AdrRowModel, on_accept: Option<ClickHandler>) -> impl IntoElement {
     let (status_text, status_fill) = row.status.colors();
     let waiting = row.rule_checks_label.clone().zip(on_accept);
     let adr_id = row.adr_id.clone();
@@ -708,12 +854,8 @@ fn adr_list_row(row: AdrRowModel, on_accept: Option<ClickHandler>) -> impl IntoE
         .flex()
         .items_center()
         .gap_3()
-        .px_4()
-        .py_3()
-        .rounded_xl()
-        .border_1()
-        .border_color(theme::border())
-        .bg(theme::surface())
+        .px_5()
+        .py_4()
         .child(chip(row.adr_id).flex_none())
         .child(
             div()
@@ -721,9 +863,10 @@ fn adr_list_row(row: AdrRowModel, on_accept: Option<ClickHandler>) -> impl IntoE
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap_1()
                 .child(
                     div()
+                        .text_base()
                         .font_weight(FontWeight::BOLD)
                         .truncate()
                         .child(row.title),
@@ -772,13 +915,13 @@ fn adr_list_row(row: AdrRowModel, on_accept: Option<ClickHandler>) -> impl IntoE
         .child(
             div()
                 .flex_none()
-                .px_2()
-                .py_0p5()
+                .px_3()
+                .py_1()
                 .rounded_full()
                 .bg(status_fill)
                 .text_color(status_text)
                 .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::BOLD)
                 .child(row.status_label),
         )
 }
@@ -792,26 +935,39 @@ fn resolve_button(
     selector: String,
     id: (SharedString, usize),
     enabled: bool,
+    primary: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
         .debug_selector(move || selector)
-        .px_3()
-        .py_1()
-        .rounded_full()
+        .px_4()
+        .py_1p5()
+        .rounded_lg()
+        .border_1()
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
-        .when(enabled, |button| {
+        .when(enabled && primary, |button| {
             button
-                .bg(theme::pill())
+                .bg(theme::accent())
+                .border_color(theme::accent())
                 .text_color(theme::pill_text())
-                .cursor_pointer()
-                .on_click(on_click)
+                .hover(|hover| hover.bg(theme::accent_hover()))
         })
+        .when(enabled && !primary, |button| {
+            button
+                .bg(theme::surface())
+                .border_color(theme::border())
+                .text_color(theme::text())
+                .hover(|hover| hover.bg(theme::surface_hover()))
+        })
+        .when(enabled, |button| button.cursor_pointer().on_click(on_click))
         .when(!enabled, |button| {
-            button.bg(theme::bg()).text_color(theme::muted())
+            button
+                .bg(theme::bg())
+                .border_color(theme::border())
+                .text_color(theme::muted())
         })
         .child(label)
 }
@@ -824,26 +980,44 @@ fn conflict_card(model: ConflictCardModel, on_resolve: ResolveHandler) -> impl I
         rows,
         resolving,
     } = model;
-    div()
-        .debug_selector(|| "conflict-card".to_owned())
+    let body = div()
+        .flex_1()
+        .min_w_0()
         .flex()
         .flex_col()
-        .gap_2()
-        .p_4()
-        .rounded_xl()
-        .bg(theme::danger_bg())
-        .border_1()
-        .border_color(theme::danger())
+        .gap_3()
+        .p_5()
         .child(
             div()
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme::danger_text())
-                .child(title),
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .size(px(24.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(theme::accent())
+                        .text_color(theme::pill_text())
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .child("!"),
+                )
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::danger_text())
+                        .child(title),
+                ),
         )
         .children(rows.into_iter().enumerate().map(|(index, row)| {
             let enabled = !resolving.contains(&row.id);
             let agent_line = row.agent_line();
-            let button = |label, prefix: &'static str, choice| {
+            let button = |label, prefix: &'static str, choice, primary| {
                 let on_resolve = on_resolve.clone();
                 let id = row.id.clone();
                 resolve_button(
@@ -851,13 +1025,17 @@ fn conflict_card(model: ConflictCardModel, on_resolve: ResolveHandler) -> impl I
                     format!("conflict-{prefix}-{index}"),
                     (SharedString::from(format!("conflict-{prefix}")), index),
                     enabled,
+                    primary,
                     move |_, _, cx| on_resolve(id.clone(), choice, cx),
                 )
             };
             div()
                 .flex()
-                .items_center()
-                .gap_3()
+                .items_start()
+                .gap_4()
+                .when(index > 0, |row| {
+                    row.pt_3().border_t_1().border_color(theme::danger_border())
+                })
                 .child(
                     div()
                         .flex_1()
@@ -873,8 +1051,9 @@ fn conflict_card(model: ConflictCardModel, on_resolve: ResolveHandler) -> impl I
                             div()
                                 .text_xs()
                                 .text_color(theme::muted())
-                                .child(row.kind_text.clone()),
+                                .child(format!("{} · {}", row.kind_text, row.ids)),
                         )
+                        .children(row.diffs.iter().map(diff_block))
                         .when_some(agent_line, |column, line| {
                             column.child(div().text_xs().text_color(theme::muted()).child(line))
                         }),
@@ -884,30 +1063,103 @@ fn conflict_card(model: ConflictCardModel, on_resolve: ResolveHandler) -> impl I
                         .flex_none()
                         .flex()
                         .gap_2()
-                        .child(button(conflicts_view::THEIRS_LABEL, "theirs", Choice::Theirs))
+                        .child(button(conflicts_view::THEIRS_LABEL, "theirs", Choice::Theirs, true))
                         .child(button(
                             conflicts_view::SUPERSEDED_LABEL,
                             "superseded",
                             Choice::Superseded,
+                            false,
                         )),
                 )
-        }))
+        }));
+    div()
+        .debug_selector(|| "conflict-card".to_owned())
+        .flex_none()
+        .flex()
+        .rounded_xl()
+        .overflow_hidden()
+        .bg(theme::danger_bg())
+        .border_1()
+        .border_color(theme::danger_border())
+        .child(div().w(px(4.0)).flex_none().bg(theme::accent()))
+        .child(body)
 }
 
-/// The yellow banner across the full width of the middle pane, above the repository name,
-/// while Guardrails are missing or out of date.
+/// One field that differs: the hub's value above the local one.
+fn diff_block(diff: &FieldDiff) -> impl IntoElement {
+    let line = |side: &'static str, value: String| {
+        div()
+            .flex()
+            .gap_2()
+            .text_xs()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(44.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::muted())
+                    .child(side),
+            )
+            .child(div().flex_1().min_w_0().child(value))
+    };
+    div()
+        .mt_1()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .bg(theme::surface())
+        .border_1()
+        .border_color(theme::danger_border())
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .child(diff.field),
+        )
+        .child(line("Hub", diff.hub.clone()))
+        .child(line("Local", diff.local.clone()))
+}
+
+/// The yellow notice at the top of the middle pane, above the repository name, while
+/// Guardrails are missing or out of date. It sits inside the pane's padding so it lines up
+/// with everything under it.
 fn guardrails_banner(warning: &'static str) -> impl IntoElement {
+    // The labels start with "! "; the icon circle stands in for it.
+    let text = warning.strip_prefix("! ").unwrap_or(warning);
     div()
         .debug_selector(|| "guardrails-warning".to_owned())
         .w_full()
         .flex_none()
-        .px_6()
-        .py_2()
-        .bg(theme::alert_bg())
-        .text_color(theme::alert_text())
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_2p5()
+        .rounded_xl()
+        .bg(theme::warning_bg())
+        .border_1()
+        .border_color(theme::warning_border())
+        .text_color(theme::warning_text())
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
-        .child(warning)
+        .child(
+            div()
+                .size(px(20.0))
+                .flex_none()
+                .rounded_full()
+                .bg(theme::warning_text())
+                .text_color(theme::warning_bg())
+                .flex()
+                .justify_center()
+                .items_center()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .child("!"),
+        )
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 /// The Guardrails line under the repository name: the pill that adds or removes them.
@@ -949,8 +1201,9 @@ fn middle_pane(
     on_accept_checks: &dyn Fn(String) -> ClickHandler,
     reconciliation: Option<AnyElement>,
     on_resolve: ResolveHandler,
+    list: ListState,
+    handlers: ListHandlers,
 ) -> impl IntoElement {
-    // The outer column has no padding so the Guardrails banner spans the pane edge to edge.
     let outer = div()
         .flex_1()
         .min_w_0()
@@ -965,8 +1218,10 @@ fn middle_pane(
         .min_h_0()
         .flex()
         .flex_col()
-        .gap_4()
-        .p_6();
+        .gap_5()
+        .px_8()
+        .pt_7()
+        .pb_6();
 
     let detail = match model.content {
         MiddleContent::Hint(hint) => {
@@ -989,7 +1244,9 @@ fn middle_pane(
     };
 
     let warning = detail.guardrails.warning;
-    let pane = pane.child(
+    let pane = pane
+        .when_some(warning, |pane, warning| pane.child(guardrails_banner(warning)))
+        .child(
         div()
             .flex()
             .items_start()
@@ -1034,10 +1291,18 @@ fn middle_pane(
         div()
             .flex()
             .flex_wrap()
-            .gap_2()
-            .children(detail.tabs.into_iter().map(tab_pill)),
+            .gap_1()
+            .p_1()
+            .rounded_xl()
+            .bg(theme::track())
+            .children(detail.tabs.into_iter().map(|tab| {
+                let tab = TabModel { active: tab.tab == list.tab, ..tab };
+                tab_pill(tab, handlers.on_tab.clone())
+            })),
     )
-    .children(detail.conflicts_empty_text.map(|text| {
+    .children(detail.conflicts_empty_text.filter(|_| {
+        matches!(list.tab, ListTab::All | ListTab::Conflicts)
+    }).map(|text| {
         div()
             .debug_selector(|| "no-conflicts".to_owned())
             .text_sm()
@@ -1054,26 +1319,39 @@ fn middle_pane(
             .flex_col()
             .gap_2()
             .overflow_y_scroll()
-            .children(detail.adr_rows.into_iter().map(|row| {
-                let on_accept = row
-                    .rule_checks_label
-                    .is_some()
-                    .then(|| on_accept_checks(row.adr_id.clone()));
-                adr_list_row(row, on_accept)
-            }))
-            .children(reconciliation)
             .children(
                 detail
                     .conflict_card
-                    .map(|card| conflict_card(*card, on_resolve)),
-            ),
+                    .clone()
+                    .filter(|_| list.tab == ListTab::Conflicts)
+                    .map(|card| conflict_card(*card, on_resolve.clone())),
+            )
+            .children(
+                detail
+                    .adr_rows
+                    .into_iter()
+                    .filter(|row| list.tab.shows(row.status))
+                    .map(|row| {
+                        let on_accept = row
+                            .rule_checks_label
+                            .is_some()
+                            .then(|| on_accept_checks(row.adr_id.clone()));
+                        let expanded = list.expanded.as_deref() == Some(row.adr_id.as_str());
+                        adr_list_row(row, on_accept, expanded, handlers.on_toggle.clone())
+                    }),
+            )
+            .when(list.tab == ListTab::All, |column| {
+                column
+                    .children(
+                        detail
+                            .conflict_card
+                            .map(|card| conflict_card(*card, on_resolve)),
+                    )
+                    .children(reconciliation)
+            }),
     );
 
-    outer
-        .when_some(warning, |outer, warning| {
-            outer.child(guardrails_banner(warning))
-        })
-        .child(pane)
+    outer.child(pane)
 }
 
 /// The signed-in screen.
@@ -1115,6 +1393,8 @@ pub fn view(
     conflicts: &[ConflictRowModel],
     resolving: &HashSet<String>,
     on_resolve: ResolveHandler,
+    list: ListState,
+    handlers: ListHandlers,
 ) -> impl IntoElement {
     let MainWindowModel {
         left,
@@ -1136,6 +1416,8 @@ pub fn view(
             on_accept_checks,
             reconciliation,
             on_resolve,
+            list,
+            handlers,
         ))
         .children(chat.filter(|_| show_chat))
 }
@@ -1162,6 +1444,7 @@ mod tests {
             status: status.to_owned(),
             affects: affects.iter().map(|path| (*path).to_owned()).collect(),
             pending_rule_checks: 0,
+            detail: Default::default(),
         }
     }
 
@@ -1410,6 +1693,7 @@ mod tests {
                 status_label: "Accepted".to_owned(),
                 status: AdrStatus::Accepted,
                 rule_checks_label: None,
+                detail: Default::default(),
             }
         );
         assert_eq!(pane.adr_rows[1].status_label, "Proposed");
@@ -1520,6 +1804,8 @@ mod tests {
                 &self.conflicts,
                 &self.resolving,
                 Rc::new(move |id, choice, _| resolved.borrow_mut().push((id, choice))),
+                ListState::default(),
+                ListHandlers::noop(),
             )
         }
     }
@@ -1722,6 +2008,8 @@ mod tests {
             local_title: "Local".to_owned(),
             kind_text: "Same ADR, different content".to_owned(),
             agent_reason: reason.map(str::to_owned),
+            ids: String::new(),
+            diffs: Vec::new(),
         }
     }
 
