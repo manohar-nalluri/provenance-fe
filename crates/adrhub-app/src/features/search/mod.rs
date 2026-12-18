@@ -41,11 +41,26 @@ pub struct SearchField {
     focus: FocusHandle,
     /// Text an input method is still composing, as a byte range of the draft.
     marked: Option<Range<usize>>,
+    /// The grey text shown while the box is empty.
+    placeholder: &'static str,
 }
 
 impl SearchField {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        Self { draft: Draft::new(""), focus: cx.focus_handle(), marked: None }
+        Self {
+            draft: Draft::new(""),
+            focus: cx.focus_handle(),
+            marked: None,
+            placeholder: SEARCH_PLACEHOLDER,
+        }
+    }
+
+    /// Changes what the empty box says, as when the list it filters changes.
+    pub fn set_placeholder(&mut self, placeholder: &'static str, cx: &mut Context<Self>) {
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder;
+            cx.notify();
+        }
     }
 
     /// What the User typed, as typed.
@@ -201,8 +216,8 @@ impl Render for SearchField {
         let query = self.draft.text().to_owned();
         let text = if query.is_empty() {
             let muted = HighlightStyle { color: Some(theme::muted().into()), ..HighlightStyle::default() };
-            let placeholder = StyledText::new(SEARCH_PLACEHOLDER)
-                .with_highlights([(0..SEARCH_PLACEHOLDER.len(), muted)]);
+            let placeholder = StyledText::new(self.placeholder)
+                .with_highlights([(0..self.placeholder.len(), muted)]);
             CaretText::new(placeholder, focused.then_some(0), theme::accent())
         } else {
             let caret = focused.then(|| self.draft.caret().min(query.len()));

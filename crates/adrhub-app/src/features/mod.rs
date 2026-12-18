@@ -3,6 +3,7 @@ pub mod chat;
 pub mod conflicts;
 pub mod guardrails;
 pub mod home;
+pub mod knowledge;
 pub mod mcp_server;
 pub mod menu_bar;
 pub mod repo_import;

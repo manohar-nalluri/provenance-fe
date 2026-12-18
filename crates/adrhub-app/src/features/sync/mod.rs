@@ -57,6 +57,9 @@ pub struct CycleReport {
     pub notices: Vec<String>,
     /// `(remote_url, open conflicts now in the Local DB)` for each repository that could be read.
     pub conflicts: Vec<(String, Vec<ConflictRowModel>)>,
+    /// `(remote_url, Specs and Glossary now in the Local DB)` for each repository that could be
+    /// read.
+    pub knowledge: Vec<(String, crate::features::knowledge::Knowledge)>,
 }
 
 pub trait Hub: Send + Sync {
@@ -115,6 +118,10 @@ pub trait Store: Send + Sync {
     fn pending_ids(&self, identifier: &str) -> Result<Vec<String>, String>;
     fn accept(&self, identifier: &str, adr_id: &str) -> Result<(), String>;
     fn briefs(&self, identifier: &str) -> Result<Vec<AdrBrief>, String>;
+    /// The Project's Specs and Glossary, for the Main window's read-only lists.
+    fn knowledge(&self, _identifier: &str) -> Result<crate::features::knowledge::Knowledge, String> {
+        Ok(Default::default())
+    }
 }
 
 pub trait RepoGit: Send + Sync {
@@ -610,6 +617,9 @@ fn run_cycle_within(
                 .collect();
             report.summaries.push((repository.remote_url.clone(), adrs));
         }
+        if let Ok(knowledge) = store.knowledge(&repository.identifier) {
+            report.knowledge.push((repository.remote_url.clone(), knowledge));
+        }
         if let Ok(rows) = open_conflict_rows(store, &repository.identifier) {
             report.conflicts.push((repository.remote_url.clone(), rows));
         }
@@ -890,6 +900,20 @@ impl Store for LocalDbStore {
         self.runtime
             .block_on(self.db.adr_briefs(identifier))
             .map_err(|e| e.to_string())
+    }
+    fn knowledge(&self, identifier: &str) -> Result<crate::features::knowledge::Knowledge, String> {
+        let specs = self
+            .runtime
+            .block_on(self.db.spec_briefs(identifier))
+            .map_err(|e| e.to_string())?;
+        let glossary = self
+            .runtime
+            .block_on(self.db.concept_briefs(identifier))
+            .map_err(|e| e.to_string())?;
+        Ok(crate::features::knowledge::Knowledge {
+            specs: specs.into_iter().map(Into::into).collect(),
+            glossary: glossary.into_iter().map(Into::into).collect(),
+        })
     }
 }
 

@@ -1360,6 +1360,7 @@ fn middle_pane(
     list: ListState,
     handlers: ListHandlers,
     search: Option<AnyElement>,
+    knowledge: Option<AnyElement>,
 ) -> impl IntoElement {
     let outer = div()
         .flex_1()
@@ -1475,7 +1476,12 @@ fn middle_pane(
             )
             .child(actions(model.import_label, on_import, refresh)),
     )
-    .children(search)
+    .children(search);
+    // Specs and Glossary take the place of the tabs and the record list.
+    if let Some(knowledge) = knowledge {
+        return outer.child(pane.child(knowledge));
+    }
+    let pane = pane
     .child(
         div()
             .flex()
@@ -1576,6 +1582,7 @@ fn middle_pane(
 ///     search: The search box, drawn above the tabs while a repository is selected.
 ///     on_mcp_info: Opens the MCP server inspector; `None` hides the row that opens it.
 ///     mcp: The MCP server inspector, drawn in place of the ADR list while it is open.
+///     knowledge: The Specs or Glossary list, drawn in place of the tabs and the ADR list.
 // ADR: Sam-ADR-014
 #[allow(clippy::too_many_arguments)]
 pub fn view(
@@ -1600,6 +1607,7 @@ pub fn view(
     search: Option<AnyElement>,
     on_mcp_info: Option<ClickHandler>,
     mcp: Option<AnyElement>,
+    knowledge: Option<AnyElement>,
 ) -> impl IntoElement {
     let MainWindowModel {
         left,
@@ -1626,6 +1634,7 @@ pub fn view(
             list,
             handlers,
             search,
+            knowledge,
         )))
         .children(chat.filter(|_| show_chat))
 }
@@ -2043,6 +2052,7 @@ mod tests {
                 Rc::new(move |id, choice, _| resolved.borrow_mut().push((id, choice))),
                 ListState::default(),
                 ListHandlers::noop(),
+                None,
                 None,
                 None,
                 None,

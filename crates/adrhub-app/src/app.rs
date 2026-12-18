@@ -38,7 +38,7 @@ use crate::{
             view::{DialogEvent, GuardrailsDialog},
         },
         home,
-        mcp_server,
+        knowledge, mcp_server,
         search::SearchField,
         menu_bar::{self, login_item},
         repo_import::{
@@ -155,6 +155,10 @@ struct Root {
     search: Option<Entity<SearchField>>,
     /// The read-only MCP server inspector, while it replaces the ADR list.
     mcp: Option<mcp_server::Inspector>,
+    /// Each repository's Specs and Glossary, as the last Sync left them.
+    knowledge: knowledge::KnowledgeByRepository,
+    /// Which list the search box filters, and the dropdown that picks it.
+    browser: knowledge::Browser,
 }
 
 fn home_folder() -> Option<PathBuf> {
@@ -356,6 +360,8 @@ impl Root {
             list: home::ListState::default(),
             search: None,
             mcp: None,
+            knowledge: HashMap::new(),
+            browser: knowledge::Browser::default(),
         }
     }
 
@@ -586,6 +592,9 @@ impl Root {
             if changed {
                 self.save_saved();
             }
+            for (remote_url, items) in report.knowledge {
+                self.knowledge.insert(remote_url, items);
+            }
             for (remote_url, rows) in report.conflicts {
                 self.conflicts.insert(remote_url, rows);
             }
@@ -731,6 +740,8 @@ impl Root {
             *selected = Some(path.clone());
             self.list = home::ListState::default();
             self.mcp = None;
+            self.browser.expanded = None;
+            self.browser.menu_open = false;
             if let Some(search) = &self.search {
                 search.update(cx, |search, cx| search.clear(cx));
             }
@@ -1201,6 +1212,53 @@ impl Render for Root {
                 let on_resolve: home::ResolveHandler = Rc::new(move |id, choice, cx| {
                     root.update(cx, |this, cx| this.resolve_conflict(id, choice, cx))
                 });
+                let query = self
+                    .search
+                    .as_ref()
+                    .map(|search| search.read(cx).query().to_owned())
+                    .unwrap_or_default();
+                let browser_root = cx.entity();
+                let on_browse: knowledge::EventHandler = Rc::new(move |event, cx| {
+                    browser_root.update(cx, |this, cx| {
+                        match event {
+                            knowledge::Event::Menu => this.browser.toggle_menu(),
+                            knowledge::Event::Toggle(id) => this.browser.toggle(id),
+                            knowledge::Event::Choose(kind) => {
+                                this.browser.choose(kind);
+                                if let Some(search) = &this.search {
+                                    search.update(cx, |search, cx| {
+                                        search.set_placeholder(kind.placeholder(), cx)
+                                    });
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })
+                });
+                let selected_knowledge = selected
+                    .as_deref()
+                    .and_then(|path| self.saved.iter().find(|repository| repository.path == path))
+                    .and_then(|repository| self.knowledge.get(&repository.remote_url))
+                    .cloned()
+                    .unwrap_or_default();
+                let knowledge_list = (self.browser.kind != knowledge::Kind::Adrs).then(|| {
+                    knowledge::list(
+                        self.browser.kind,
+                        &selected_knowledge,
+                        &query,
+                        self.browser.expanded.as_deref(),
+                        on_browse.clone(),
+                    )
+                });
+                let search_row = self.search.clone().map(|search| {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(knowledge::picker(&self.browser, on_browse.clone()))
+                        .child(div().flex_1().min_w_0().child(search))
+                        .into_any_element()
+                });
                 let inspector = self.mcp.as_ref().map(|state| {
                     let info = match cx.try_global::<AgentServices>() {
                         Some(services) => {
@@ -1254,11 +1312,7 @@ impl Render for Root {
                     &self.resolving,
                     on_resolve,
                     home::ListState {
-                        query: self
-                            .search
-                            .as_ref()
-                            .map(|search| search.read(cx).query().to_owned())
-                            .unwrap_or_default(),
+                        query: query.clone(),
                         ..self.list.clone()
                     },
                     {
@@ -1281,12 +1335,13 @@ impl Render for Root {
                             }),
                         }
                     },
-                    self.search.clone().map(|search| search.into_any_element()),
+                    search_row,
                     Some(Box::new(cx.listener(|this, _, _, cx| {
                         this.mcp.get_or_insert_with(mcp_server::Inspector::default);
                         cx.notify();
                     }))),
                     inspector,
+                    knowledge_list,
                 );
                 let dialog = self.guardrails_dialog.as_ref().map(|(d, _)| d.clone());
                 div()
