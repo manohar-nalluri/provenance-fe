@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 
 use super::boundary::{judge, Verdict};
 use crate::{
-    conversation::PermissionRequest,
+    conversation::{AgentKind, PermissionRequest},
     driver::{LaunchSpec, LineReader, ProcessControl, ProcessDriver, Signal, SpawnError},
     protocol::tool_target,
 };
@@ -44,12 +44,6 @@ use crate::{
 const ASK_MODE: &str = "default";
 /// How long a process gets to stop by itself.
 const GRACE: Duration = Duration::from_secs(5);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentKind {
-    ClaudeCode,
-    Antigravity,
-}
 
 /// The ADR Hub server as offered to the Agent.
 #[derive(Debug, Clone, PartialEq, Eq)]

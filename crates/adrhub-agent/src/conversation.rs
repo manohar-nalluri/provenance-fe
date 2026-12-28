@@ -6,7 +6,7 @@ pub use adrhub_domain::ProjectId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A Conversation's id: chosen by the app, and passed to Claude Code as its thread id
+/// A Conversation's id, chosen by the app. On Headless it is also Claude Code's thread id
 /// (`--session-id` / `--resume`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -45,6 +45,33 @@ pub struct Project {
 pub enum ConversationKind {
     Chat,
     Task,
+}
+
+/// Which Agent a Conversation runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentKind {
+    #[default]
+    ClaudeCode,
+    Antigravity,
+}
+
+/// How the app talks to the Agent. A Conversation stays on the one it started with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Connection {
+    /// Claude Code's stream-json mode (Manohar-ADR-001).
+    #[default]
+    Headless,
+    /// The Agent Client Protocol (Manohar-ADR-005).
+    Acp,
+}
+
+/// What an Agent may do in a Conversation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccessLevel {
+    /// Reads the Project and never changes a file.
+    #[default]
+    ReadOnly,
 }
 
 /// Where a Conversation stands.

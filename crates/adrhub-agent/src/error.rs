@@ -8,6 +8,8 @@ pub enum AgentError {
     TooOld { found: String, minimum: String },
     #[error("could not check the installed Claude Code: {0}")]
     Installation(String),
+    #[error("this Conversation uses the ACP Connection, which this version of the app cannot run")]
+    ConnectionUnavailable,
     #[error("no such Conversation")]
     UnknownConversation,
     #[error("this Conversation already has an Agent running; only one may run at a time")]

@@ -1,5 +1,7 @@
 //! The Agent's operations and the per-Conversation event streams.
 
+mod headless;
+mod link;
 mod process;
 mod setup;
 
@@ -7,7 +9,6 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
-    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -15,17 +16,17 @@ use serde_json::{json, Value};
 
 use crate::{
     conversation::{
-        ConversationEvent, ConversationId, ConversationKind, ConversationState, PermissionRequest, Project,
-        QuestionBatch,
+        AccessLevel, AgentKind, Connection, ConversationEvent, ConversationId, ConversationKind, ConversationState,
+        Project, QuestionBatch,
     },
-    driver::{ExitStatus, LaunchSpec, LineReader, LineWriter, ProcessControl, ProcessDriver, Signal, SpawnError},
+    driver::{LaunchSpec, ProcessDriver},
     hook::{self, Answer, Handoff},
     installation::{self, Installation},
     launch::{self, Launch, PermissionSetup},
-    protocol::{self, Incoming, TurnResult},
     records::{ConversationRecord, InMemoryRecordStore, RecordStore},
     AgentError,
 };
+use link::{Link, TurnOutcome};
 
 /// One Conversation's event stream.
 pub type Events = async_channel::Receiver<ConversationEvent>;
@@ -74,6 +75,8 @@ impl Clock for SystemClock {
 }
 
 pub struct AgentConfig {
+    /// The Connection new Conversations start on. Existing ones stay on their own.
+    pub connection: Connection,
     pub driver: Arc<dyn ProcessDriver>,
     /// The `claude` executable.
     pub program: PathBuf,
@@ -102,6 +105,7 @@ impl AgentConfig {
     pub fn new(driver: Arc<dyn ProcessDriver>, mcp_server: McpServer) -> Self {
         let app = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("provenance"));
         Self {
+            connection: Connection::default(),
             driver,
             program: installation::default_program(),
             mcp_server,
@@ -143,31 +147,21 @@ struct Conversation {
     process: Option<Live>,
     next_generation: u64,
     subscribers: Vec<async_channel::Sender<ConversationEvent>>,
-    /// A Chat's undecided permission requests: request id → the tool's input.
-    permissions: HashMap<String, Value>,
 }
 
 struct Live {
     generation: u64,
-    stdin: Box<dyn LineWriter>,
-    control: Arc<dyn ProcessControl>,
+    link: Box<dyn Link>,
     /// The Answers hand-over this run consumes; removed when it exits.
     handoff: Option<String>,
     /// How a Task's run ended, decided from its result and applied once it exits.
-    outcome: Option<Outcome>,
+    outcome: Option<TurnOutcome>,
     cancelled: bool,
-}
-
-#[derive(Debug, Clone)]
-enum Outcome {
-    Questions(QuestionBatch),
-    Done,
-    Failed(String),
 }
 
 impl Conversation {
     fn new(record: ConversationRecord, records: Arc<dyn RecordStore>) -> Self {
-        Self { record, records, process: None, next_generation: 0, subscribers: vec![], permissions: HashMap::new() }
+        Self { record, records, process: None, next_generation: 0, subscribers: vec![] }
     }
 
     fn emit(&mut self, event: ConversationEvent) {
@@ -188,9 +182,11 @@ impl Conversation {
         }
     }
 
-    fn write(&mut self, line: &str) -> Result<(), AgentError> {
-        let live = self.process.as_mut().ok_or_else(|| AgentError::Io("the Agent is not running".into()))?;
-        live.stdin.write_line(line).map_err(|e| AgentError::Io(e.to_string()))
+    fn link(&mut self) -> Result<&mut dyn Link, AgentError> {
+        match self.process.as_mut() {
+            Some(live) => Ok(live.link.as_mut()),
+            None => Err(AgentError::Io("the Agent is not running".into())),
+        }
     }
 
     fn subscribe(&mut self) -> Events {
@@ -308,6 +304,10 @@ impl Agent {
             id: id.clone(),
             kind,
             started_as: kind,
+            agent: AgentKind::ClaudeCode,
+            connection: self.shared.config.connection,
+            access_level: AccessLevel::ReadOnly,
+            agent_session: None,
             project,
             setup,
             state: match kind {
@@ -323,10 +323,10 @@ impl Agent {
         let events = conversation.subscribe();
         self.spawn(&mut conversation, Launch::Start)?;
         if let Some(goal) = goal {
-            if let Err(e) = conversation.write(&protocol::user_message(goal)) {
+            if let Err(e) = conversation.link()?.prompt(goal) {
                 // Never leave a process running for a Conversation that was not created.
-                if let Some(live) = conversation.process.take() {
-                    let _ = live.control.signal(Signal::Kill);
+                if let Some(mut live) = conversation.process.take() {
+                    let _ = live.link.terminate();
                 }
                 return Err(e);
             }
@@ -358,7 +358,7 @@ impl Agent {
             conversation.save();
             self.spawn(conversation, Launch::Resume)?;
         }
-        conversation.write(&protocol::user_message(text))?;
+        conversation.link()?.prompt(text)?;
         conversation.set_state(ConversationState::Running);
         Ok(())
     }
@@ -370,15 +370,16 @@ impl Agent {
         if conversation.process.is_none() || conversation.record.state != ConversationState::Running {
             return Ok(());
         }
-        conversation.write(&protocol::interrupt_request(&format!("interrupt-{}", uuid::Uuid::new_v4())))
+        conversation.link()?.interrupt()
     }
 
     /// Approve or deny a Chat's [`ConversationEvent::PermissionRequested`].
     pub fn decide_permission(&self, id: &ConversationId, request_id: &str, allow: bool) -> Result<(), AgentError> {
         let mut conversations = self.shared.conversations.lock().unwrap();
         let conversation = conversations.get_mut(id).ok_or(AgentError::UnknownConversation)?;
-        let input = conversation.permissions.remove(request_id).ok_or(AgentError::UnknownPermissionRequest)?;
-        conversation.write(&protocol::permission_reply(request_id, allow, &input))
+        // A request ends with the process that made it.
+        let live = conversation.process.as_mut().ok_or(AgentError::UnknownPermissionRequest)?;
+        live.link.decide(request_id, allow)
     }
 
     /// Record the Answer to one of a waiting Task's Questions. Once every Question in
@@ -424,7 +425,7 @@ impl Agent {
         conversation.set_state(ConversationState::Running);
         // No prompt: a prompt would be answered instead of the deferred question call.
         if let Some(live) = conversation.process.as_mut() {
-            live.stdin.close();
+            live.link.finish();
         }
         Ok(())
     }
@@ -442,7 +443,7 @@ impl Agent {
         match conversation.process.as_mut() {
             Some(live) => {
                 live.cancelled = true;
-                live.control.signal(Signal::Terminate).map_err(|e| AgentError::Io(e.to_string()))?;
+                live.link.terminate()?;
             }
             None => {
                 conversation.record.pending = None;

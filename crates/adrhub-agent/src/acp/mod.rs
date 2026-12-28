@@ -4,6 +4,7 @@
 pub mod boundary;
 mod session;
 
+pub use crate::conversation::AgentKind;
 pub use session::{
-    AgentKind, Failure, FailureKind, HubServer, Session, SessionEvent, SessionSpec, Undecided,
+    Failure, FailureKind, HubServer, Session, SessionEvent, SessionSpec, Undecided,
 };

@@ -12,7 +12,9 @@
 //! - `answers/`: Answers handed to the question hook (owner-only, removed once used);
 //! - `conflict-resolver/`: the empty folder the Agent runs in when it settles a Sync conflict;
 //! - `waiting/`: what each waiting Task had seen, for the changed-files notice;
-//! - `initial-upload-gate.json`: which Projects' Initial Uploads are held.
+//! - `initial-upload-gate.json`: which Projects' Initial Uploads are held;
+//! - `developer-settings.json`: optional, written by hand. `{"connection": "acp"}` starts new
+//!   Conversations over ACP instead of Headless (Manohar-ADR-005). Read at launch.
 
 use std::{
     fs, io,
@@ -25,7 +27,8 @@ use std::{
 };
 
 use adrhub_agent::{
-    driver::SystemDriver, records::JsonFileRecordStore, Agent, AgentConfig, AgentError, HookCommand, McpServer,
+    driver::SystemDriver, records::JsonFileRecordStore, Agent, AgentConfig, AgentError, Connection, HookCommand,
+    McpServer,
 };
 
 use crate::features::conflicts::{
@@ -92,6 +95,34 @@ pub fn data_dir() -> PathBuf {
     home.join("Library/Application Support/Provenance")
 }
 
+/// The developer's own switches, in `developer-settings.json`.
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+struct DeveloperSettings {
+    /// The Connection new Conversations start on.
+    connection: Connection,
+}
+
+impl DeveloperSettings {
+    /// The defaults when there is no file, or one that cannot be read.
+    fn load(data_dir: &Path) -> Self {
+        let file = data_dir.join("developer-settings.json");
+        let bytes = match fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    eprintln!("provenance: could not read {}: {e}", file.display());
+                }
+                return Self::default();
+            }
+        };
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            eprintln!("provenance: {} is ignored: {e}", file.display());
+            Self::default()
+        })
+    }
+}
+
 impl AgentServices {
     /// Start with the ADR Hub settings from the environment.
     pub fn start(data_dir: &Path) -> Result<Self, StartError> {
@@ -120,6 +151,7 @@ impl AgentServices {
             permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
         };
         let mut agent_config = AgentConfig::new(Arc::new(SystemDriver), mcp);
+        agent_config.connection = DeveloperSettings::load(data_dir).connection;
         agent_config.records = Arc::new(JsonFileRecordStore::new(data_dir.join("conversations")));
         agent_config.answers_dir = answers;
         // Enforcement Hooks in managed settings still run inside Tasks; this lets them skip.
@@ -251,6 +283,23 @@ mod tests {
         };
         let services = AgentServices::start_with(dir.path(), config).unwrap();
         assert!(services.runs_server());
+    }
+
+    #[test]
+    fn the_developer_setting_picks_the_connection_and_defaults_to_headless() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = || DeveloperSettings::load(dir.path()).connection;
+        assert_eq!(connection(), Connection::Headless);
+        for (text, expected) in [
+            (r#"{"connection": "acp"}"#, Connection::Acp),
+            (r#"{"connection": "headless"}"#, Connection::Headless),
+            ("{}", Connection::Headless),
+            (r#"{"connection": "telepathy"}"#, Connection::Headless),
+            ("not json", Connection::Headless),
+        ] {
+            fs::write(dir.path().join("developer-settings.json"), text).unwrap();
+            assert_eq!(connection(), expected, "{text}");
+        }
     }
 
     #[test]
