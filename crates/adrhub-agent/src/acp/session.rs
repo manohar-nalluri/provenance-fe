@@ -78,6 +78,8 @@ pub struct SessionSpec {
     pub hub: Option<HubServer>,
     /// Added to the Agent's own standing instructions.
     pub instructions: Option<String>,
+    /// Instructions sent with the first message instead, for a session that began under others.
+    pub preamble: Option<String>,
     pub undecided: Undecided,
     pub model: Option<String>,
     /// The Agent's own session id to continue, or `None` for a new session.
@@ -516,6 +518,7 @@ async fn run_session(
     shared.busy.store(false, Ordering::SeqCst);
     shared.emit(SessionEvent::Ready { session_id: session_id.to_string() });
     let mut queued = VecDeque::new();
+    let mut preamble = spec.preamble.clone();
     loop {
         let text = match queued.pop_front() {
             Some(text) => text,
@@ -526,7 +529,10 @@ async fn run_session(
             },
         };
         shared.busy.store(true, Ordering::SeqCst);
-        let prompt = PromptRequest::new(session_id.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
+        let prompt = PromptRequest::new(
+            session_id.clone(),
+            preamble.take().into_iter().chain([text]).map(|t| ContentBlock::Text(TextContent::new(t))).collect::<Vec<_>>(),
+        );
         let mut turn = pin!(cx.send_request(prompt).block_task());
         let mut stopped = false;
         let result = loop {
@@ -620,12 +626,18 @@ fn hub_server(hub: &HubServer) -> McpServer {
 /// The limits an Agent takes at the start of a session, beside the mode. They are not kept
 /// when a session resumes, so they are sent every time.
 fn limits(spec: &SessionSpec) -> Option<Meta> {
-    if spec.agent == AgentKind::Antigravity {
-        // Otherwise it first reads each tool's description from its settings folder, which is
-        // outside the Project.
-        let hub = spec.hub.as_ref()?;
-        return json!({"antigravity": {"eagerMcpServers": [hub.name]}}).as_object().cloned();
+    match spec.agent {
+        AgentKind::ClaudeCode => claude_limits(spec),
+        AgentKind::Antigravity => {
+            // Otherwise it first reads each tool's description from its settings folder, which
+            // is outside the Project.
+            let hub = spec.hub.as_ref()?;
+            json!({"antigravity": {"eagerMcpServers": [hub.name]}}).as_object().cloned()
+        }
     }
+}
+
+fn claude_limits(spec: &SessionSpec) -> Option<Meta> {
     let mut allowed = vec![];
     if spec.tools.iter().any(|t| t == "Read") {
         // `//` marks an absolute path. The rule covers Grep and Glob too.

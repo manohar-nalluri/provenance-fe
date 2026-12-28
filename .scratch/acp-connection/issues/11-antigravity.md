@@ -42,3 +42,12 @@
 - Chat, Task, retry, Sync conflict and reconciliation tests run for both Agents, against the scripted Agent.
 - A reconciliation goal for Antigravity lists the repo's other Markdown files (at most 400), since it cannot list folders. For the same reason a Chat cannot search code: it reads files whose path it knows and uses the ADR Hub tools. A search tool on the ADR Hub server would solve that; not decided.
 - Not tried: several real `agy` at once, a real reconciliation or Sync conflict, and the app itself. The contract test was not run again with Claude Code after its Workspace gained the new traps.
+
+2026-12-28, fixes after the review of `086498c`:
+
+- A retry installed the Claude adapter for every Agent; it now prepares only what the Conversation's own Agent needs.
+- The oldest version accepted is 1.6.4, the first the contract test passed with. Newer ones are accepted, since `agy` updates itself: run the contract test again when it has.
+- When Git cannot list a repo's documents, the reconciliation goal says so instead of "there are none".
+- `agy` keeps the custom agent a session began with, also when `--agent` or its file changes. A finished Task continued as a Chat therefore gets the Chat's instructions with the first message of each process.
+- The contract test now also covers an agent without tools and a Task continued under new instructions, prepares the folder again before a resume, and fails when the Agent never tried to read outside the Project.
+- Left as they are: ADR-005 says every path in a request is judged, but ADR Hub's own tools are allowed by their exact names; the User's real `~/.gemini` rules are not part of the test.

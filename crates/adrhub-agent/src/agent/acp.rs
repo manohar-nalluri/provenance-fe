@@ -139,6 +139,7 @@ impl Agent {
         };
         let toolless = record.toolless;
         let instructions = (record.kind == ConversationKind::Chat).then(|| chat_instructions(project));
+        let mut preamble = None;
         let (program, start, mut env, instructions) = match record.agent {
             AgentKind::ClaudeCode => (
                 config.adapter.install(&|_| {})?,
@@ -148,6 +149,10 @@ impl Agent {
             ),
             // It ignores instructions sent with the session, so they go in its agent.
             AgentKind::Antigravity => {
+                // A session keeps the agent it began with, here a Task's.
+                if record.started_as == ConversationKind::Task {
+                    preamble = instructions.clone();
+                }
                 let own = if toolless { "You have no tools: reply with text only." } else { ANTIGRAVITY_INSTRUCTIONS };
                 let instructions = instructions.map_or(own.to_owned(), |i| format!("{i}\n\n{own}"));
                 let start = config
@@ -175,6 +180,7 @@ impl Agent {
                 tools: config.hub_tools.clone(),
             }),
             instructions,
+            preamble,
             undecided: match record.kind {
                 ConversationKind::Chat => Undecided::AskUser,
                 ConversationKind::Task => Undecided::Refuse,

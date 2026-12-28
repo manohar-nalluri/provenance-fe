@@ -52,6 +52,7 @@ fn spec(folder: &Path) -> SessionSpec {
         tools: ["Read", "Grep", "Glob"].map(String::from).to_vec(),
         hub: None,
         instructions: None,
+        preamble: None,
         undecided: Undecided::AskUser,
         model: None,
         resume: None,

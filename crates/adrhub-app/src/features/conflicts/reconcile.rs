@@ -224,7 +224,7 @@ impl Reconciliation {
             Connection::Acp => reconciliation_goal_without_questions(&project.working_folder, &files, &hub),
         };
         if self.agent.agent_kind() == AgentKind::Antigravity {
-            goal.push_str(&documents_note(&documents(&project.working_folder)));
+            goal.push_str(&documents_note(documents(&project.working_folder).as_deref()));
         }
         let started = self.agent.start_task(project.clone(), &goal)?;
         self.gate.hold(&project.id, started.id.clone());
@@ -300,14 +300,15 @@ pub fn reconciliation_goal_without_questions(repo: &Path, files: &[AdrFile], hub
     )
 }
 
-/// The repo's Markdown files outside the ADR folder, sorted by path; none when Git cannot tell.
-fn documents(repo: &Path) -> Vec<String> {
+/// The repo's Markdown files outside the ADR folder, sorted by path; `None` when Git cannot tell.
+pub(super) fn documents(repo: &Path) -> Option<Vec<String>> {
     let listed = Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.md", "*.mdx"])
-        .output();
-    let Ok(listed) = listed else { return vec![] };
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
     let mut paths: Vec<String> = String::from_utf8_lossy(&listed.stdout)
         .split('\0')
         .filter(|path| !path.is_empty() && !Path::new(path).starts_with(ADR_FOLDER))
@@ -315,14 +316,20 @@ fn documents(repo: &Path) -> Vec<String> {
         .collect();
     paths.sort();
     paths.dedup();
-    paths
+    Some(paths)
 }
 
 /// So that a goal stays readable in a repo with very many documents.
 const MOST_DOCUMENTS: usize = 400;
 
 /// For an Agent that cannot list folders: where Specs and glossaries could be.
-fn documents_note(documents: &[String]) -> String {
+pub(super) fn documents_note(documents: Option<&[String]>) -> String {
+    let Some(documents) = documents else {
+        return "\n\nYou cannot list folders, and the repo's other Markdown files could not be listed for you. Look \
+                for Specs and glossaries where the files you read point to, and say in your summary that others may \
+                have been missed.\n"
+            .into();
+    };
     let mut note = String::from(
         "\n\nYou cannot list folders. Look for Specs and glossaries among the repo's other Markdown files:\n",
     );

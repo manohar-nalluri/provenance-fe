@@ -105,7 +105,7 @@ fn a_missing_old_or_signed_out_antigravity_is_explained_before_anything_starts()
     let f = fixture();
     for (version, signed_in, expected) in [
         (None, true, AgentError::AntigravityNotInstalled),
-        (Some("1.6.1"), true, AgentError::AntigravityTooOld { found: "1.6.1".into(), minimum: "1.6.2".into() }),
+        (Some("1.6.3"), true, AgentError::AntigravityTooOld { found: "1.6.3".into(), minimum: "1.6.4".into() }),
         (Some("1.6.4"), false, AgentError::AntigravitySignedOut),
     ] {
         let mut config = config(&Arc::new(adrhub_agent::fake::FakeDriver::new()));
@@ -129,4 +129,24 @@ fn antigravity_never_starts_on_headless() {
     assert_eq!(agent.connection(), Connection::Acp);
     let chat = agent.start_chat(f.project.clone()).unwrap();
     assert_eq!(agent.conversation(&chat.id).unwrap().connection, Connection::Acp);
+}
+
+/// `agy` goes on with the agent a session began with, so a Chat's instructions are sent.
+#[test]
+fn a_finished_task_continued_as_a_chat_gets_the_chats_instructions_once() {
+    let f = fixture();
+    let acp = FakeAcpAgent::with_turns([vec![Step::text("Done.")], vec![Step::text("Sure.")], vec![Step::text("Yes.")]]);
+    let agent = f.agent(&acp);
+    let task = agent.start_task(f.project.clone(), "go").unwrap();
+    until_state(&task.events, ConversationState::Done);
+    for text in ["Tell me more", "Really?"] {
+        agent.send(&task.id, text).unwrap();
+        until_state(&task.events, ConversationState::Running);
+        until_state(&task.events, ConversationState::Idle);
+    }
+    let sent: Vec<_> = acp.params("session/prompt").iter().map(|p| p["prompt"].clone()).collect();
+    assert_eq!(sent[0], json!([{"type": "text", "text": "go"}]));
+    assert!(sent[1][0]["text"].as_str().unwrap().contains("Stay inside it"), "{}", sent[1]);
+    assert_eq!(sent[1][1]["text"], "Tell me more");
+    assert_eq!(sent[2], json!([{"type": "text", "text": "Really?"}]));
 }

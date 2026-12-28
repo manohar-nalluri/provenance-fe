@@ -24,9 +24,10 @@ use crate::{
     AgentError,
 };
 
-/// The oldest `agy` the app runs. Before 1.6.1 several at once could sign the User out, and
-/// before 1.6.2 a saved "allow" won over "ask".
-pub const MINIMUM_VERSION: &str = "1.6.2";
+/// The oldest `agy` the app runs: the first the contract test passed with. It updates itself,
+/// so newer ones are accepted; run that test again when it has. Before 1.6.1 several at once
+/// could sign the User out.
+pub const MINIMUM_VERSION: &str = "1.6.4";
 
 /// Asks before everything, also what an "allow" rule covers.
 const SETTINGS: &str = r#"{"toolPermission": "strict"}"#;
@@ -67,7 +68,7 @@ impl Antigravity {
     }
 
     /// Writes the app's settings afresh and an agent that follows `instructions`, and may read
-    /// files only if `reads`.
+    /// files only if `reads`. A resumed session keeps the agent it began with.
     pub fn prepare(&self, instructions: &str, reads: bool) -> io::Result<Start> {
         let working_folder = self.home.join("empty");
         // Its history holds the User's Conversations.

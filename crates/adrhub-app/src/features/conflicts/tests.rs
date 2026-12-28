@@ -303,6 +303,20 @@ fn only_the_goal_of_a_task_that_cannot_ask_mentions_import_conflicts() {
     assert!(headless.ends_with(end) && acp.ends_with(end));
 }
 
+/// A folder Git cannot list must not look like a repo without documents.
+#[test]
+fn an_agent_that_cannot_list_folders_is_told_when_the_documents_could_not_be_listed() {
+    use super::reconcile::{documents, documents_note};
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "specs/tax/spec.md", "# Tax\n");
+    let unknown = documents_note(documents(dir.path()).as_deref());
+    assert!(unknown.contains("could not be listed") && !unknown.contains("there are none"), "{unknown}");
+    git(dir.path(), &["init", "-q"]);
+    let listed = documents_note(documents(dir.path()).as_deref());
+    assert!(listed.contains("- specs/tax/spec.md"), "{listed}");
+    assert!(documents_note(Some(&[])).contains("there are none"));
+}
+
 #[test]
 fn the_goal_says_so_when_no_ids_are_shared() {
     let goal = reconciliation_goal(Path::new("/r"), &[], &[record("a_ADR_1_x", "X", "pending")]);

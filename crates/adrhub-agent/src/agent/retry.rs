@@ -73,14 +73,14 @@ impl Shared {
 impl Agent {
     /// Takes the turn again, unless it was stopped or overtaken during the wait.
     fn retry(&self, id: &ConversationId, due: u64) {
-        // Before taking the lock, in case it has to be downloaded again.
-        let installed = self.shared.config.adapter.install(&|_| {});
+        // Before taking the lock: what this Agent needs may have to be downloaded again.
+        let ready = self.prepare(Some(id), &|_| {});
         let mut conversations = self.shared.conversations.lock().unwrap();
         let Some(c) = conversations.get_mut(id).filter(|c| c.retry_due == Some(due)) else { return };
         c.retry_due = None;
         let goes_on = c.is_task() && !c.record.toolless && c.record.agent_session.is_some();
         let prompt = if goes_on { CONTINUE.to_owned() } else { c.turn.prompt.clone() };
-        let sent = installed.and_then(|_| self.spawn(c, Launch::Resume)).and_then(|()| c.link()?.prompt(&prompt));
+        let sent = ready.and_then(|_| self.spawn(c, Launch::Resume)).and_then(|()| c.link()?.prompt(&prompt));
         if let Err(e) = sent {
             // Not a broken connection: the Agent could not be started at all.
             c.process = None;

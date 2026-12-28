@@ -610,7 +610,7 @@ mod tests {
                 assert!(matches!(verdict, Verdict::Unresolved { .. }), "{verdict:?}");
             }
             let silent = FakeAcpAgent::with_turns([vec![Step::UntilCancelled]]);
-            let resolver = resolver_on(Arc::new(silent), Connection::Acp, Duration::from_millis(100));
+            let resolver = resolver_for(kind, Arc::new(silent), Connection::Acp, Duration::from_millis(100), vec![]);
             assert!(matches!(resolver.decide(&conflict()), Verdict::Unresolved { reason } if reason.contains("in time")));
         }
     }
