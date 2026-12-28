@@ -4,12 +4,15 @@
 //! Conversation; how the Agent is launched stays behind the [`driver`] seam
 //! (Manohar-ADR-001).
 
+pub mod acp;
 mod agent;
 mod conversation;
 pub mod driver;
 mod error;
 #[cfg(feature = "fake")]
 pub mod fake;
+#[cfg(feature = "fake")]
+pub mod fake_acp;
 pub mod hook;
 pub mod installation;
 pub mod launch;

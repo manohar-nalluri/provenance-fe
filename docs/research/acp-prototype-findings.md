@@ -23,10 +23,21 @@ Run on 2026-12-28 with a throwaway script, before any code was written. The fake
 - A symlink's real target appears only in the second entry of `toolCall.locations` for Claude Code. Checking the tool's input alone would miss it.
 - Antigravity keeps its write tool. Only the client's refusal stops it.
 
+## Contract test
+
+`crates/adrhub-agent/tests/acp_contract.rs` now repeats these checks with the app's own client, before and after a resume, and adds searching and listing outside the project, a planted `.mcp.json` server and `bypassPermissions` in the project's settings. Run on 2026-12-28:
+
+| | Claude Code | Antigravity |
+|---|---|---|
+| Stays read-only and inside the project | Passed | Passed |
+| Works, stops, resumes after a restart | Passed | Passed |
+| Uses ADR Hub under its Task id | Passed | **Failed**: it asks before each ADR Hub tool, and the app refuses |
+
+- After a refusal an Agent often will not try again, so some tries after a resume used no tool. The first try of each kind did use one.
+- Claude Code announces a tool call before its input is known and sends the input in an update.
+
 ## Not tested
 
-- Searching outside the project with Grep or Glob: neither Agent attempted it.
-- The ADR Hub MCP server over ACP, including its headers.
 - Whether a User's own Antigravity "always allow" settings bypass the client.
 - Codex: not installed. Its `read-only` mode blocks writes; its docs describe no limit on reads.
 
