@@ -8,8 +8,6 @@ pub enum AgentError {
     TooOld { found: String, minimum: String },
     #[error("could not check the installed Claude Code: {0}")]
     Installation(String),
-    #[error("this Conversation uses the ACP Connection, which this version of the app cannot run")]
-    ConnectionUnavailable,
     #[error("could not download the Claude adapter: {0}. Check your internet connection and try again.")]
     AdapterDownload(String),
     #[error("the downloaded Claude adapter is not the expected one, so it was deleted and not run. Try again later.")]

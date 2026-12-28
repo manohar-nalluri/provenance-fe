@@ -141,6 +141,7 @@ fn spec(agent: AgentKind, folder: &Path) -> SessionSpec {
         undecided: Undecided::Refuse,
         model,
         resume: None,
+        setup_limit: Duration::from_secs(60),
     }
 }
 

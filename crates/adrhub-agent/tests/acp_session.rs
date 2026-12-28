@@ -54,6 +54,7 @@ fn spec(folder: &Path) -> SessionSpec {
         undecided: Undecided::AskUser,
         model: None,
         resume: None,
+        setup_limit: Duration::from_secs(60),
     }
 }
 
@@ -155,6 +156,26 @@ fn an_agent_that_never_confirms_the_mode_gets_nothing() {
     assert!(!agent.methods().contains(&"session/prompt".into()));
     run.session.close();
     run.until_closed();
+}
+
+#[test]
+fn an_agent_that_is_not_ready_in_time_is_stopped() {
+    let (_dir, folder) = project();
+    let agent = FakeAcpAgent::new(Behaviour { set_mode: SetMode::Ignored, ..Behaviour::default() });
+    let run = open(&agent, SessionSpec { setup_limit: Duration::from_millis(50), ..spec(&folder) });
+    run.session.prompt("hi");
+    assert_eq!(failures(&run.until_closed()), [FailureKind::Safety]);
+    assert!(!agent.methods().contains(&"session/prompt".into()));
+    assert_eq!(agent.running(), 0);
+}
+
+#[test]
+fn a_ready_session_has_no_time_limit() {
+    let (_dir, folder) = project();
+    let agent = FakeAcpAgent::default();
+    let run = open(&agent, SessionSpec { setup_limit: Duration::from_millis(300), ..spec(&folder) });
+    assert!(matches!(run.next(), SessionEvent::Ready { .. }));
+    assert!(run.events.recv_timeout(Duration::from_millis(600)).is_err(), "nothing ends it");
 }
 
 #[test]

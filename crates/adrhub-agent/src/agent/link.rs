@@ -23,6 +23,8 @@ pub(super) trait Link: Send {
 /// What a [`Link`] tells the Agent interface, in order. [`Report::Exited`] is always the last.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Report {
+    /// The Agent gave its own id for the session, to resume it by.
+    Ready { session_id: String },
     Text(String),
     Tool { name: String, target: Option<String> },
     PermissionRequested(PermissionRequest),

@@ -77,6 +77,8 @@ pub struct SessionSpec {
     pub model: Option<String>,
     /// The Agent's own session id to continue, or `None` for a new session.
     pub resume: Option<String>,
+    /// How long the Agent gets to be ready, limits confirmed.
+    pub setup_limit: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +141,7 @@ impl Session {
         })?;
         let (commands, inbox) = async_channel::unbounded();
         let (end, ended) = async_channel::unbounded();
+        let (setting_up, set_up) = mpsc::channel::<()>();
         let shared = Arc::new(Shared {
             on_event: Box::new(on_event),
             folder: spec.folder.clone(),
@@ -150,11 +153,23 @@ impl Session {
             waiting: Mutex::new(Waiting::default()),
             unnamed_tools: Mutex::default(),
             end: end.clone(),
+            setting_up: Mutex::new(Some(setting_up)),
         });
         let (lines, incoming) = async_channel::unbounded();
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
             thread::Builder::new().name(name.into()).spawn(f).map_err(|e| SpawnError::Other(e.to_string()))
         };
+        let (limit, late) = (spec.setup_limit, Arc::downgrade(&shared));
+        spawn(
+            "acp-setup-limit",
+            Box::new(move || {
+                if set_up.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout)
+                    && let Some(shared) = late.upgrade()
+                {
+                    let _ = shared.end.try_send(Some(shared.not_ready_in_time()));
+                }
+            }),
+        )?;
         let stdout = process.stdout;
         spawn("acp-output", Box::new(move || read_lines(stdout, &lines)))?;
         let outgoing = futures::sink::unfold(process.stdin, |mut stdin, line: String| async move {
@@ -167,6 +182,7 @@ impl Session {
             "acp-session",
             Box::new(move || {
                 let outcome = futures::executor::block_on(connect(&run, spec, Lines::new(outgoing, incoming), inbox, ended));
+                run.setting_up.lock().unwrap().take();
                 run.withdraw_requests();
                 if let Err(failure) = outcome {
                     run.emit(SessionEvent::Failed(failure));
@@ -228,11 +244,21 @@ struct Shared {
     /// Tool calls not shown yet because their target is unknown: call id → tool name.
     unnamed_tools: Mutex<HashMap<String, String>>,
     end: async_channel::Sender<Option<Failure>>,
+    /// Dropped once the session is ready or over, which stops the setup clock.
+    setting_up: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl Shared {
     fn emit(&self, event: SessionEvent) {
         (self.on_event)(event);
+    }
+
+    fn not_ready_in_time(&self) -> Failure {
+        // With a session open, only the mode is left to confirm.
+        if self.session_id.get().is_some() {
+            return unsafe_mode("it did not confirm the mode in which it asks first");
+        }
+        Failure { kind: FailureKind::Connection, message: "the Agent did not get ready in time".into() }
     }
 
     fn is_ours(&self, session: &SessionId) -> bool {
@@ -436,6 +462,7 @@ async fn run_session(
     inbox: &async_channel::Receiver<Command>,
 ) -> Result<(), Failure> {
     let session_id = prepare(shared, spec, cx).await?;
+    shared.setting_up.lock().unwrap().take();
     shared.busy.store(false, Ordering::SeqCst);
     shared.emit(SessionEvent::Ready { session_id: session_id.to_string() });
     let mut queued = VecDeque::new();

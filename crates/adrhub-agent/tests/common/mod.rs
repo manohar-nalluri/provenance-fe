@@ -8,6 +8,7 @@ use std::{
 };
 
 use adrhub_agent::{
+    acp::adapter::Adapter,
     fake::{lines, FakeDriver},
     Agent, AgentConfig, ConversationEvent, ConversationState, Events, McpServer, Project, ProjectId,
 };
@@ -32,6 +33,8 @@ pub fn project(name: &str) -> Project {
 pub fn config(driver: &Arc<FakeDriver>) -> AgentConfig {
     let mut config = AgentConfig::new(driver.clone(), mcp_server());
     config.program = "claude".into();
+    // Tests never download the real one.
+    config.adapter = Arc::new(Adapter::at("claude-agent-acp"));
     config
 }
 

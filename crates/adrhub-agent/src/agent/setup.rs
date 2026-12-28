@@ -10,7 +10,7 @@ use crate::launch::PermissionPrompt;
 
 /// The name the ADR Hub server is registered under for the Agent: its tools appear as
 /// `mcp__adrhub__<tool>`.
-const MCP_SERVER_NAME: &str = "adrhub";
+pub(super) const MCP_SERVER_NAME: &str = "adrhub";
 
 impl Agent {
     /// Only the ADR Hub server, reached with `headers`.
@@ -83,7 +83,7 @@ pub(super) fn toolless_setup() -> PermissionSetup {
     }
 }
 
-const READ_ONLY_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
+pub(super) const READ_ONLY_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
 
 /// Reading inside the Project's folder plus every tool of the ADR Hub server.
 ///
@@ -142,7 +142,7 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 /// The standing instructions every Chat starts with.
-fn chat_instructions(project: &Project) -> String {
+pub(super) fn chat_instructions(project: &Project) -> String {
     let folder = project.working_folder.display();
     format!(
         "You are answering a developer's questions inside the ADR Hub app about one project: \

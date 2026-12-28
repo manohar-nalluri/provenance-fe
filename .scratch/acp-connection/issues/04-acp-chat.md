@@ -4,9 +4,13 @@
 
 **Blocked by:** 01, 02, 03
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Streams text and tool activity, stops, and resumes after an app restart
-- [ ] The safety rules in the spec hold, tested with a fake ACP Agent that misbehaves
-- [ ] Nothing is sent if the mode is not confirmed
-- [ ] Permission requests inside the Project boundary reach the User; those outside are refused without asking
+- [x] Streams text and tool activity, stops, and resumes after an app restart
+- [x] The safety rules in the spec hold, tested with a fake ACP Agent that misbehaves
+- [x] Nothing is sent if the mode is not confirmed
+- [x] Permission requests inside the Project boundary reach the User; those outside are refused without asking
+
+## Comments
+
+2026-12-28: `crates/adrhub-agent/src/agent/acp.rs`. An Agent that is not ready within 60 seconds is stopped; if its mode was all that was missing, that counts as a failed safety check.

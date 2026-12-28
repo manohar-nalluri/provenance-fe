@@ -38,7 +38,7 @@ fn agent_with(driver: &Arc<FakeDriver>, records: Option<&Path>) -> Agent {
     Agent::new(config).unwrap()
 }
 
-fn agent_config(driver: &Arc<FakeDriver>) -> AgentConfig {
+fn agent_config(driver: &Arc<impl adrhub_agent::driver::ProcessDriver + 'static>) -> AgentConfig {
     let mut config = AgentConfig::new(
         driver.clone(),
         McpServer {
@@ -49,6 +49,7 @@ fn agent_config(driver: &Arc<FakeDriver>) -> AgentConfig {
         },
     );
     config.program = "claude".into();
+    config.adapter = Arc::new(adrhub_agent::acp::adapter::Adapter::at("claude-agent-acp"));
     config
 }
 
@@ -472,6 +473,46 @@ fn clicking_the_empty_input_should_keep_the_placeholder_and_caret_in_view(cx: &m
     let (offset, max) = pane.read_with(vcx, |p, _| (p.scroll_input.offset(), p.scroll_input.max_offset()));
     assert_eq!(max.y, gpui::px(0.0), "the placeholder wraps and overflows the one-line box");
     assert_eq!(offset.y, gpui::px(0.0), "the box scrolled away from the caret");
+}
+
+#[gpui::test]
+fn a_chat_over_acp_streams_its_reply_and_picks_up_after_a_restart(cx: &mut TestAppContext) {
+    use adrhub_agent::{Connection, fake_acp::{FakeAcpAgent, Step}};
+    let records = TempDir::new().unwrap();
+    let chats = TempDir::new().unwrap();
+    let store = ChatStore::new(chats.path(), "sam@example.com");
+    let acp = Arc::new(FakeAcpAgent::with_turns([
+        vec![Step::Tool { title: "Read".into(), input: serde_json::json!({"file_path": "a.md"}) }, Step::text("Hello.")],
+        vec![Step::text("Still here.")],
+    ]));
+    let start = |connection| {
+        let mut config = agent_config(&acp);
+        config.connection = connection;
+        config.records = Arc::new(adrhub_agent::records::JsonFileRecordStore::new(records.path()));
+        Agent::new(config).unwrap()
+    };
+    let pane = open(cx, Ok(start(Connection::Acp)), Some(store.clone()));
+    select(cx, &pane, Some("/r/shop"));
+    send(cx, &pane, "Hi");
+    settle(cx, &pane, turn_over);
+    let entries = pane.read_with(cx, |p, _| p.transcript().unwrap().entries.clone());
+    assert_eq!(
+        entries,
+        [
+            Entry::User("Hi".into()),
+            Entry::Tool { tool: "Read".into(), target: Some("a.md".into()) },
+            Entry::Agent("Hello.".into()),
+        ]
+    );
+
+    // After a restart the Chat stays on ACP, although new ones would use Headless.
+    let pane = open(cx, Ok(start(Connection::Headless)), Some(store));
+    select(cx, &pane, Some("/r/shop"));
+    send(cx, &pane, "Are you there?");
+    settle(cx, &pane, |p| turn_over(p) && p.transcript().unwrap().entries.len() > 4);
+    let last = pane.read_with(cx, |p, _| p.transcript().unwrap().entries.last().cloned());
+    assert_eq!(last, Some(Entry::Agent("Still here.".into())));
+    assert_eq!(acp.params("session/resume")[0]["sessionId"], "session-1");
 }
 
 /// 84 of 200 bytes arrive, then the connection breaks.

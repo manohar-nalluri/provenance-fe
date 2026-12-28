@@ -2,6 +2,7 @@
 //! events and state changes.
 
 use super::{
+    acp::AcpLink,
     headless::HeadlessLink,
     link::{Report, TurnOutcome},
     *,
@@ -18,8 +19,12 @@ impl Agent {
         let on_report = move |report| shared.on_report(&id, generation, report);
         let link: Box<dyn Link> = match conversation.record.connection {
             Connection::Headless => Box::new(self.open_headless(&conversation.record, how, on_report)?),
-            // Never answered by Headless instead (Manohar-ADR-005).
-            Connection::Acp => return Err(AgentError::ConnectionUnavailable),
+            // A failure here never falls back to Headless (Manohar-ADR-005).
+            Connection::Acp => Box::new(AcpLink::open(
+                self.shared.config.driver.as_ref(),
+                self.session_spec(&conversation.record)?,
+                on_report,
+            )?),
         };
         conversation.next_generation += 1;
         conversation.process = Some(Live { generation, link, handoff: None, outcome: None, cancelled: false });
@@ -55,6 +60,10 @@ impl Shared {
             return;
         }
         match report {
+            Report::Ready { session_id } => {
+                c.record.agent_session = Some(session_id);
+                c.save();
+            }
             Report::Text(text) => c.emit(ConversationEvent::TextDelta(text)),
             Report::Tool { name, target } => c.emit(ConversationEvent::ToolActivity { tool: name, target }),
             Report::PermissionRequested(request) => c.emit(ConversationEvent::PermissionRequested(request)),

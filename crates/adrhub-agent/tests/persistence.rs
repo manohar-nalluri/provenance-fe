@@ -176,6 +176,11 @@ fn an_acp_conversation_never_falls_back_to_headless() {
     records.save(&record).unwrap();
 
     let after = agent_with(&driver, records);
-    assert!(after.send(&id, "hi").is_err());
-    assert_eq!(driver.launches().len(), 1, "nothing was launched for it");
+    let events = after.subscribe(&id).unwrap();
+    after.send(&id, "hi").unwrap();
+    // This driver does not speak ACP, so the session never gets ready.
+    assert_eq!(driver.launches().len(), 2);
+    assert_eq!(driver.launches()[1].program, std::path::Path::new("claude-agent-acp"));
+    assert!(!driver.launches()[1].has_flag("--resume"));
+    drop((after, events));
 }

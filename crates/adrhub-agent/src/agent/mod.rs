@@ -1,5 +1,6 @@
 //! The Agent's operations and the per-Conversation event streams.
 
+mod acp;
 mod headless;
 mod link;
 mod process;
@@ -370,6 +371,10 @@ impl Agent {
     /// Send the User's message to a Chat, resuming it first if no Agent is running.
     /// A finished Task (Done, Failed or Cancelled) can be continued this way as a Chat.
     pub fn send(&self, id: &ConversationId, text: &str) -> Result<(), AgentError> {
+        if self.conversation(id).is_some_and(|record| record.connection == Connection::Acp) {
+            // Before taking the lock: a new version of the app may need a new adapter.
+            self.prepare(Some(id), &|_| {})?;
+        }
         let mut conversations = self.shared.conversations.lock().unwrap();
         let conversation = conversations.get_mut(id).ok_or(AgentError::UnknownConversation)?;
         if conversation.is_task() {
