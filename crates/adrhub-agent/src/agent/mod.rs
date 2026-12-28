@@ -15,6 +15,7 @@ use std::{
 use serde_json::{json, Value};
 
 use crate::{
+    acp::adapter::{self, Adapter, Progress},
     conversation::{
         AccessLevel, AgentKind, Connection, ConversationEvent, ConversationId, ConversationKind, ConversationState,
         Project, QuestionBatch,
@@ -80,6 +81,8 @@ pub struct AgentConfig {
     pub driver: Arc<dyn ProcessDriver>,
     /// The `claude` executable.
     pub program: PathBuf,
+    /// What the ACP Connection runs `program` through; downloaded when first used.
+    pub adapter: Arc<Adapter>,
     pub mcp_server: McpServer,
     pub hook: HookCommand,
     /// Where Answers are handed to the hook, one file per deferred question call.
@@ -108,6 +111,7 @@ impl AgentConfig {
             connection: Connection::default(),
             driver,
             program: installation::default_program(),
+            adapter: Arc::new(Adapter::pinned(std::env::temp_dir().join("provenance-acp-adapter"))),
             mcp_server,
             hook: HookCommand { program: app, args: vec!["agent-hook".into()] },
             answers_dir: std::env::temp_dir().join("provenance-answers"),
@@ -247,19 +251,46 @@ impl Agent {
         }
     }
 
-    /// Check that Claude Code is installed, new enough and signed in. Runs before the
-    /// first Conversation starts; call it earlier to report problems up front.
+    /// Check that Claude Code is installed, new enough for new Conversations and signed in.
+    /// Runs before the first one starts; call it earlier to report problems up front.
     pub fn check_installation(&self) -> Result<Installation, AgentError> {
+        self.check_installation_for(self.shared.config.connection)
+    }
+
+    fn check_installation_for(&self, connection: Connection) -> Result<Installation, AgentError> {
+        let minimum = match connection {
+            Connection::Headless => installation::MINIMUM_VERSION,
+            Connection::Acp => adapter::MINIMUM_CLAUDE,
+        };
         if let Some(i) = self.shared.installation.get() {
+            i.require(minimum)?;
             return Ok(i.clone());
         }
-        let found = installation::check(self.shared.config.driver.as_ref(), &self.shared.config.program)?;
+        let found = installation::check(self.shared.config.driver.as_ref(), &self.shared.config.program, minimum)?;
         Ok(self.shared.installation.get_or_init(|| found).clone())
+    }
+
+    /// Get ready to run `conversation`, or a new one: check Claude Code and, for ACP, install
+    /// its adapter, which can take minutes the first time. Starting does this by itself; call
+    /// it first to show progress.
+    pub fn prepare(
+        &self,
+        conversation: Option<&ConversationId>,
+        on_progress: &dyn Fn(Progress),
+    ) -> Result<(), AgentError> {
+        let connection = conversation
+            .and_then(|id| self.conversation(id))
+            .map_or(self.shared.config.connection, |record| record.connection);
+        self.check_installation_for(connection)?;
+        if connection == Connection::Acp {
+            self.shared.config.adapter.install(on_progress)?;
+        }
+        Ok(())
     }
 
     /// Start a Chat in `project`; the Agent waits for the first message.
     pub fn start_chat(&self, project: Project) -> Result<Started, AgentError> {
-        self.check_installation()?;
+        self.prepare(None, &|_| {})?;
         let id = ConversationId::new();
         let setup = self.chat_setup(&project);
         let mut conversations = self.shared.conversations.lock().unwrap();
@@ -268,7 +299,7 @@ impl Agent {
 
     /// Start a Task in `project` working towards `goal`, with nobody watching.
     pub fn start_task(&self, project: Project, goal: &str) -> Result<Started, AgentError> {
-        self.check_installation()?;
+        self.prepare(None, &|_| {})?;
         let id = ConversationId::new();
         let setup = self.task_setup(&id, &project);
         let mut conversations = self.shared.conversations.lock().unwrap();
@@ -282,7 +313,7 @@ impl Agent {
     /// Start a Task that can use no tool and reach no MCP server: it can only reply with text.
     /// Otherwise like [`Agent::start_task`].
     pub fn start_toolless_task(&self, project: Project, goal: &str) -> Result<Started, AgentError> {
-        self.check_installation()?;
+        self.prepare(None, &|_| {})?;
         let id = ConversationId::new();
         let mut conversations = self.shared.conversations.lock().unwrap();
         if conversations.values().any(|c| c.is_task() && c.record.project.id == project.id && !c.record.state.is_final()) {

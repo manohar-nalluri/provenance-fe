@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use adrhub_agent::{Agent, AgentError, ConversationEvent, ConversationId, Events, Project, ProjectId};
+use adrhub_agent::{acp::adapter::Progress, Agent, AgentError, ConversationEvent, ConversationId, Events, Project, ProjectId};
 use gpui::{AppContext, Context, FocusHandle, ScrollHandle, Task, Window};
 
 use self::draft::Draft;
@@ -33,6 +33,7 @@ pub const SEND_LABEL: &str = "Send";
 pub const STOP_LABEL: &str = "Stop";
 pub const CHECKING_LABEL: &str = "Checking Claude Code…";
 pub const THINKING_LABEL: &str = "Thinking…";
+pub const PREPARING_LABEL: &str = "Getting the Claude adapter (first use only)…";
 
 /// Whether the Agent can be used at all on this Mac.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +57,8 @@ struct Chat {
     conversation: Option<ConversationId>,
     transcript: Transcript,
     draft: Draft,
+    /// Shown instead of "Thinking…" while the Agent is being made ready.
+    preparing: Option<String>,
     /// Forwards the Conversation's events while it is followed.
     pump: Option<Task<()>>,
     sending: Option<Task<()>>,
@@ -148,6 +151,11 @@ impl ChatPane {
         self.current().map(|chat| &chat.transcript)
     }
 
+    /// What is being made ready before the Agent can answer, if anything.
+    pub fn preparing(&self) -> Option<&str> {
+        self.current().and_then(|chat| chat.preparing.as_deref())
+    }
+
     pub fn draft(&self) -> &str {
         self.current().map_or("", |chat| chat.draft.text())
     }
@@ -225,8 +233,23 @@ impl ChatPane {
         let conversation = chat.conversation.clone();
         let followed = chat.pump.is_some();
         let project = Project { id: selection.project, working_folder: path.clone() };
-        let job = cx.background_spawn(async move { open_and_send(&agent, conversation, followed, project, &text) });
+        let (tell, progress) = async_channel::unbounded();
+        let job = cx.background_spawn(async move {
+            let on_progress = |p| {
+                let _ = tell.try_send(p);
+            };
+            open_and_send(&agent, conversation, followed, project, &text, &on_progress)
+        });
         chat.sending = Some(cx.spawn(async move |this, cx| {
+            // Ends when the job does: it owns the sender.
+            while let Ok(progress) = progress.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    if let Some(chat) = pane.chats.get_mut(&path) {
+                        chat.preparing = Some(preparing_label(progress));
+                        cx.notify();
+                    }
+                });
+            }
             let opened = job.await;
             let _ = this.update(cx, |pane, cx| pane.sent(&path, opened, cx));
         }));
@@ -240,6 +263,7 @@ impl ChatPane {
             return;
         };
         chat.sending = None;
+        chat.preparing = None;
         if let Some(id) = opened.conversation {
             chat.conversation = Some(id.clone());
             if let Some(events) = opened.events {
@@ -354,6 +378,13 @@ struct Opened {
     result: Result<(), AgentError>,
 }
 
+fn preparing_label(progress: Progress) -> String {
+    match progress.total {
+        Some(total) if total > 0 => format!("{PREPARING_LABEL} {}%", progress.done * 100 / total),
+        _ => PREPARING_LABEL.to_owned(),
+    }
+}
+
 /// Starts the Chat or picks up a saved one, then sends `text`. Blocking; runs off the UI.
 fn open_and_send(
     agent: &Agent,
@@ -361,8 +392,12 @@ fn open_and_send(
     followed: bool,
     project: Project,
     text: &str,
+    on_progress: &dyn Fn(Progress),
 ) -> Opened {
     let known = conversation.filter(|id| agent.conversation(id).is_some());
+    if let Err(e) = agent.prepare(known.as_ref(), on_progress) {
+        return Opened { conversation: None, events: None, result: Err(e) };
+    }
     let opened = match known {
         Some(id) if followed => Ok((id, None)),
         Some(id) => agent.subscribe(&id).map(|events| (id, Some(events))),

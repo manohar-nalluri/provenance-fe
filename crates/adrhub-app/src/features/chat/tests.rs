@@ -31,6 +31,14 @@ fn agent(driver: &Arc<FakeDriver>) -> Agent {
 /// An Agent whose Conversation records live in `records`, so a second one picks them up
 /// the way the app does after a restart.
 fn agent_with(driver: &Arc<FakeDriver>, records: Option<&Path>) -> Agent {
+    let mut config = agent_config(driver);
+    if let Some(dir) = records {
+        config.records = Arc::new(adrhub_agent::records::JsonFileRecordStore::new(dir));
+    }
+    Agent::new(config).unwrap()
+}
+
+fn agent_config(driver: &Arc<FakeDriver>) -> AgentConfig {
     let mut config = AgentConfig::new(
         driver.clone(),
         McpServer {
@@ -41,10 +49,7 @@ fn agent_with(driver: &Arc<FakeDriver>, records: Option<&Path>) -> Agent {
         },
     );
     config.program = "claude".into();
-    if let Some(dir) = records {
-        config.records = Arc::new(adrhub_agent::records::JsonFileRecordStore::new(dir));
-    }
-    Agent::new(config).unwrap()
+    config
 }
 
 fn selection(path: &str) -> Selection {
@@ -467,4 +472,52 @@ fn clicking_the_empty_input_should_keep_the_placeholder_and_caret_in_view(cx: &m
     let (offset, max) = pane.read_with(vcx, |p, _| (p.scroll_input.offset(), p.scroll_input.max_offset()));
     assert_eq!(max.y, gpui::px(0.0), "the placeholder wraps and overflows the one-line box");
     assert_eq!(offset.y, gpui::px(0.0), "the box scrolled away from the caret");
+}
+
+/// 84 of 200 bytes arrive, then the connection breaks.
+struct BrokenDownload;
+
+impl adrhub_agent::acp::adapter::Download for BrokenDownload {
+    fn open(&self, _: &str) -> Result<(Box<dyn std::io::Read>, Option<u64>), String> {
+        Ok((Box::new(BrokenBody { sent: false }), Some(200)))
+    }
+}
+
+struct BrokenBody {
+    sent: bool,
+}
+
+impl std::io::Read for BrokenBody {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        if std::mem::replace(&mut self.sent, true) {
+            return Err(std::io::Error::other("connection lost"));
+        }
+        Ok(84)
+    }
+}
+
+#[gpui::test]
+fn getting_the_acp_adapter_shows_progress_and_a_failure_is_explained(cx: &mut TestAppContext) {
+    use adrhub_agent::{Connection, acp::adapter::{Adapter, Release}};
+    let dir = TempDir::new().unwrap();
+    let mut config = agent_config(&Arc::new(FakeDriver::new()));
+    config.connection = Connection::Acp;
+    config.adapter = Arc::new(Adapter::new(dir.path(), Release::pinned(), Arc::new(BrokenDownload)));
+    let pane = open(cx, Ok(Agent::new(config).unwrap()), None);
+    select(cx, &pane, Some("/r/shop"));
+    let shown = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = shown.clone();
+    let _watching = cx.update(|cx| {
+        cx.observe(&pane, move |pane, cx| seen.borrow_mut().push(pane.read(cx).preparing().map(String::from)))
+    });
+
+    send(cx, &pane, "Hello");
+    settle(cx, &pane, turn_over);
+
+    let shown = shown.borrow();
+    assert!(shown.contains(&Some(format!("{PREPARING_LABEL} 0%"))), "{shown:?}");
+    assert!(shown.contains(&Some(format!("{PREPARING_LABEL} 42%"))), "{shown:?}");
+    assert_eq!(shown.last(), Some(&None));
+    let last = pane.read_with(cx, |p, _| p.transcript().unwrap().entries.last().cloned());
+    assert!(matches!(&last, Some(Entry::Error(why)) if why.contains("could not download the Claude adapter")), "{last:?}");
 }

@@ -1,6 +1,7 @@
 //! The ACP Connection: talks to an Agent over the Agent Client Protocol, version 1
 //! (Manohar-ADR-005).
 
+pub mod adapter;
 pub mod boundary;
 mod session;
 

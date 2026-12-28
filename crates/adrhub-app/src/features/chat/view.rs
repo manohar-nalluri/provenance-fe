@@ -207,7 +207,8 @@ impl Render for ChatPane {
             });
         }
         if running && !matches!(transcript.entries.last(), Some(Entry::Agent(_))) {
-            lines.push(muted_line(THINKING_LABEL.to_owned()).into_any_element());
+            let label = self.preparing().unwrap_or(THINKING_LABEL).to_owned();
+            lines.push(muted_line(label).into_any_element());
         }
 
         let body = div()

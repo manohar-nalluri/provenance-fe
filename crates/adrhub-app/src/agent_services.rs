@@ -13,6 +13,7 @@
 //! - `conflict-resolver/`: the empty folder the Agent runs in when it settles a Sync conflict;
 //! - `waiting/`: what each waiting Task had seen, for the changed-files notice;
 //! - `initial-upload-gate.json`: which Projects' Initial Uploads are held;
+//! - `acp-adapter/`: the Claude adapter the ACP Connection runs, downloaded when first used;
 //! - `developer-settings.json`: optional, written by hand. `{"connection": "acp"}` starts new
 //!   Conversations over ACP instead of Headless (Manohar-ADR-005). Read at launch.
 
@@ -27,7 +28,7 @@ use std::{
 };
 
 use adrhub_agent::{
-    driver::SystemDriver, records::JsonFileRecordStore, Agent, AgentConfig, AgentError, Connection, HookCommand,
+    acp::adapter::Adapter, driver::SystemDriver, records::JsonFileRecordStore, Agent, AgentConfig, AgentError, Connection, HookCommand,
     McpServer,
 };
 
@@ -152,6 +153,7 @@ impl AgentServices {
         };
         let mut agent_config = AgentConfig::new(Arc::new(SystemDriver), mcp);
         agent_config.connection = DeveloperSettings::load(data_dir).connection;
+        agent_config.adapter = Arc::new(Adapter::pinned(data_dir.join("acp-adapter")));
         agent_config.records = Arc::new(JsonFileRecordStore::new(data_dir.join("conversations")));
         agent_config.answers_dir = answers;
         // Enforcement Hooks in managed settings still run inside Tasks; this lets them skip.
