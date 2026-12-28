@@ -92,8 +92,11 @@ impl<F: Fn(Report)> Reports<F> {
                 Report::TurnEnded { interrupted: false, outcome: TurnOutcome::Failed(explain(failure)) }
             }
             SessionEvent::Closed => match self.ended_by.lock().unwrap().take() {
-                Some(failure) => Report::Exited { clean: false, reason: explain(failure) },
-                None => Report::Exited { clean: true, reason: "the Agent stopped unexpectedly".into() },
+                Some(failure) => {
+                    let lost = failure.kind == FailureKind::Connection;
+                    Report::Exited { clean: false, lost, reason: explain(failure) }
+                }
+                None => Report::Exited { clean: true, lost: false, reason: "the Agent stopped unexpectedly".into() },
             },
         };
         (self.on_report)(report);
@@ -103,9 +106,14 @@ impl<F: Fn(Report)> Reports<F> {
 fn explain(failure: Failure) -> String {
     match failure.kind {
         FailureKind::SignedOut => AgentError::SignedOut.to_string(),
+        FailureKind::UsageLimit => format!("your usage limit is reached, so the Agent cannot go on for now: {}", failure.message),
         FailureKind::Agent => format!("the Agent reported an error: {}", failure.message),
         FailureKind::Safety | FailureKind::Connection => failure.message,
     }
+}
+
+pub(super) fn is_toolless(record: &ConversationRecord) -> bool {
+    record.setup.tools.as_ref().is_some_and(Vec::is_empty)
 }
 
 impl Agent {
@@ -123,7 +131,7 @@ impl Agent {
                 .chain(config.acp_task_headers.iter().cloned())
                 .collect(),
         };
-        let toolless = record.setup.tools.as_ref().is_some_and(Vec::is_empty);
+        let toolless = is_toolless(record);
         let mut env = vec![(CLAUDE_VARIABLE.to_owned(), config.program.display().to_string())];
         if let (Some(name), ConversationKind::Task) = (&config.task_env, record.kind) {
             env.push((name.clone(), record.id.to_string()));

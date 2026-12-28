@@ -87,6 +87,8 @@ pub enum FailureKind {
     /// The read-only limits could not be confirmed, or stopped holding.
     Safety,
     SignedOut,
+    /// The User's usage limit is reached; trying again would only fail.
+    UsageLimit,
     /// The process stopped or the connection broke.
     Connection,
     /// The Agent reported an error.
@@ -410,13 +412,34 @@ fn failure(error: &agent_client_protocol::Error, cx: &ConnectionTo<Agent>) -> Fa
     if cx.is_incoming_closed() || agent_client_protocol::is_incoming_transport_closed(error) {
         return connection_lost();
     }
-    let kind = if error.code == ErrorCode::AuthRequired { FailureKind::SignedOut } else { FailureKind::Agent };
     let detail = error.data.as_ref().and_then(|d| d["details"].as_str().or(d.as_str()));
     let message = match detail {
         Some(detail) => format!("{}: {detail}", error.message),
         None => error.message.clone(),
     };
-    Failure { kind, message }
+    Failure { kind: failure_kind(error, &message), message }
+}
+
+/// ACP's "Quota exceeded".
+const QUOTA_EXCEEDED: i64 = -32003;
+
+/// Agents say what went wrong in the error's code, in `errorKind` (the Claude adapter), or only
+/// in words.
+fn failure_kind(error: &agent_client_protocol::Error, message: &str) -> FailureKind {
+    let raw = serde_json::to_value(error).unwrap_or_default();
+    let said = |words: &[&str]| words.iter().any(|w| message.to_lowercase().contains(w));
+    match raw["data"]["errorKind"].as_str().unwrap_or_default() {
+        _ if error.code == ErrorCode::AuthRequired => FailureKind::SignedOut,
+        "authentication_failed" => FailureKind::SignedOut,
+        "rate_limit" | "billing_error" => FailureKind::UsageLimit,
+        _ if raw["code"] == QUOTA_EXCEEDED => FailureKind::UsageLimit,
+        "transport_lost" | "worker_shutdown" => FailureKind::Connection,
+        // The adapter outlives the Claude Code it runs, and says so in words only.
+        _ if said(&["process exited unexpectedly", "session has ended", "unable to connect", "connection error"]) => {
+            FailureKind::Connection
+        }
+        _ => FailureKind::Agent,
+    }
 }
 
 /// Runs the connection until the session ends. An error is why it failed.

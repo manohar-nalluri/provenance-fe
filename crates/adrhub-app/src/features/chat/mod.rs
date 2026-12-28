@@ -31,6 +31,7 @@ pub const INPUT_PLACEHOLDER: &str = "Ask about this repository…";
 pub const NEW_CHAT_LABEL: &str = "New chat";
 pub const SEND_LABEL: &str = "Send";
 pub const STOP_LABEL: &str = "Stop";
+pub const RETRY_LABEL: &str = "Retry";
 pub const CHECKING_LABEL: &str = "Checking Claude Code…";
 pub const THINKING_LABEL: &str = "Thinking…";
 pub const PREPARING_LABEL: &str = "Getting the Claude adapter (first use only)…";
@@ -153,7 +154,7 @@ impl ChatPane {
 
     /// What is being made ready before the Agent can answer, if anything.
     pub fn preparing(&self) -> Option<&str> {
-        self.current().and_then(|chat| chat.preparing.as_deref())
+        self.current().and_then(|chat| chat.preparing.as_deref().or(chat.transcript.waiting.as_deref()))
     }
 
     pub fn draft(&self) -> &str {
@@ -225,11 +226,40 @@ impl ChatPane {
         let (Some(selection), Some(agent)) = (self.selection.clone(), self.agent.clone()) else {
             return;
         };
-        let path = selection.path.clone();
-        let chat = self.chats.entry(path.clone()).or_default();
+        let chat = self.chats.entry(selection.path.clone()).or_default();
         chat.transcript.push_user(&text);
         chat.draft = Draft::default();
         self.marked = None;
+        self.deliver(selection, agent, text, cx);
+    }
+
+    /// Whether the User may send their last message again, because its turn broke off.
+    pub fn can_retry(&self) -> bool {
+        self.can_send() && self.current().is_some_and(|chat| chat.transcript.can_retry)
+    }
+
+    /// Sends the last message of the Selected repository's Current Chat again.
+    pub fn retry(&mut self, cx: &mut Context<Self>) {
+        if !self.can_retry() {
+            return;
+        }
+        let (Some(selection), Some(agent)) = (self.selection.clone(), self.agent.clone()) else {
+            return;
+        };
+        let Some(chat) = self.chats.get_mut(&selection.path) else {
+            return;
+        };
+        let Some(text) = chat.transcript.last_message().map(str::to_owned) else {
+            return;
+        };
+        chat.transcript.begin_turn();
+        self.deliver(selection, agent, text, cx);
+    }
+
+    /// Hands `text` to the Agent off the UI thread.
+    fn deliver(&mut self, selection: Selection, agent: Agent, text: String, cx: &mut Context<Self>) {
+        let path = selection.path.clone();
+        let chat = self.chats.entry(path.clone()).or_default();
         let conversation = chat.conversation.clone();
         let followed = chat.pump.is_some();
         let project = Project { id: selection.project, working_folder: path.clone() };

@@ -27,7 +27,7 @@ impl Agent {
             )?),
         };
         conversation.next_generation += 1;
-        conversation.process = Some(Live { generation, link, handoff: None, outcome: None, cancelled: false });
+        conversation.process = Some(Live { generation, link, handoff: None, outcome: None, cancelled: false, session: None });
         Ok(())
     }
 
@@ -53,16 +53,26 @@ impl Agent {
 
 impl Shared {
     /// Applies a report, unless it is from an earlier process than the current one.
-    fn on_report(&self, id: &ConversationId, generation: u64, report: Report) {
+    fn on_report(self: &Arc<Self>, id: &ConversationId, generation: u64, report: Report) {
         let mut conversations = self.conversations.lock().unwrap();
         let Some(c) = conversations.get_mut(id) else { return };
         if c.process.as_ref().map(|p| p.generation) != Some(generation) {
             return;
         }
+        if !matches!(report, Report::Ready { .. } | Report::Exited { .. }) {
+            c.turn.replied = true;
+            if let Some(session) = c.process.as_mut().and_then(|live| live.session.take())
+                && c.record.agent_session.as_ref() != Some(&session)
+            {
+                c.record.agent_session = Some(session);
+                c.save();
+            }
+        }
         match report {
             Report::Ready { session_id } => {
-                c.record.agent_session = Some(session_id);
-                c.save();
+                if let Some(live) = c.process.as_mut() {
+                    live.session = Some(session_id);
+                }
             }
             Report::Text(text) => c.emit(ConversationEvent::TextDelta(text)),
             Report::Tool { name, target } => c.emit(ConversationEvent::ToolActivity { tool: name, target }),
@@ -86,16 +96,20 @@ impl Shared {
                     }
                 }
             }
-            Report::Exited { clean, reason } => self.on_exit(c, clean, reason),
+            Report::Exited { clean, lost, reason } => self.on_exit(c, clean, lost, reason),
         }
     }
 
-    fn on_exit(&self, c: &mut Conversation, clean: bool, reason: String) {
+    fn on_exit(self: &Arc<Self>, c: &mut Conversation, clean: bool, lost: bool, reason: String) {
         let live = c.process.take().expect("live process");
         if let Some(tool_use_id) = &live.handoff {
             if let Err(e) = hook::remove_handoff(&self.config.answers_dir, tool_use_id) {
                 c.emit(ConversationEvent::Error(format!("could not remove handed-over Answers: {e}")));
             }
+        }
+        if lost && !live.cancelled {
+            self.on_lost(c, reason);
+            return;
         }
         match c.record.kind {
             ConversationKind::Chat => {

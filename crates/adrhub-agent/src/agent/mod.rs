@@ -4,6 +4,7 @@ mod acp;
 mod headless;
 mod link;
 mod process;
+mod retry;
 mod setup;
 
 use std::{
@@ -104,6 +105,9 @@ pub struct AgentConfig {
     pub task_env: Option<String>,
     /// More headers for the ADR Hub calls of a Task over ACP, which cannot ask Questions.
     pub acp_task_headers: Vec<(String, String)>,
+    /// How long to wait before each new try after an ACP connection broke off. There are as
+    /// many tries as waits.
+    pub retry_waits: Vec<Duration>,
 }
 
 impl AgentConfig {
@@ -126,6 +130,7 @@ impl AgentConfig {
             resume_notice: None,
             task_env: None,
             acp_task_headers: vec![],
+            retry_waits: [5, 30, 120].map(Duration::from_secs).to_vec(),
         }
     }
 }
@@ -155,6 +160,24 @@ struct Conversation {
     process: Option<Live>,
     next_generation: u64,
     subscribers: Vec<async_channel::Sender<ConversationEvent>>,
+    turn: Turn,
+    /// The try that is due after a wait; anything else that happens meanwhile clears it.
+    retry_due: Option<u64>,
+}
+
+/// The turn the Agent is taking, as far as needed to try it again.
+#[derive(Default)]
+struct Turn {
+    prompt: String,
+    /// Whether the Agent has said or done anything in it.
+    replied: bool,
+    retries: usize,
+}
+
+impl Turn {
+    fn new(prompt: &str) -> Self {
+        Self { prompt: prompt.to_owned(), ..Self::default() }
+    }
 }
 
 struct Live {
@@ -165,11 +188,14 @@ struct Live {
     /// How a Task's run ended, decided from its result and applied once it exits.
     outcome: Option<TurnOutcome>,
     cancelled: bool,
+    /// The Agent's own id for its session, kept once it has done something in it: a session
+    /// without a message may not be there to resume.
+    session: Option<String>,
 }
 
 impl Conversation {
     fn new(record: ConversationRecord, records: Arc<dyn RecordStore>) -> Self {
-        Self { record, records, process: None, next_generation: 0, subscribers: vec![] }
+        Self { record, records, process: None, next_generation: 0, subscribers: vec![], turn: Turn::default(), retry_due: None }
     }
 
     fn emit(&mut self, event: ConversationEvent) {
@@ -363,6 +389,7 @@ impl Agent {
         let events = conversation.subscribe();
         self.spawn(&mut conversation, Launch::Start)?;
         if let Some(goal) = goal {
+            conversation.turn = Turn::new(goal);
             if let Err(e) = conversation.link()?.prompt(goal) {
                 // Never leave a process running for a Conversation that was not created.
                 if let Some(mut live) = conversation.process.take() {
@@ -402,6 +429,8 @@ impl Agent {
             conversation.save();
             self.spawn(conversation, Launch::Resume)?;
         }
+        conversation.retry_due = None;
+        conversation.turn = Turn::new(text);
         conversation.link()?.prompt(text)?;
         conversation.set_state(ConversationState::Running);
         Ok(())
@@ -411,6 +440,10 @@ impl Agent {
     pub fn interrupt(&self, id: &ConversationId) -> Result<(), AgentError> {
         let mut conversations = self.shared.conversations.lock().unwrap();
         let conversation = conversations.get_mut(id).ok_or(AgentError::UnknownConversation)?;
+        if conversation.retry_due.take().is_some() {
+            conversation.emit(ConversationEvent::TurnEnded { interrupted: true });
+            conversation.set_state(ConversationState::Idle);
+        }
         if conversation.process.is_none() || conversation.record.state != ConversationState::Running {
             return Ok(());
         }
@@ -490,6 +523,7 @@ impl Agent {
                 live.link.terminate()?;
             }
             None => {
+                conversation.retry_due = None;
                 conversation.record.pending = None;
                 conversation.record.answers.clear();
                 conversation.set_state(ConversationState::Cancelled);

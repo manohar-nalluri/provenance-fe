@@ -29,7 +29,8 @@ pub(super) enum Report {
     Tool { name: String, target: Option<String> },
     PermissionRequested(PermissionRequest),
     TurnEnded { interrupted: bool, outcome: TurnOutcome },
-    Exited { clean: bool, reason: String },
+    /// `lost`: the process or its connection broke off, so trying again may help.
+    Exited { clean: bool, lost: bool, reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]

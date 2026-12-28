@@ -1,6 +1,6 @@
 //! Conversation identity, states and the event stream's event kinds.
 
-use std::{fmt, path::PathBuf};
+use std::{fmt, path::PathBuf, time::Duration};
 
 pub use adrhub_domain::ProjectId;
 use serde::{Deserialize, Serialize};
@@ -176,6 +176,11 @@ pub enum ConversationEvent {
     /// A Chat needs the User to approve or deny something (never sent for Tasks).
     PermissionRequested(PermissionRequest),
     StateChanged(ConversationState),
+    /// The connection to the Agent broke off; the turn is tried again after a wait (ACP only).
+    /// Anything the Agent said in it so far will be said again or continued.
+    Retrying { attempt: u32, of: u32, after: Duration },
+    /// A Chat's turn broke off and is not tried again by itself; the User may send it again.
+    RetryOffered,
     /// A Task waiting for Answers will soon be Expired, at `expires_at` (Unix seconds).
     ExpiryWarning { expires_at: u64 },
     Error(String),

@@ -562,3 +562,38 @@ fn getting_the_acp_adapter_shows_progress_and_a_failure_is_explained(cx: &mut Te
     let last = pane.read_with(cx, |p, _| p.transcript().unwrap().entries.last().cloned());
     assert!(matches!(&last, Some(Entry::Error(why)) if why.contains("could not download the Claude adapter")), "{last:?}");
 }
+
+#[gpui::test]
+fn a_reply_that_broke_off_offers_a_retry_that_sends_the_message_again_once(cx: &mut TestAppContext) {
+    use adrhub_agent::{Connection, fake_acp::{FakeAcpAgent, Step}};
+    let acp = Arc::new(FakeAcpAgent::with_turns([vec![Step::text("Beca"), Step::Exit], vec![Step::text("Because.")]]));
+    let mut config = agent_config(&acp);
+    config.connection = Connection::Acp;
+    let pane = open(cx, Ok(Agent::new(config).unwrap()), None);
+    select(cx, &pane, Some("/r/shop"));
+    send(cx, &pane, "Why?");
+    settle(cx, &pane, |p| p.can_retry());
+
+    pane.update(cx, |p, cx| {
+        p.retry(cx);
+        assert!(!p.can_retry() && p.is_running());
+        p.retry(cx);
+    });
+    settle(cx, &pane, |p| !p.is_running());
+    let entries = pane.read_with(cx, |p, _| p.transcript().unwrap().entries.clone());
+    assert_eq!(entries.iter().filter(|e| matches!(e, Entry::User(_))).count(), 1, "the message is not shown twice");
+    assert_eq!(entries.last(), Some(&Entry::Agent("Because.".into())));
+    assert_eq!(acp.params("session/prompt").len(), 2);
+    assert!(!pane.read_with(cx, |p, _| p.can_retry()));
+}
+
+#[test]
+fn waiting_to_try_again_is_shown_until_something_happens() {
+    let mut t = Transcript::default();
+    t.push_user("Why?");
+    t.apply(ConversationEvent::Retrying { attempt: 2, of: 3, after: Duration::from_secs(30) });
+    assert_eq!(t.waiting.as_deref(), Some("Connection lost. Trying again in 30 s (2 of 3)…"));
+    assert!(t.running);
+    t.apply(ConversationEvent::TextDelta("Because".into()));
+    assert_eq!(t.waiting, None);
+}

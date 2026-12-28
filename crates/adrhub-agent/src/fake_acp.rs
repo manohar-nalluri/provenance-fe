@@ -34,6 +34,8 @@ pub enum Step {
     UntilCancelled,
     /// Ends the turn with a JSON-RPC error.
     Fail { code: i64, message: String },
+    /// Ends the turn with a JSON-RPC error that carries `data`.
+    FailWith { code: i64, message: String, data: Value },
     /// The process stops.
     Exit,
 }
@@ -300,6 +302,13 @@ impl Process {
                     run.steps.clear();
                     if let Some(id) = run.prompt.take() {
                         run.say(json!({"id": id, "error": {"code": code, "message": message}}));
+                    }
+                    return;
+                }
+                Step::FailWith { code, message, data } => {
+                    run.steps.clear();
+                    if let Some(id) = run.prompt.take() {
+                        run.say(json!({"id": id, "error": {"code": code, "message": message, "data": data}}));
                     }
                     return;
                 }

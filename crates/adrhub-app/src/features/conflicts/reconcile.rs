@@ -186,6 +186,21 @@ impl Reconciliation {
         self.outcome.undecided.lock().unwrap().get(project).cloned()
     }
 
+    /// Why the Task holding `project`'s Initial Upload is over without being Done; `None` while
+    /// it goes on.
+    pub fn stopped(&self, project: &ProjectId) -> Option<String> {
+        let GateStatus::Held { task } = self.gate.status(project) else { return None };
+        match self.agent.state(&task) {
+            Some(ConversationState::Failed { reason }) => Some(reason),
+            Some(ConversationState::Cancelled) => Some("it was cancelled".to_owned()),
+            Some(ConversationState::Expired) => Some("it waited too long for Answers".to_owned()),
+            // The User went on with it as a Chat.
+            Some(ConversationState::Idle) => Some("it became a Chat".to_owned()),
+            None => Some("its record is gone".to_owned()),
+            Some(ConversationState::Running | ConversationState::WaitingForAnswers | ConversationState::Done) => None,
+        }
+    }
+
     /// Call after the User settles an Import conflict of `project`: once none is open, the
     /// Initial Upload is released and the Project is marked Reconciled if nothing else is
     /// undecided.

@@ -35,6 +35,7 @@ pub fn config(driver: &Arc<FakeDriver>) -> AgentConfig {
     config.program = "claude".into();
     // Tests never download the real one.
     config.adapter = Arc::new(Adapter::at("claude-agent-acp"));
+    config.retry_waits = vec![Duration::from_millis(1); 3];
     config
 }
 
@@ -118,6 +119,8 @@ pub fn outline(events: &[ConversationEvent]) -> Vec<String> {
             ConversationEvent::PermissionRequested(p) => format!("permission {}", p.tool),
             ConversationEvent::StateChanged(_) => continue,
             ConversationEvent::ExpiryWarning { .. } => "expiry warning".into(),
+            ConversationEvent::Retrying { attempt, of, .. } => format!("retrying {attempt} of {of}"),
+            ConversationEvent::RetryOffered => "retry offered".into(),
             ConversationEvent::Error(m) => format!("error {m}"),
         };
         if out.last() != Some(&item) || item != "text" {

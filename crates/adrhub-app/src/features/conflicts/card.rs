@@ -93,6 +93,8 @@ fn conflict_row(conflict: &ImportConflict, settling: bool) -> ImportConflictRow 
 #[derive(Debug, Clone, Copy)]
 pub struct CardInputs<'a> {
     pub gate: &'a GateStatus,
+    /// Why the last Task ended without being Done, if it did.
+    pub stopped: Option<&'a str>,
     /// Files the last finished Task left undecided; `None` before any finished.
     pub undecided: Option<&'a [String]>,
     /// `None` while it is being read, or if it could not be.
@@ -177,7 +179,7 @@ fn files(n: usize) -> String {
 
 /// Builds the card from where reconciliation stands.
 pub fn card_model(inputs: CardInputs) -> CardModel {
-    let running = matches!(inputs.gate, GateStatus::Held { .. });
+    let running = matches!(inputs.gate, GateStatus::Held { .. }) && inputs.stopped.is_none();
     let reconciled = inputs.enforcement.is_some_and(|e| e.reconciled);
     let undecided: Vec<String> = match inputs.undecided {
         // The files of Import conflicts are shown with their conflict.
@@ -190,6 +192,11 @@ pub fn card_model(inputs: CardInputs) -> CardModel {
         (
             Tone::Working,
             "Reconciling… A Task is deciding how each file comes into ADR Hub; the Initial Upload waits.".to_owned(),
+        )
+    } else if let Some(why) = inputs.stopped {
+        (
+            Tone::Warning,
+            format!("Reconciliation stopped: {why}. What it decided is kept; reconcile again to go on with the rest."),
         )
     } else if inputs.enforcement.is_none() {
         (Tone::Warning, "Could not read this repository's reconciliation from the Local DB.".to_owned())
@@ -223,7 +230,7 @@ pub fn card_model(inputs: CardInputs) -> CardModel {
     };
     let reconcile = match () {
         _ if running => None,
-        _ if reconciled || inputs.undecided.is_some() => Some(RECONCILE_AGAIN_LABEL),
+        _ if reconciled || inputs.stopped.is_some() || inputs.undecided.is_some() => Some(RECONCILE_AGAIN_LABEL),
         _ => Some(RECONCILE_LABEL),
     };
     let imported = inputs.enforcement.map_or(&[][..], |e| &e.imported[..]);
@@ -264,7 +271,7 @@ mod tests {
     }
 
     fn inputs<'a>(gate: &'a GateStatus, enforcement: Option<&'a Enforcement>) -> CardInputs<'a> {
-        CardInputs { gate, undecided: None, enforcement, conflicts: &[], settling: None, confirming_cleanup: false, message: None }
+        CardInputs { gate, stopped: None, undecided: None, enforcement, conflicts: &[], settling: None, confirming_cleanup: false, message: None }
     }
 
     #[test]
@@ -331,6 +338,16 @@ mod tests {
         });
         assert!(model.conflicts[0].choices.is_empty() && !model.conflicts[1].choices.is_empty());
         assert!(model.texts().contains(&SETTLING_LABEL.to_owned()));
+    }
+
+    #[test]
+    fn a_task_that_failed_says_why_and_can_be_started_again() {
+        let held = GateStatus::Held { task: ConversationId("t-1".into()) };
+        let local = Enforcement::default();
+        let model = card_model(CardInputs { stopped: Some("your usage limit is reached"), ..inputs(&held, Some(&local)) });
+        assert_eq!(model.tone, Tone::Warning);
+        assert!(model.status.contains("your usage limit is reached"), "{}", model.status);
+        assert_eq!(model.reconcile, Some(RECONCILE_AGAIN_LABEL));
     }
 
     #[test]

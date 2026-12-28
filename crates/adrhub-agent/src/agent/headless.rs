@@ -103,7 +103,7 @@ impl<F: Fn(Report)> Reader<F> {
             }
         }
         let status = control.wait().unwrap_or(ExitStatus { code: None });
-        (self.on_report)(Report::Exited { clean: status.success(), reason: exit_reason(status) });
+        (self.on_report)(Report::Exited { clean: status.success(), lost: false, reason: exit_reason(status) });
     }
 
     /// Never holds the wire while reporting: the receiver may be writing to it.

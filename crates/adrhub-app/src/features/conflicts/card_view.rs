@@ -32,6 +32,8 @@ const POLL_EVERY: Duration = Duration::from_secs(2);
 /// What the card reads and does. Calls block; the card makes them off the UI thread.
 pub trait CardBackend: Send + Sync + 'static {
     fn gate(&self, project: &ProjectId) -> GateStatus;
+    /// Why the last Task ended without being Done, if it did.
+    fn stopped(&self, project: &ProjectId) -> Option<String>;
     fn undecided(&self, project: &ProjectId) -> Option<Vec<String>>;
     fn enforcement(&self, repo: &Path) -> Result<Enforcement, String>;
     fn import_conflicts(&self, repo: &Path) -> Result<Vec<ImportConflict>, String>;
@@ -53,6 +55,10 @@ pub struct AppCardBackend {
 impl CardBackend for AppCardBackend {
     fn gate(&self, project: &ProjectId) -> GateStatus {
         self.gate.status(project)
+    }
+
+    fn stopped(&self, project: &ProjectId) -> Option<String> {
+        self.reconciliation.stopped(project)
     }
 
     fn undecided(&self, project: &ProjectId) -> Option<Vec<String>> {
@@ -109,6 +115,7 @@ pub fn repo_relative(repo: &Path, picked: &Path) -> Result<String, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Snapshot {
     gate: GateStatus,
+    stopped: Option<String>,
     undecided: Option<Vec<String>>,
     enforcement: Option<Enforcement>,
     conflicts: Vec<ImportConflict>,
@@ -157,6 +164,7 @@ impl ReconciliationCard {
         let gate = snapshot.map_or(GateStatus::NotStarted, |s| s.gate.clone());
         Some(card_model(CardInputs {
             gate: &gate,
+            stopped: snapshot.and_then(|s| s.stopped.as_deref()),
             undecided: snapshot.and_then(|s| s.undecided.as_deref()),
             enforcement: snapshot.and_then(|s| s.enforcement.as_ref()),
             conflicts: snapshot.map_or(&[], |s| &s.conflicts),
@@ -175,6 +183,7 @@ impl ReconciliationCard {
         let read = cx.background_spawn(async move {
             Snapshot {
                 gate: backend.gate(&project.id),
+                stopped: backend.stopped(&project.id),
                 undecided: backend.undecided(&project.id),
                 enforcement: backend.enforcement(&project.working_folder).ok(),
                 conflicts: backend.import_conflicts(&project.working_folder).unwrap_or_default(),
@@ -187,7 +196,7 @@ impl ReconciliationCard {
                 if card.project != for_project {
                     return;
                 }
-                let running = matches!(snapshot.gate, GateStatus::Held { .. });
+                let running = matches!(snapshot.gate, GateStatus::Held { .. }) && snapshot.stopped.is_none();
                 // Settled ones are gone from what was just read.
                 if !card.settling.as_ref().is_some_and(|id| snapshot.conflicts.iter().any(|c| c.id == *id)) {
                     card.settling = None;
@@ -241,6 +250,7 @@ impl ReconciliationCard {
         if let Some(snapshot) = &mut self.snapshot {
             // Shown as running at once; the next read confirms it.
             snapshot.gate = GateStatus::Held { task: adrhub_agent::ConversationId(String::new()) };
+            snapshot.stopped = None;
         }
         self.message = None;
         self.run(None, |backend, project| backend.reconcile(project), cx);
@@ -525,6 +535,9 @@ mod tests {
     impl CardBackend for FakeBackend {
         fn gate(&self, _: &ProjectId) -> GateStatus {
             self.gate.lock().unwrap().clone()
+        }
+        fn stopped(&self, _: &ProjectId) -> Option<String> {
+            None
         }
         fn undecided(&self, _: &ProjectId) -> Option<Vec<String>> {
             None

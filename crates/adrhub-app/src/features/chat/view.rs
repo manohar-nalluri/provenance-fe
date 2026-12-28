@@ -17,7 +17,7 @@ use gpui::{
 
 use super::{
     Availability, ChatPane, CHECKING_LABEL, Decision, Entry, INPUT_PLACEHOLDER, NEW_CHAT_LABEL,
-    NO_SELECTION_PLACEHOLDER, Permission, THINKING_LABEL,
+    NO_SELECTION_PLACEHOLDER, Permission, RETRY_LABEL, THINKING_LABEL,
     input::{CaretText, InputCapture},
 };
 use crate::{
@@ -209,6 +209,11 @@ impl Render for ChatPane {
         if running && !matches!(transcript.entries.last(), Some(Entry::Agent(_))) {
             let label = self.preparing().unwrap_or(THINKING_LABEL).to_owned();
             lines.push(muted_line(label).into_any_element());
+        }
+        if self.can_retry() {
+            let retry = button("chat-retry", RETRY_LABEL, false)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx)));
+            lines.push(div().flex().child(retry).into_any_element());
         }
 
         let body = div()

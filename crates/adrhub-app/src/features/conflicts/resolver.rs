@@ -14,7 +14,8 @@ use adrhub_mcp::{AdrDoc, Choice, conflict::ConflictDoc, conflict::ConflictKind};
 use async_channel::TryRecvError;
 use serde_json::Value;
 
-/// How long the Agent has to answer before the conflict is left open.
+/// How long the Agent has to answer, tries after a lost connection included, before the
+/// conflict is left open.
 pub const AGENT_WAIT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// How long a Task that is being stopped gets to end, so the next conflict can start one.
@@ -100,6 +101,14 @@ impl AgentConflictResolver {
                 }
                 Ok(ConversationEvent::QuestionsAsked(_)) => {
                     break Err("the Agent asked a question instead of deciding".to_owned());
+                }
+                // The limit covers every try, so Sync never waits longer than it did before
+                // there were any: a try that could not start in time is not waited for.
+                Ok(ConversationEvent::Retrying { after, .. }) => {
+                    if Instant::now() + after >= deadline {
+                        break Err("the connection to the Agent was lost".to_owned());
+                    }
+                    text.clear();
                 }
                 Ok(ConversationEvent::Error(message)) => {
                     break Err(format!("the Agent failed: {message}"));
@@ -325,6 +334,15 @@ mod tests {
     }
 
     fn resolver_on(driver: Arc<dyn ProcessDriver>, connection: Connection, wait: Duration) -> AgentConflictResolver {
+        resolver_with(driver, connection, wait, vec![Duration::from_millis(1); 3])
+    }
+
+    fn resolver_with(
+        driver: Arc<dyn ProcessDriver>,
+        connection: Connection,
+        wait: Duration,
+        retry_waits: Vec<Duration>,
+    ) -> AgentConflictResolver {
         let mcp = McpServer {
             url: "http://127.0.0.1:7419/mcp".into(),
             task_header: adrhub_mcp::TASK_HEADER.into(),
@@ -333,6 +351,7 @@ mod tests {
         };
         let mut config = AgentConfig::new(driver, mcp);
         config.connection = connection;
+        config.retry_waits = retry_waits;
         config.adapter = Arc::new(Adapter::at("claude-agent-acp"));
         config.program = "claude".into();
         config.hook = HookCommand {
@@ -552,6 +571,29 @@ mod tests {
         let silent = FakeAcpAgent::with_turns([vec![Step::UntilCancelled]]);
         let resolver = resolver_on(Arc::new(silent), Connection::Acp, Duration::from_millis(100));
         assert!(matches!(resolver.decide(&conflict()), Verdict::Unresolved { reason } if reason.contains("in time")));
+    }
+
+    #[test]
+    fn a_lost_connection_is_tried_again_and_only_the_last_reply_counts() {
+        let agent = FakeAcpAgent::with_turns([
+            vec![Step::text(r#"{"decision":"theirs","reason":"half"}"#), Step::Exit],
+            vec![Step::text(r#"{"decision":"unresolved","reason":"they differ"}"#)],
+        ]);
+        assert_eq!(over_acp(&agent).decide(&conflict()), Verdict::Unresolved { reason: "they differ".into() });
+        let lost = FakeAcpAgent::with_turns((0..9).map(|_| vec![Step::Exit]));
+        assert!(matches!(over_acp(&lost).decide(&conflict()), Verdict::Unresolved { .. }));
+        assert_eq!(lost.launches().len(), 4);
+    }
+
+    #[test]
+    fn a_try_that_cannot_start_within_the_limit_is_not_waited_for() {
+        let agent = Arc::new(FakeAcpAgent::with_turns([vec![Step::Exit]]));
+        let started = Instant::now();
+        let resolver =
+            resolver_with(agent.clone(), Connection::Acp, Duration::from_secs(20), vec![Duration::from_secs(30)]);
+        assert!(matches!(resolver.decide(&conflict()), Verdict::Unresolved { reason } if reason.contains("lost")));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(agent.launches().len(), 1);
     }
 
     #[test]

@@ -381,6 +381,7 @@ fn settling_does_not_release_an_upload_whose_task_has_not_finished() {
     world.driver.push_script(FakeScript::new().on_user_message(vec![]).then_exit(1));
     let task = world.reconciliation.start(&world.project()).unwrap();
     until_state(&task.events, ConversationState::Failed { reason: "the Agent stopped unexpectedly (exit code 1)".into() });
+    assert_eq!(world.reconciliation.stopped(&pid()).as_deref(), Some("the Agent stopped unexpectedly (exit code 1)"));
     world.reconciliation.import_conflict_settled(&world.project());
     assert_eq!(world.gate.status(&pid()), GateStatus::Held { task: task.id });
 }
@@ -774,16 +775,25 @@ fn a_task_over_acp_marks_what_it_cannot_decide_and_logs_under_its_own_id() {
     write(&repo, "docs/adr/0002-ui.md", "title: Use Tailwind\n");
 
     let this: Arc<Mutex<Option<FakeAcpAgent>>> = Arc::default();
-    let (me, r) = (this.clone(), repo.clone());
+    let hub_client = |this: &Arc<Mutex<Option<FakeAcpAgent>>>| {
+        let new = this.lock().unwrap().as_ref().unwrap().params("session/new")[0].clone();
+        let server = &new["mcpServers"][0];
+        let text = |v: &Value| v.as_str().unwrap().to_owned();
+        let headers = server["headers"].as_array().unwrap().iter().map(|h| (text(&h["name"]), text(&h["value"]))).collect();
+        McpClient::connect(server["url"].as_str().unwrap(), headers)
+    };
+    let tailwind = |r: &Path| adr_args(r, "use-tailwind", "Use Tailwind", json!({
+        "file": "docs/adr/0002-ui.md", "status": "accepted", "reason": "No record covers it"}));
+    let ((me, r), (me2, r2)) = ((this.clone(), repo.clone()), (this.clone(), repo.clone()));
+    // It crashes after deciding one file, and on the second try decides that one again.
     let acp = FakeAcpAgent::with_turns([vec![
+        Step::text("Starting. "),
+        Step::run(move || drop(hub_client(&me2).call("import_adr_file", tailwind(&r2)))),
+        Step::Exit,
+    ], vec![
         Step::run(move || {
-            let new = me.lock().unwrap().as_ref().unwrap().params("session/new")[0].clone();
-            let server = &new["mcpServers"][0];
-            let text = |v: &Value| v.as_str().unwrap().to_owned();
-            let headers = server["headers"].as_array().unwrap().iter().map(|h| (text(&h["name"]), text(&h["value"]))).collect();
-            let agent = McpClient::connect(server["url"].as_str().unwrap(), headers);
-            agent.call("import_adr_file", adr_args(&r, "use-tailwind", "Use Tailwind", json!({
-                "file": "docs/adr/0002-ui.md", "status": "accepted", "reason": "No record covers it"})));
+            let agent = hub_client(&me);
+            assert!(agent.call("import_adr_file", tailwind(&r)).contains("already"));
             agent.call("mark_conflict", adr_args(&r, "use-postgres", "Use Postgres", json!({
                 "file": "docs/adr/0001-db.md", "status": "accepted", "reason": "Says nothing about its status"})));
         }),
@@ -798,6 +808,7 @@ fn a_task_over_acp_marks_what_it_cannot_decide_and_logs_under_its_own_id() {
         config.connection = Connection::Acp;
         config.adapter = Arc::new(Adapter::at("claude-agent-acp"));
         config.acp_task_headers = vec![(adrhub_mcp::IMPORT_CONFLICTS_HEADER.into(), "1".into())];
+        config.retry_waits = vec![Duration::from_millis(1); 3];
     });
     let task = world.reconciliation.start(&world.project()).unwrap();
     let events = until_state(&task.events, ConversationState::Done);
@@ -809,6 +820,8 @@ fn a_task_over_acp_marks_what_it_cannot_decide_and_logs_under_its_own_id() {
     let log = real.runtime.block_on(real.local_db().change_log(task.id.as_str())).unwrap();
     assert_eq!(log.iter().map(|e| e.file.as_str()).collect::<Vec<_>>(), ["docs/adr/0002-ui.md", "docs/adr/0001-db.md"]);
     assert_eq!(log[1].outcome, Outcome::MarkedConflict { clashes_with: None });
+    let records = real.runtime.block_on(real.local_db().records(&repo)).unwrap();
+    assert_eq!(records.len(), 1, "nothing is imported twice");
     assert_eq!(world.gate.status(&pid()), GateStatus::AwaitingUser { task: task.id });
 }
 

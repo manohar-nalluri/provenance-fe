@@ -43,6 +43,12 @@ pub struct Transcript {
     /// The Agent is taking its turn.
     #[serde(skip)]
     pub running: bool,
+    /// What the Agent is waiting for, shown instead of "Thinking…".
+    #[serde(skip)]
+    pub waiting: Option<String>,
+    /// The last turn broke off and the User may send it again.
+    #[serde(skip)]
+    pub can_retry: bool,
 }
 
 impl Transcript {
@@ -52,7 +58,21 @@ impl Transcript {
 
     pub fn push_user(&mut self, text: &str) {
         self.entries.push(Entry::User(text.to_owned()));
+        self.begin_turn();
+    }
+
+    /// The Agent takes its turn, on a new message or the last one again.
+    pub fn begin_turn(&mut self) {
         self.running = true;
+        self.can_retry = false;
+    }
+
+    /// What the User said last.
+    pub fn last_message(&self) -> Option<&str> {
+        self.entries.iter().rev().find_map(|e| match e {
+            Entry::User(text) => Some(text.as_str()),
+            _ => None,
+        })
     }
 
     pub fn push_error(&mut self, message: impl Into<String>) {
@@ -64,6 +84,7 @@ impl Transcript {
     ///
     /// Returns: whether the turn just ended (a good moment to save).
     pub fn apply(&mut self, event: ConversationEvent) -> bool {
+        self.waiting = None;
         match event {
             ConversationEvent::TextDelta(text) => match self.entries.last_mut() {
                 Some(Entry::Agent(reply)) => reply.push_str(&text),
@@ -95,6 +116,11 @@ impl Transcript {
                 self.running = state == ConversationState::Running;
             }
             ConversationEvent::Error(message) => self.push_error(message),
+            ConversationEvent::Retrying { attempt, of, after } => {
+                let seconds = after.as_secs().max(1);
+                self.waiting = Some(format!("Connection lost. Trying again in {seconds} s ({attempt} of {of})…"));
+            }
+            ConversationEvent::RetryOffered => self.can_retry = true,
             // Task-only events; a Chat never receives them.
             ConversationEvent::QuestionsAsked(_) | ConversationEvent::ExpiryWarning { .. } => {}
         }
