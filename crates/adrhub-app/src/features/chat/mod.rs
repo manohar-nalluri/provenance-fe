@@ -32,7 +32,7 @@ pub const NEW_CHAT_LABEL: &str = "New chat";
 pub const SEND_LABEL: &str = "Send";
 pub const STOP_LABEL: &str = "Stop";
 pub const RETRY_LABEL: &str = "Retry";
-pub const CHECKING_LABEL: &str = "Checking Claude Code…";
+pub const CHECKING_LABEL: &str = "Checking the Agent…";
 pub const THINKING_LABEL: &str = "Thinking…";
 pub const PREPARING_LABEL: &str = "Getting the Claude adapter (first use only)…";
 

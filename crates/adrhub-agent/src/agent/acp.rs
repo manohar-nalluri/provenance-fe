@@ -9,12 +9,17 @@ use super::{
     *,
 };
 use crate::{
-    acp::{Failure, FailureKind, HubServer, Session, SessionEvent, SessionSpec, Undecided},
+    acp::{antigravity::Start, Failure, FailureKind, HubServer, Session, SessionEvent, SessionSpec, Undecided},
     driver::SpawnError,
 };
 
 /// Tells the adapter which Claude Code to run.
 const CLAUDE_VARIABLE: &str = "CLAUDE_CODE_EXECUTABLE";
+
+/// What Antigravity must know about where it runs and what it lacks.
+const ANTIGRAVITY_INSTRUCTIONS: &str = "You do not run inside the project's folder: always give the full path of a \
+    file, starting with the folder you are told the project is in. You can read files but not list folders or search \
+    them, so read the files you are told about and those they lead to, and say so when you would need to search.";
 
 /// How long an Agent gets to be ready for its first message.
 const SETUP_LIMIT: Duration = Duration::from_secs(60);
@@ -27,7 +32,7 @@ impl AcpLink {
         spec: SessionSpec,
         on_report: impl Fn(Report) + Send + Sync + 'static,
     ) -> Result<Self, AgentError> {
-        let reports = Reports { on_report, ready: Mutex::new(false), ended_by: Mutex::new(None) };
+        let reports = Reports { agent: spec.agent, on_report, ready: Mutex::new(false), ended_by: Mutex::new(None) };
         let session = Session::open(driver, spec, move |event| reports.on_event(event)).map_err(|e| match e {
             SpawnError::NotFound(program) => AgentError::Spawn(format!("{program} is missing")),
             SpawnError::Other(why) => AgentError::Spawn(why),
@@ -63,6 +68,7 @@ impl Link for AcpLink {
 
 /// Turns what the session says into reports.
 struct Reports<F> {
+    agent: AgentKind,
     on_report: F,
     ready: Mutex<bool>,
     /// The failure that is ending the session.
@@ -90,27 +96,31 @@ impl<F: Fn(Report)> Reports<F> {
                     *self.ended_by.lock().unwrap() = Some(failure);
                     return;
                 }
-                Report::TurnEnded { interrupted: false, outcome: TurnOutcome::Failed { kind: failure.kind, reason: explain(failure) } }
+                Report::TurnEnded { interrupted: false, outcome: TurnOutcome::Failed { kind: failure.kind, reason: self.explain(failure) } }
             }
             SessionEvent::Closed => match self.ended_by.lock().unwrap().take() {
                 Some(failure) => {
-                    Report::Exited { clean: false, kind: failure.kind, reason: explain(failure) }
+                    Report::Exited { clean: false, kind: failure.kind, reason: self.explain(failure) }
                 }
                 None => Report::Exited { clean: true, kind: FailureKind::Connection, reason: "the Agent stopped unexpectedly".into() },
             },
         };
         (self.on_report)(report);
     }
-}
 
-fn explain(failure: Failure) -> String {
-    match failure.kind {
-        FailureKind::SignedOut => AgentError::SignedOut.to_string(),
-        FailureKind::UsageLimit => format!("your usage limit is reached, so the Agent cannot go on for now: {}", failure.message),
-        FailureKind::Agent => format!("the Agent reported an error: {}", failure.message),
-        FailureKind::Safety | FailureKind::Connection => failure.message,
+    fn explain(&self, failure: Failure) -> String {
+        match failure.kind {
+            FailureKind::SignedOut => match self.agent {
+                AgentKind::ClaudeCode => AgentError::SignedOut.to_string(),
+                AgentKind::Antigravity => AgentError::AntigravitySignedOut.to_string(),
+            },
+            FailureKind::UsageLimit => format!("your usage limit is reached, so the Agent cannot go on for now: {}", failure.message),
+            FailureKind::Agent => format!("the Agent reported an error: {}", failure.message),
+            FailureKind::Safety | FailureKind::Connection => failure.message,
+        }
     }
 }
+
 
 impl Agent {
     /// The session for `record`, worked out afresh every time: an Agent does not keep its
@@ -128,23 +138,43 @@ impl Agent {
                 .collect(),
         };
         let toolless = record.toolless;
-        let mut env = vec![(CLAUDE_VARIABLE.to_owned(), config.program.display().to_string())];
+        let instructions = (record.kind == ConversationKind::Chat).then(|| chat_instructions(project));
+        let (program, start, mut env, instructions) = match record.agent {
+            AgentKind::ClaudeCode => (
+                config.adapter.install(&|_| {})?,
+                Start { args: vec![], working_folder: project.working_folder.clone() },
+                vec![(CLAUDE_VARIABLE.to_owned(), config.program.display().to_string())],
+                instructions,
+            ),
+            // It ignores instructions sent with the session, so they go in its agent.
+            AgentKind::Antigravity => {
+                let own = if toolless { "You have no tools: reply with text only." } else { ANTIGRAVITY_INSTRUCTIONS };
+                let instructions = instructions.map_or(own.to_owned(), |i| format!("{i}\n\n{own}"));
+                let start = config
+                    .antigravity
+                    .prepare(&instructions, !toolless)
+                    .map_err(|e| AgentError::Spawn(format!("could not prepare Antigravity's folder: {e}")))?;
+                (config.antigravity.program.clone(), start, vec![], None)
+            }
+        };
         if let (Some(name), ConversationKind::Task) = (&config.task_env, record.kind) {
             env.push((name.clone(), record.id.to_string()));
         }
         Ok(SessionSpec {
             agent: record.agent,
-            program: config.adapter.install(&|_| {})?,
-            args: vec![],
+            program,
+            args: start.args,
             env,
             folder: project.working_folder.clone(),
+            working_folder: start.working_folder,
             tools: if toolless { vec![] } else { READ_ONLY_TOOLS.iter().map(|t| t.to_string()).collect() },
             hub: (!toolless).then(|| HubServer {
                 name: setup::MCP_SERVER_NAME.into(),
                 url: config.mcp_server.url.clone(),
                 headers,
+                tools: config.hub_tools.clone(),
             }),
-            instructions: (record.kind == ConversationKind::Chat).then(|| chat_instructions(project)),
+            instructions,
             undecided: match record.kind {
                 ConversationKind::Chat => Undecided::AskUser,
                 ConversationKind::Task => Undecided::Refuse,

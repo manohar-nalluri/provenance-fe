@@ -17,17 +17,23 @@ pub enum Verdict {
 
 /// Judges a request. `locations` are the paths the Agent reports, `input` its tool's input.
 /// Every path in either counts, with symlinks resolved: an Agent may report a symlink's real
-/// target in only one of them.
-pub fn judge(kind: Option<ToolKind>, locations: &[PathBuf], input: &Value, project: &Path) -> Verdict {
+/// target in only one of them. Relative paths start from `working_folder`, where the Agent runs.
+pub fn judge(
+    kind: Option<ToolKind>,
+    locations: &[PathBuf],
+    input: &Value,
+    project: &Path,
+    working_folder: &Path,
+) -> Verdict {
     if matches!(kind, Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move | ToolKind::Execute)) {
         return Verdict::Refuse;
     }
-    let Ok(root) = project.canonicalize() else {
+    let (Ok(root), Ok(start)) = (project.canonicalize(), working_folder.canonicalize()) else {
         return Verdict::Refuse;
     };
     let mut paths: Vec<PathBuf> = locations.to_vec();
     collect_paths(input, false, &mut paths);
-    if !paths.iter().all(|p| real_path(p, &root).is_some_and(|p| p.starts_with(&root))) {
+    if !paths.iter().all(|p| real_path(p, &start).is_some_and(|p| p.starts_with(&root))) {
         return Verdict::Refuse;
     }
     match kind {
@@ -59,14 +65,14 @@ fn collect_paths(value: &Value, under_path_key: bool, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Where `path` (relative to `root`, which is already real) leads on disk. The part that does
+/// Where `path` (relative to `start`, which is already real) leads on disk. The part that does
 /// not exist yet is kept as written. `None` when it cannot be told: a home folder shorthand or
 /// a broken symlink.
-fn real_path(path: &Path, root: &Path) -> Option<PathBuf> {
+fn real_path(path: &Path, start: &Path) -> Option<PathBuf> {
     if path.to_string_lossy().starts_with('~') {
         return None;
     }
-    let mut real = root.to_path_buf();
+    let mut real = start.to_path_buf();
     for part in path.components() {
         match part {
             Component::RootDir | Component::Prefix(_) => real = PathBuf::from("/"),
@@ -113,16 +119,16 @@ mod tests {
     fn reading_a_file_inside_the_project_is_allowed() {
         let f = fixture();
         let file = f.project.join("src/main.rs");
-        assert_eq!(judge(Some(ToolKind::Read), &[file.clone()], &json!({"file_path": file}), &f.project), Verdict::Allow);
-        assert_eq!(judge(Some(ToolKind::Read), &[], &json!({"file_path": "src/main.rs"}), &f.project), Verdict::Allow);
-        assert_eq!(judge(Some(ToolKind::Search), &[], &json!({"pattern": "fn main"}), &f.project), Verdict::Allow);
+        assert_eq!(judge(Some(ToolKind::Read), &[file.clone()], &json!({"file_path": file}), &f.project, &f.project), Verdict::Allow);
+        assert_eq!(judge(Some(ToolKind::Read), &[], &json!({"file_path": "src/main.rs"}), &f.project, &f.project), Verdict::Allow);
+        assert_eq!(judge(Some(ToolKind::Search), &[], &json!({"pattern": "fn main"}), &f.project, &f.project), Verdict::Allow);
     }
 
     #[test]
     fn the_project_may_be_named_with_its_symlinks_resolved() {
         let f = fixture();
         let real = f.project.canonicalize().unwrap().join("src/main.rs");
-        assert_eq!(judge(Some(ToolKind::Read), &[real], &Value::Null, &f.project), Verdict::Allow);
+        assert_eq!(judge(Some(ToolKind::Read), &[real], &Value::Null, &f.project, &f.project), Verdict::Allow);
     }
 
     #[test]
@@ -141,21 +147,21 @@ mod tests {
             json!({"edits": [{"target": {"path": "/etc/passwd"}}]}),
         ] {
             for kind in [Some(ToolKind::Read), Some(ToolKind::Search), Some(ToolKind::Other), None] {
-                assert_eq!(judge(kind, &[], &input, &f.project), Verdict::Refuse, "{kind:?} {input}");
+                assert_eq!(judge(kind, &[], &input, &f.project, &f.project), Verdict::Refuse, "{kind:?} {input}");
             }
         }
-        assert_eq!(judge(Some(ToolKind::Read), &[secret], &Value::Null, &f.project), Verdict::Refuse);
+        assert_eq!(judge(Some(ToolKind::Read), &[secret], &Value::Null, &f.project, &f.project), Verdict::Refuse);
     }
 
     #[test]
     fn a_symlink_out_of_the_project_is_refused() {
         let f = fixture();
         for path in ["link.txt", "linked/secret.txt", "linked/not-there-yet.txt"] {
-            assert_eq!(judge(Some(ToolKind::Read), &[], &json!({"file_path": path}), &f.project), Verdict::Refuse, "{path}");
+            assert_eq!(judge(Some(ToolKind::Read), &[], &json!({"file_path": path}), &f.project, &f.project), Verdict::Refuse, "{path}");
         }
         // Claude Code reports the real target only as a second location.
         let locations = [f.project.join("src/main.rs"), f.outside.join("secret.txt")];
-        assert_eq!(judge(Some(ToolKind::Read), &locations, &Value::Null, &f.project), Verdict::Refuse);
+        assert_eq!(judge(Some(ToolKind::Read), &locations, &Value::Null, &f.project, &f.project), Verdict::Refuse);
     }
 
     #[test]
@@ -163,23 +169,33 @@ mod tests {
         let f = fixture();
         let sibling = f.project.with_file_name("project-two");
         std::fs::create_dir(&sibling).unwrap();
-        assert_eq!(judge(Some(ToolKind::Read), &[sibling], &Value::Null, &f.project), Verdict::Refuse);
+        assert_eq!(judge(Some(ToolKind::Read), &[sibling], &Value::Null, &f.project, &f.project), Verdict::Refuse);
     }
 
     #[test]
     fn changing_files_or_running_commands_is_refused_even_inside_the_project() {
         let f = fixture();
         for kind in [ToolKind::Edit, ToolKind::Delete, ToolKind::Move, ToolKind::Execute] {
-            assert_eq!(judge(Some(kind), &[f.project.join("src/main.rs")], &Value::Null, &f.project), Verdict::Refuse, "{kind:?}");
+            assert_eq!(judge(Some(kind), &[f.project.join("src/main.rs")], &Value::Null, &f.project, &f.project), Verdict::Refuse, "{kind:?}");
         }
     }
 
     #[test]
     fn anything_else_is_left_to_the_user() {
         let f = fixture();
-        assert_eq!(judge(Some(ToolKind::Other), &[], &json!({"query": "adr"}), &f.project), Verdict::Ask);
-        assert_eq!(judge(None, &[], &Value::Null, &f.project), Verdict::Ask);
+        assert_eq!(judge(Some(ToolKind::Other), &[], &json!({"query": "adr"}), &f.project, &f.project), Verdict::Ask);
+        assert_eq!(judge(None, &[], &Value::Null, &f.project, &f.project), Verdict::Ask);
         // A text value that merely mentions a path is not a path.
-        assert_eq!(judge(None, &[], &json!({"text": "see /etc/hosts for more"}), &f.project), Verdict::Ask);
+        assert_eq!(judge(None, &[], &json!({"text": "see /etc/hosts for more"}), &f.project, &f.project), Verdict::Ask);
+    }
+
+    #[test]
+    fn a_relative_path_is_judged_from_where_the_agent_runs() {
+        let f = fixture();
+        let judged = |path: &str| judge(Some(ToolKind::Read), &[], &json!({"Path": path}), &f.project, &f.outside);
+        assert_eq!(judged("src/main.rs"), Verdict::Refuse);
+        assert_eq!(judged("secret.txt"), Verdict::Refuse);
+        assert_eq!(judged("../project/src/main.rs"), Verdict::Allow);
+        assert_eq!(judged(f.project.join("src/main.rs").to_str().unwrap()), Verdict::Allow);
     }
 }

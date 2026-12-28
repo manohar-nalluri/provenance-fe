@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use crate::{
     acp::{
         adapter::{self, Adapter, Progress},
+        antigravity::Antigravity,
         FailureKind,
     },
     experiment_log::{ErrorType, ExperimentLog, Outcome, Stats},
@@ -82,13 +83,17 @@ impl Clock for SystemClock {
 }
 
 pub struct AgentConfig {
-    /// The Connection new Conversations start on. Existing ones stay on their own.
+    /// The Agent new Conversations run. Existing ones keep their own.
+    pub agent: AgentKind,
+    /// The Connection new Conversations start on. Existing ones stay on their own. Antigravity
+    /// is always reached over ACP.
     pub connection: Connection,
     pub driver: Arc<dyn ProcessDriver>,
     /// The `claude` executable.
     pub program: PathBuf,
     /// What the ACP Connection runs `program` through; downloaded when first used.
     pub adapter: Arc<Adapter>,
+    pub antigravity: Antigravity,
     pub mcp_server: McpServer,
     pub hook: HookCommand,
     /// Where Answers are handed to the hook, one file per deferred question call.
@@ -109,6 +114,8 @@ pub struct AgentConfig {
     pub task_env: Option<String>,
     /// More headers for the ADR Hub calls of a Task over ACP, which cannot ask Questions.
     pub acp_task_headers: Vec<(String, String)>,
+    /// The ADR Hub server's tools, which Antigravity asks about one by one.
+    pub hub_tools: Vec<String>,
     /// How long to wait before each new try after an ACP connection broke off. There are as
     /// many tries as waits.
     pub retry_waits: Vec<Duration>,
@@ -121,10 +128,15 @@ impl AgentConfig {
     pub fn new(driver: Arc<dyn ProcessDriver>, mcp_server: McpServer) -> Self {
         let app = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("provenance"));
         Self {
+            agent: AgentKind::default(),
             connection: Connection::default(),
             driver,
             program: installation::default_program(),
             adapter: Arc::new(Adapter::pinned(std::env::temp_dir().join("provenance-acp-adapter"))),
+            antigravity: Antigravity {
+                program: installation::default_antigravity(),
+                home: std::env::temp_dir().join("provenance-antigravity"),
+            },
             mcp_server,
             hook: HookCommand { program: app, args: vec!["agent-hook".into()] },
             answers_dir: std::env::temp_dir().join("provenance-answers"),
@@ -136,6 +148,7 @@ impl AgentConfig {
             resume_notice: None,
             task_env: None,
             acp_task_headers: vec![],
+            hub_tools: vec![],
             experiment_log: None,
             retry_waits: [5, 30, 120].map(Duration::from_secs).to_vec(),
         }
@@ -157,7 +170,8 @@ pub struct Agent {
 
 struct Shared {
     config: AgentConfig,
-    installation: OnceLock<Installation>,
+    claude: OnceLock<Installation>,
+    antigravity: OnceLock<Installation>,
     log: Option<ExperimentLog>,
     conversations: Mutex<HashMap<ConversationId, Conversation>>,
 }
@@ -297,7 +311,7 @@ impl Agent {
             conversations.insert(record.id.clone(), Conversation::new(record, &config, log.clone()));
         }
         let agent = Self {
-            shared: Arc::new(Shared { config, log, installation: OnceLock::new(), conversations: Mutex::new(conversations) }),
+            shared: Arc::new(Shared { config, log, claude: OnceLock::new(), antigravity: OnceLock::new(), conversations: Mutex::new(conversations) }),
         };
         agent.tick();
         Ok(agent)
@@ -328,45 +342,59 @@ impl Agent {
 
     /// The Connection new Conversations start on.
     pub fn connection(&self) -> Connection {
-        self.shared.config.connection
+        match self.agent_kind() {
+            AgentKind::ClaudeCode => self.shared.config.connection,
+            AgentKind::Antigravity => Connection::Acp,
+        }
     }
 
-    /// Check that Claude Code is installed, new enough for new Conversations and signed in.
+    /// The Agent new Conversations run.
+    pub fn agent_kind(&self) -> AgentKind {
+        self.shared.config.agent
+    }
+
+    /// Check that the Agent is installed, new enough for new Conversations and signed in.
     /// Runs before the first one starts; call it earlier to report problems up front.
     pub fn check_installation(&self) -> Result<Installation, AgentError> {
-        self.check_installation_for(self.shared.config.connection)
+        self.check_installation_for(self.agent_kind(), self.connection())
     }
 
-    fn check_installation_for(&self, connection: Connection) -> Result<Installation, AgentError> {
+    fn check_installation_for(&self, agent: AgentKind, connection: Connection) -> Result<Installation, AgentError> {
+        if agent == AgentKind::Antigravity {
+            if let Some(i) = self.shared.antigravity.get() {
+                return Ok(i.clone());
+            }
+            let found = self.shared.config.antigravity.check(self.shared.config.driver.as_ref())?;
+            return Ok(self.shared.antigravity.get_or_init(|| found).clone());
+        }
         let minimum = match connection {
             Connection::Headless => installation::MINIMUM_VERSION,
             Connection::Acp => adapter::MINIMUM_CLAUDE,
         };
-        if let Some(i) = self.shared.installation.get() {
+        if let Some(i) = self.shared.claude.get() {
             i.require(minimum)?;
             return Ok(i.clone());
         }
         let found = installation::check(self.shared.config.driver.as_ref(), &self.shared.config.program, minimum)?;
-        Ok(self.shared.installation.get_or_init(|| found).clone())
+        Ok(self.shared.claude.get_or_init(|| found).clone())
     }
 
     /// Get ready to run a new Conversation, or `conversation` if it is on ACP (one on Headless
-    /// needs nothing): check Claude Code and, for ACP, install its adapter, which can take minutes the first time. Starting does this by itself; call
-    /// it first to show progress.
+    /// needs nothing): check its Agent and, for Claude Code over ACP, install the adapter, which
+    /// can take minutes the first time. Starting does this by itself; call it first to show
+    /// progress.
     pub fn prepare(
         &self,
         conversation: Option<&ConversationId>,
         on_progress: &dyn Fn(Progress),
     ) -> Result<(), AgentError> {
-        let connection = conversation
-            .and_then(|id| self.conversation(id))
-            .map(|record| record.connection);
-        if connection == Some(Connection::Headless) {
-            return Ok(());
-        }
-        let connection = connection.unwrap_or(self.shared.config.connection);
-        self.check_installation_for(connection)?;
-        if connection == Connection::Acp {
+        let (agent, connection) = match conversation.and_then(|id| self.conversation(id)) {
+            Some(record) if record.connection == Connection::Headless => return Ok(()),
+            Some(record) => (record.agent, record.connection),
+            None => (self.agent_kind(), self.connection()),
+        };
+        self.check_installation_for(agent, connection)?;
+        if (agent, connection) == (AgentKind::ClaudeCode, Connection::Acp) {
             self.shared.config.adapter.install(on_progress)?;
         }
         Ok(())
@@ -419,8 +447,8 @@ impl Agent {
             id: id.clone(),
             kind,
             started_as: kind,
-            agent: AgentKind::ClaudeCode,
-            connection: self.shared.config.connection,
+            agent: self.agent_kind(),
+            connection: self.connection(),
             access_level: AccessLevel::ReadOnly,
             agent_session: None,
             toolless: setup.tools.as_ref().is_some_and(Vec::is_empty),

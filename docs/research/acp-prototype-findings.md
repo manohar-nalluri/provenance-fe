@@ -38,13 +38,15 @@ Run on 2026-12-28 with a throwaway script, before any code was written. The fake
 
 ## Later findings
 
-- Antigravity (`agy` 1.5.16): the User's own `allow` rules bypass the client, and several processes at once can sign the User out. Details in ticket 11.
+- Antigravity (`agy` 1.5.16): the User's own `allow` rules bypass the client, and several processes at once can sign the User out. Its changelog says 1.6.1 fixes the second. Details in ticket 11.
+- Antigravity 1.6.4 runs hooks, plugins and servers from a Project's `.agents`, `.agent`, `_agents` and `_agent` without asking. The app runs it in an empty folder with settings and an agent of its own; the contract test passed that way.
+- Antigravity 1.6.4 has no tool to list or search files other than a shell.
 - Claude Code (2.1.358) passed the contract test again after the app's session gained a setup limit, a no-tools mode and retries.
 - The Claude adapter outlives the `claude` it runs. When that dies, the adapter answers with an ordinary error saying "process exited unexpectedly". A reached usage limit is error `-32003`.
 
 ## Not tested
 
-- Whether a Project's own `.agents/` hooks, servers and plugins take effect in Antigravity.
+- Several real `agy` processes at once since 1.6.1.
 - Codex: not installed. Its `read-only` mode blocks writes; its docs describe no limit on reads.
 
 ## Sources

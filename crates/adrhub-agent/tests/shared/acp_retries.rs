@@ -1,6 +1,5 @@
-//! Trying again after an ACP connection broke off, at the Agent interface.
-
-mod common;
+// Trying again after an ACP connection broke off, at the Agent interface.
+// Included once per Agent, which names itself in `AGENT`.
 
 use std::{path::Path, sync::Arc, time::{Duration, Instant}};
 
@@ -8,7 +7,7 @@ use adrhub_agent::{
     fake::FakeDriver,
     fake_acp::{Behaviour, FakeAcpAgent, SetMode, Step},
     records::InMemoryRecordStore,
-    Agent, Connection, ConversationEvent, ConversationState,
+    Agent, ConversationEvent, ConversationState,
 };
 use common::*;
 use serde_json::{json, Value};
@@ -16,7 +15,7 @@ use serde_json::{json, Value};
 fn agent_over(acp: &FakeAcpAgent, waits: &[u64], records: &Arc<InMemoryRecordStore>) -> Agent {
     let mut config = config(&Arc::new(FakeDriver::new()));
     config.driver = Arc::new(acp.clone());
-    config.connection = Connection::Acp;
+    run_over_acp(&mut config, AGENT);
     config.records = records.clone();
     config.retry_waits = waits.iter().copied().map(Duration::from_millis).collect();
     Agent::new(config).unwrap()
@@ -45,7 +44,7 @@ fn a_chat_that_broke_off_before_any_reply_is_sent_again() {
     let acp = FakeAcpAgent::with_turns([vec![Step::Exit], vec![Step::text("Because.")]]);
     assert_eq!(outline(&chat_once(&acp)), ["retrying 1 of 3", "text", "turn ended interrupted=false"]);
     assert_eq!(prompts(&acp), ["Why?", "Why?"]);
-    assert!(acp.launches().iter().all(|l| l.program == Path::new("claude-agent-acp")), "never on headless");
+    assert!(acp.launches().iter().all(|l| l.program == Path::new(program(AGENT))), "never on headless");
 }
 
 #[test]
@@ -237,7 +236,7 @@ fn an_agent_that_can_no_longer_be_started_is_not_tried_again() {
     let acp = FakeAcpAgent::with_turns([vec![Step::Exit], vec![Step::Exit]]);
     let mut config = config(&Arc::new(FakeDriver::new()));
     config.driver = Arc::new(acp.clone());
-    config.connection = Connection::Acp;
+    run_over_acp(&mut config, AGENT);
     let home = dir.path().join("1");
     std::fs::create_dir(&home).unwrap();
     std::fs::write(home.join("claude-agent-acp"), "").unwrap();

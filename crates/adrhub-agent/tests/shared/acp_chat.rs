@@ -1,13 +1,12 @@
-//! Chats over ACP at the Agent interface, against a scripted Agent that may misbehave.
-
-mod common;
+// Chats over ACP at the Agent interface, against a scripted Agent that may misbehave.
+// Included once per Agent, which names itself in `AGENT`.
 
 use std::sync::Arc;
 
 use adrhub_agent::{
     fake_acp::{Behaviour, FakeAcpAgent, SetMode, Step},
     records::{InMemoryRecordStore, RecordStore},
-    Agent, AgentError, AgentKind, Connection, ConversationEvent, ConversationState, PermissionRequest, Project, ProjectId,
+    Agent, AgentError, Connection, ConversationEvent, ConversationState, PermissionRequest, Project, ProjectId,
 };
 use common::*;
 use serde_json::json;
@@ -36,7 +35,9 @@ impl Fixture {
     fn agent(&self, acp: &FakeAcpAgent) -> Agent {
         let mut config = config(&Arc::new(adrhub_agent::fake::FakeDriver::new()));
         config.driver = Arc::new(acp.clone());
-        config.connection = Connection::Acp;
+        run_over_acp(&mut config, AGENT);
+        // The same one after a restart.
+        config.antigravity.home = self._dir.path().join("antigravity");
         config.records = self.records.clone();
         config.task_env = Some("ADRHUB_TASK".into());
         Agent::new(config).unwrap()
@@ -66,28 +67,8 @@ fn a_chat_streams_text_and_tool_activity_like_headless() {
     assert_eq!(text(&turn), "Let me look. Done.");
 
     let record = agent.conversation(&chat.id).unwrap();
-    assert_eq!((record.agent, record.connection), (AgentKind::ClaudeCode, Connection::Acp));
+    assert_eq!((record.agent, record.connection), (AGENT, Connection::Acp));
     assert_eq!(record.agent_session.as_deref(), Some("session-1"), "the Agent's own id is kept");
-}
-
-#[test]
-fn a_chat_runs_the_users_claude_pinned_to_its_project() {
-    let f = fixture();
-    let acp = FakeAcpAgent::default();
-    let agent = f.agent(&acp);
-    let chat = agent.start_chat(f.project.clone()).unwrap();
-    agent.send(&chat.id, "hi").unwrap();
-    until_turn_ended(&chat.events);
-
-    let launch = &acp.launches()[0];
-    assert_eq!(launch.program, std::path::Path::new("claude-agent-acp"));
-    assert_eq!(launch.working_folder, f.project.working_folder);
-    assert_eq!(launch.env, [("CLAUDE_CODE_EXECUTABLE".to_owned(), "claude".to_owned())]);
-    let new = &acp.params("session/new")[0];
-    assert_eq!(new["mcpServers"][0]["name"], "adrhub");
-    assert_eq!(new["mcpServers"][0]["headers"], json!([{"name": "x-adrhub-project", "value": f.project.working_folder}]));
-    assert_eq!(new["_meta"]["claudeCode"]["options"]["tools"], json!(["Read", "Grep", "Glob"]));
-    assert!(new["systemPrompt"].to_string().contains("Stay inside it"));
 }
 
 #[test]

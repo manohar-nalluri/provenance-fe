@@ -10,7 +10,7 @@ use std::{
 use adrhub_agent::{
     acp::adapter::Adapter,
     fake::{lines, FakeDriver},
-    Agent, AgentConfig, ConversationEvent, ConversationState, Events, McpServer, Project, ProjectId,
+    Agent, AgentConfig, AgentKind, Connection, ConversationEvent, ConversationState, Events, McpServer, Project, ProjectId,
 };
 
 pub fn fixture(name: &str) -> Vec<String> {
@@ -37,6 +37,23 @@ pub fn config(driver: &Arc<FakeDriver>) -> AgentConfig {
     config.adapter = Arc::new(Adapter::at("claude-agent-acp"));
     config.retry_waits = vec![Duration::from_millis(1); 3];
     config
+}
+
+/// Starts new Conversations over ACP with `agent`, on settings folders of the test's own.
+pub fn run_over_acp(config: &mut AgentConfig, agent: AgentKind) {
+    config.agent = agent;
+    config.connection = Connection::Acp;
+    config.hub_tools = vec!["list_adrs".into()];
+    config.antigravity.program = "agy".into();
+    config.antigravity.home = tempfile::tempdir().unwrap().keep();
+}
+
+/// What the ACP Connection launches for `agent`.
+pub fn program(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::ClaudeCode => "claude-agent-acp",
+        AgentKind::Antigravity => "agy",
+    }
 }
 
 pub fn mcp_server() -> McpServer {

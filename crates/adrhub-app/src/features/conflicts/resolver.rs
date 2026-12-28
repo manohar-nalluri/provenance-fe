@@ -307,7 +307,7 @@ mod tests {
     use std::sync::Arc;
 
     use adrhub_agent::{
-        AgentConfig, Connection, HookCommand, McpServer,
+        AgentConfig, AgentKind, Connection, HookCommand, McpServer,
         acp::adapter::Adapter,
         driver::ProcessDriver,
         fake::{FakeDriver, FakeScript},
@@ -362,6 +362,16 @@ mod tests {
         wait: Duration,
         retry_waits: Vec<Duration>,
     ) -> AgentConflictResolver {
+        resolver_for(AgentKind::ClaudeCode, driver, connection, wait, retry_waits)
+    }
+
+    fn resolver_for(
+        kind: AgentKind,
+        driver: Arc<dyn ProcessDriver>,
+        connection: Connection,
+        wait: Duration,
+        retry_waits: Vec<Duration>,
+    ) -> AgentConflictResolver {
         let mcp = McpServer {
             url: "http://127.0.0.1:7419/mcp".into(),
             task_header: adrhub_mcp::TASK_HEADER.into(),
@@ -369,6 +379,8 @@ mod tests {
             permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
         };
         let mut config = AgentConfig::new(driver, mcp);
+        config.agent = kind;
+        config.antigravity.home = tempfile::tempdir().unwrap().keep();
         config.connection = connection;
         config.retry_waits = retry_waits;
         config.adapter = Arc::new(Adapter::at("claude-agent-acp"));
@@ -538,70 +550,83 @@ mod tests {
         ));
     }
 
-    fn over_acp(agent: &FakeAcpAgent) -> AgentConflictResolver {
-        resolver_on(Arc::new(agent.clone()), Connection::Acp, Duration::from_secs(10))
+    const AGENTS: [AgentKind; 2] = [AgentKind::ClaudeCode, AgentKind::Antigravity];
+
+    fn over_acp(kind: AgentKind, agent: &FakeAcpAgent) -> AgentConflictResolver {
+        let waits = vec![Duration::from_millis(1); 3];
+        resolver_for(kind, Arc::new(agent.clone()), Connection::Acp, Duration::from_secs(10), waits)
     }
 
     #[test]
     fn both_connections_give_the_same_verdict_for_the_same_reply() {
-        for reply in [
-            r#"{"decision":"theirs","reason":"wording only"}"#,
-            r#"{"decision":"superseded","reason":"newer"}"#,
-            r#"{"decision":"unresolved","reason":"they differ"}"#,
-            r#"Here you go: {"decision":"THEIRS","reason":"same"}"#,
-            r#"{"decision":"mine","reason":"x"}"#,
-            "I think they are the same.",
-        ] {
-            let (headless, _) = resolver(FakeScript::new().on_user_message(reply_lines(reply)), Duration::from_secs(10));
-            let acp = over_acp(&FakeAcpAgent::with_turns([vec![Step::text(reply)]]));
-            assert_eq!(acp.decide(&conflict()), headless.decide(&conflict()), "{reply}");
+        for kind in AGENTS {
+            for reply in [
+                r#"{"decision":"theirs","reason":"wording only"}"#,
+                r#"{"decision":"superseded","reason":"newer"}"#,
+                r#"{"decision":"unresolved","reason":"they differ"}"#,
+                r#"Here you go: {"decision":"THEIRS","reason":"same"}"#,
+                r#"{"decision":"mine","reason":"x"}"#,
+                "I think they are the same.",
+            ] {
+                let (headless, _) = resolver(FakeScript::new().on_user_message(reply_lines(reply)), Duration::from_secs(10));
+                let acp = over_acp(kind, &FakeAcpAgent::with_turns([vec![Step::text(reply)]]));
+                assert_eq!(acp.decide(&conflict()), headless.decide(&conflict()), "{reply}");
+            }
         }
     }
 
     #[test]
     fn over_acp_the_agent_gets_no_tool_and_no_server_and_every_request_is_refused() {
-        let agent = FakeAcpAgent::with_turns([vec![
-            Step::Ask(json!({"title": "Read", "kind": "read", "rawInput": {"file_path": "notes.txt"}})),
-            Step::Ask(json!({"title": "Look it up", "kind": "other"})),
-            Step::Ask(json!({"title": "Edit", "kind": "edit"})),
-            Step::text(r#"{"decision":"theirs","reason":"wording only"}"#),
-        ]]);
-        assert!(matches!(over_acp(&agent).decide(&conflict()), Verdict::Resolve { .. }));
-        assert_eq!(agent.decisions(), ["reject", "reject", "reject"]);
-        let new = &agent.params("session/new")[0];
-        assert_eq!(new["mcpServers"], json!([]));
-        assert_eq!(new["_meta"]["claudeCode"]["options"]["tools"], json!([]));
-        assert_eq!(new["_meta"]["claudeCode"]["options"]["allowedTools"], json!([]));
+        for kind in AGENTS {
+            let agent = FakeAcpAgent::with_turns([vec![
+                Step::Ask(json!({"title": "Read", "kind": "read", "rawInput": {"file_path": "notes.txt"}})),
+                Step::Ask(json!({"title": "Look it up", "kind": "other"})),
+                Step::Ask(json!({"title": "Edit", "kind": "edit"})),
+                Step::text(r#"{"decision":"theirs","reason":"wording only"}"#),
+            ]]);
+            assert!(matches!(over_acp(kind, &agent).decide(&conflict()), Verdict::Resolve { .. }));
+            assert_eq!(agent.decisions(), ["reject", "reject", "reject"]);
+            let new = &agent.params("session/new")[0];
+            assert_eq!(new["mcpServers"], json!([]));
+            if kind == AgentKind::ClaudeCode {
+                assert_eq!(new["_meta"]["claudeCode"]["options"]["tools"], json!([]));
+                assert_eq!(new["_meta"]["claudeCode"]["options"]["allowedTools"], json!([]));
+            }
+        }
     }
 
     #[test]
     fn over_acp_any_failure_leaves_the_conflict_open_even_after_a_decision() {
-        let decision = || Step::text(r#"{"decision":"theirs","reason":"wording only"}"#);
-        let failing = [
-            FakeAcpAgent::with_turns([vec![decision(), Step::Fail { code: -32603, message: "boom".into() }]]),
-            FakeAcpAgent::with_turns([vec![decision(), Step::Fail { code: -32000, message: "sign in".into() }]]),
-            FakeAcpAgent::with_turns([vec![decision(), Step::ChangeMode("auto".into()), Step::UntilCancelled]]),
-            FakeAcpAgent::new(Behaviour { set_mode: SetMode::Refused, ..Behaviour::default() }),
-        ];
-        for agent in failing {
-            let verdict = over_acp(&agent).decide(&conflict());
-            assert!(matches!(verdict, Verdict::Unresolved { .. }), "{verdict:?}");
+        for kind in AGENTS {
+            let decision = || Step::text(r#"{"decision":"theirs","reason":"wording only"}"#);
+            let failing = [
+                FakeAcpAgent::with_turns([vec![decision(), Step::Fail { code: -32603, message: "boom".into() }]]),
+                FakeAcpAgent::with_turns([vec![decision(), Step::Fail { code: -32000, message: "sign in".into() }]]),
+                FakeAcpAgent::with_turns([vec![decision(), Step::ChangeMode("auto".into()), Step::UntilCancelled]]),
+                FakeAcpAgent::new(Behaviour { set_mode: SetMode::Refused, ..Behaviour::default() }),
+            ];
+            for agent in failing {
+                let verdict = over_acp(kind, &agent).decide(&conflict());
+                assert!(matches!(verdict, Verdict::Unresolved { .. }), "{verdict:?}");
+            }
+            let silent = FakeAcpAgent::with_turns([vec![Step::UntilCancelled]]);
+            let resolver = resolver_on(Arc::new(silent), Connection::Acp, Duration::from_millis(100));
+            assert!(matches!(resolver.decide(&conflict()), Verdict::Unresolved { reason } if reason.contains("in time")));
         }
-        let silent = FakeAcpAgent::with_turns([vec![Step::UntilCancelled]]);
-        let resolver = resolver_on(Arc::new(silent), Connection::Acp, Duration::from_millis(100));
-        assert!(matches!(resolver.decide(&conflict()), Verdict::Unresolved { reason } if reason.contains("in time")));
     }
 
     #[test]
     fn a_lost_connection_is_tried_again_and_only_the_last_reply_counts() {
-        let agent = FakeAcpAgent::with_turns([
-            vec![Step::text(r#"{"decision":"theirs","reason":"half"}"#), Step::Exit],
-            vec![Step::text(r#"{"decision":"unresolved","reason":"they differ"}"#)],
-        ]);
-        assert_eq!(over_acp(&agent).decide(&conflict()), Verdict::Unresolved { reason: "they differ".into() });
-        let lost = FakeAcpAgent::with_turns((0..9).map(|_| vec![Step::Exit]));
-        assert!(matches!(over_acp(&lost).decide(&conflict()), Verdict::Unresolved { .. }));
-        assert_eq!(lost.launches().len(), 4);
+        for kind in AGENTS {
+            let agent = FakeAcpAgent::with_turns([
+                vec![Step::text(r#"{"decision":"theirs","reason":"half"}"#), Step::Exit],
+                vec![Step::text(r#"{"decision":"unresolved","reason":"they differ"}"#)],
+            ]);
+            assert_eq!(over_acp(kind, &agent).decide(&conflict()), Verdict::Unresolved { reason: "they differ".into() });
+            let lost = FakeAcpAgent::with_turns((0..9).map(|_| vec![Step::Exit]));
+            assert!(matches!(over_acp(kind, &lost).decide(&conflict()), Verdict::Unresolved { .. }));
+            assert_eq!(lost.launches().len(), 4);
+        }
     }
 
     #[test]

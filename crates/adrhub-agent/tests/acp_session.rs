@@ -48,6 +48,7 @@ fn spec(folder: &Path) -> SessionSpec {
         args: vec![],
         env: vec![],
         folder: folder.into(),
+        working_folder: folder.into(),
         tools: ["Read", "Grep", "Glob"].map(String::from).to_vec(),
         hub: None,
         instructions: None,
@@ -266,7 +267,7 @@ fn resuming_continues_the_agents_session_under_the_same_limits() {
 fn claude_code_gets_only_the_tools_server_and_settings_the_app_names() {
     let (_dir, folder) = project();
     let agent = FakeAcpAgent::default();
-    let hub = HubServer { name: "adrhub".into(), url: "http://127.0.0.1:1/mcp".into(), headers: vec![("x-task".into(), "t1".into())] };
+    let hub = HubServer { name: "adrhub".into(), url: "http://127.0.0.1:1/mcp".into(), headers: vec![("x-task".into(), "t1".into())], tools: vec![] };
     let run = open(&agent, SessionSpec { hub: Some(hub), instructions: Some("Be brief.".into()), ..spec(&folder) });
     run.next();
     let new = &agent.params("session/new")[0];

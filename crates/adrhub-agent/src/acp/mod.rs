@@ -2,6 +2,7 @@
 //! (Manohar-ADR-005).
 
 pub mod adapter;
+pub mod antigravity;
 pub mod boundary;
 mod session;
 

@@ -788,7 +788,16 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
 /// server it was given, and the User settles that one.
 #[test]
 fn a_task_over_acp_marks_what_it_cannot_decide_and_logs_under_its_own_id() {
-    use adrhub_agent::{acp::adapter::Adapter, fake_acp::{FakeAcpAgent, Step}, Connection};
+    marks_what_it_cannot_decide(adrhub_agent::AgentKind::ClaudeCode);
+}
+
+#[test]
+fn a_task_with_antigravity_marks_what_it_cannot_decide_and_logs_under_its_own_id() {
+    marks_what_it_cannot_decide(adrhub_agent::AgentKind::Antigravity);
+}
+
+fn marks_what_it_cannot_decide(kind: adrhub_agent::AgentKind) {
+    use adrhub_agent::{acp::adapter::Adapter, fake_acp::{FakeAcpAgent, Step}, AgentKind, Connection};
     use adrhub_mcp::reconciliation::Outcome;
     let real = RealHub::start();
     let repo_dir = tempfile::tempdir().unwrap();
@@ -798,6 +807,7 @@ fn a_task_over_acp_marks_what_it_cannot_decide_and_logs_under_its_own_id() {
     git(&repo, &["config", "user.email", "sam@example.com"]);
     write(&repo, "docs/adr/0001-db.md", "title: Use Postgres\n");
     write(&repo, "docs/adr/0002-ui.md", "title: Use Tailwind\n");
+    write(&repo, "specs/tax/spec.md", "# Tax\n");
 
     let this: Arc<Mutex<Option<FakeAcpAgent>>> = Arc::default();
     let hub_client = |this: &Arc<Mutex<Option<FakeAcpAgent>>>| {
@@ -830,6 +840,8 @@ fn a_task_over_acp_marks_what_it_cannot_decide_and_logs_under_its_own_id() {
     let mcp = McpServer { url: real.url.clone(), ..Options::default().mcp };
     let world = World::build(Options { hub: hub.clone(), mcp, repo: Some(repo_dir), ..Default::default() }, |config| {
         config.driver = Arc::new(acp.clone());
+        config.agent = kind;
+        config.antigravity.home = tempfile::tempdir().unwrap().keep();
         config.connection = Connection::Acp;
         config.adapter = Arc::new(Adapter::at("claude-agent-acp"));
         config.acp_task_headers = vec![(adrhub_mcp::IMPORT_CONFLICTS_HEADER.into(), "1".into())];
@@ -841,7 +853,11 @@ fn a_task_over_acp_marks_what_it_cannot_decide_and_logs_under_its_own_id() {
 
     let goal = acp.params("session/prompt")[0].to_string();
     assert!(goal.contains("mark_conflict") && !goal.contains("AskUserQuestion"), "{goal}");
-    assert_eq!(acp.params("session/new")[0]["_meta"]["claudeCode"]["options"]["tools"], json!(["Read", "Grep", "Glob"]));
+    // Claude Code finds them itself.
+    assert_eq!(goal.contains("- specs/tax/spec.md"), kind == AgentKind::Antigravity, "{goal}");
+    if kind == AgentKind::ClaudeCode {
+        assert_eq!(acp.params("session/new")[0]["_meta"]["claudeCode"]["options"]["tools"], json!(["Read", "Grep", "Glob"]));
+    }
     let log = real.runtime.block_on(real.local_db().change_log(task.id.as_str())).unwrap();
     assert_eq!(log.iter().map(|e| e.file.as_str()).collect::<Vec<_>>(), ["docs/adr/0002-ui.md", "docs/adr/0001-db.md"]);
     assert_eq!(log[1].outcome, Outcome::MarkedConflict { clashes_with: None });

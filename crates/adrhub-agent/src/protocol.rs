@@ -129,7 +129,7 @@ pub(crate) fn tool_target(input: &Value) -> Option<String> {
     if let (Some(origin), Some(id)) = (input["origin"].as_str(), input["id"].as_str()) {
         return Some(format!("{origin} {id}"));
     }
-    ["file_path", "path", "pattern", "command", "url", "query", "id"]
+    ["file_path", "path", "Path", "pattern", "command", "url", "query", "id"]
         .iter()
         .find_map(|k| input[*k].as_str())
         .map(|s| {

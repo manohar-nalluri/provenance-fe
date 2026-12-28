@@ -51,7 +51,10 @@ pub enum ConversationKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentKind {
     #[default]
+    #[serde(alias = "claude_code")]
     ClaudeCode,
+    /// Over ACP only.
+    #[serde(alias = "antigravity")]
     Antigravity,
 }
 

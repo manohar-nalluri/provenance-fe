@@ -14,10 +14,13 @@
 //! - `waiting/`: what each waiting Task had seen, for the changed-files notice;
 //! - `initial-upload-gate.json`: which Projects' Initial Uploads are held;
 //! - `acp-adapter/`: the Claude adapter the ACP Connection runs, downloaded when first used;
+//! - `antigravity/`: Antigravity's settings and history when the app runs it, apart from the
+//!   User's own;
 //! - `experiment-log.jsonl`: how each Conversation went, without its contents, to compare the
 //!   Connections (`adrhub_agent::experiment_log`); never uploaded;
 //! - `developer-settings.json`: optional, written by hand. `{"connection": "acp"}` starts new
-//!   Conversations over ACP instead of Headless (Manohar-ADR-005). Read at launch.
+//!   Conversations over ACP instead of Headless, `{"agent": "antigravity"}` with Antigravity
+//!   instead of Claude Code, always over ACP (Manohar-ADR-005). Read at launch.
 
 use std::{
     fs, io,
@@ -30,7 +33,7 @@ use std::{
 };
 
 use adrhub_agent::{
-    acp::adapter::Adapter, driver::SystemDriver, records::JsonFileRecordStore, Agent, AgentConfig, AgentError, Connection, HookCommand,
+    acp::adapter::Adapter, driver::SystemDriver, records::JsonFileRecordStore, Agent, AgentConfig, AgentError, AgentKind, Connection, HookCommand,
     McpServer,
 };
 
@@ -102,6 +105,8 @@ pub fn data_dir() -> PathBuf {
 #[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
 struct DeveloperSettings {
+    /// The Agent new Conversations run.
+    agent: AgentKind,
     /// The Connection new Conversations start on.
     connection: Connection,
 }
@@ -154,7 +159,11 @@ impl AgentServices {
             permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
         };
         let mut agent_config = AgentConfig::new(Arc::new(SystemDriver), mcp);
-        agent_config.connection = DeveloperSettings::load(data_dir).connection;
+        let settings = DeveloperSettings::load(data_dir);
+        agent_config.agent = settings.agent;
+        agent_config.connection = settings.connection;
+        agent_config.antigravity.home = data_dir.join("antigravity");
+        agent_config.hub_tools = adrhub_mcp::tool_catalog().into_iter().map(|tool| tool.name).collect();
         agent_config.adapter = Arc::new(Adapter::pinned(data_dir.join("acp-adapter")));
         agent_config.experiment_log = Some(data_dir.join("experiment-log.jsonl"));
         agent_config.records = Arc::new(JsonFileRecordStore::new(data_dir.join("conversations")));
@@ -306,6 +315,21 @@ mod tests {
         ] {
             fs::write(dir.path().join("developer-settings.json"), text).unwrap();
             assert_eq!(connection(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_developer_setting_picks_the_agent_and_defaults_to_claude_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = || DeveloperSettings::load(dir.path());
+        assert_eq!(settings().agent, AgentKind::ClaudeCode);
+        for (text, expected) in [
+            (r#"{"agent": "antigravity"}"#, AgentKind::Antigravity),
+            (r#"{"agent": "claude_code", "connection": "acp"}"#, AgentKind::ClaudeCode),
+            (r#"{"agent": "hal"}"#, AgentKind::ClaudeCode),
+        ] {
+            fs::write(dir.path().join("developer-settings.json"), text).unwrap();
+            assert_eq!(settings().agent, expected, "{text}");
         }
     }
 

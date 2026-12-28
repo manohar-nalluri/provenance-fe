@@ -8,12 +8,13 @@ use std::{
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
+    process::Command,
     sync::{Arc, Mutex},
     thread,
 };
 
 use adrhub_agent::{
-    Agent, AgentError, Connection, ConversationEvent, ConversationId, ConversationState, Events, Project, ResumeNotice, Started,
+    Agent, AgentError, AgentKind, Connection, ConversationEvent, ConversationId, ConversationState, Events, Project, ResumeNotice, Started,
 };
 use adrhub_domain::ProjectId;
 use serde::{Deserialize, Serialize};
@@ -218,10 +219,13 @@ impl Reconciliation {
     pub fn start(&self, project: &Project) -> Result<Started, ReconcileError> {
         let files = adr_files(&project.working_folder).map_err(ReconcileError::Files)?;
         let hub = self.hub.records(project).map_err(ReconcileError::Hub)?;
-        let goal = match self.agent.connection() {
+        let mut goal = match self.agent.connection() {
             Connection::Headless => reconciliation_goal(&project.working_folder, &files, &hub),
             Connection::Acp => reconciliation_goal_without_questions(&project.working_folder, &files, &hub),
         };
+        if self.agent.agent_kind() == AgentKind::Antigravity {
+            goal.push_str(&documents_note(&documents(&project.working_folder)));
+        }
         let started = self.agent.start_task(project.clone(), &goal)?;
         self.gate.hold(&project.id, started.id.clone());
         let events = self.follow(project.id.clone(), started.id.clone(), started.events);
@@ -294,6 +298,45 @@ pub fn reconciliation_goal_without_questions(repo: &Path, files: &[AdrFile], hub
          reason what you were unsure about.\n\
          A tool that answers that a file was already decided means it is settled: go on with the next file.\n",
     )
+}
+
+/// The repo's Markdown files outside the ADR folder, sorted by path; none when Git cannot tell.
+fn documents(repo: &Path) -> Vec<String> {
+    let listed = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.md", "*.mdx"])
+        .output();
+    let Ok(listed) = listed else { return vec![] };
+    let mut paths: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+        .split('\0')
+        .filter(|path| !path.is_empty() && !Path::new(path).starts_with(ADR_FOLDER))
+        .map(String::from)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// So that a goal stays readable in a repo with very many documents.
+const MOST_DOCUMENTS: usize = 400;
+
+/// For an Agent that cannot list folders: where Specs and glossaries could be.
+fn documents_note(documents: &[String]) -> String {
+    let mut note = String::from(
+        "\n\nYou cannot list folders. Look for Specs and glossaries among the repo's other Markdown files:\n",
+    );
+    for path in documents.iter().take(MOST_DOCUMENTS) {
+        let _ = writeln!(note, "- {path}");
+    }
+    match documents.len() {
+        0 => note.push_str("(there are none)\n"),
+        n if n > MOST_DOCUMENTS => {
+            let _ = writeln!(note, "and {} more, not listed here: say so in your summary.", n - MOST_DOCUMENTS);
+        }
+        _ => {}
+    }
+    note
 }
 
 /// `unsure` says what to do about files the Task cannot decide.

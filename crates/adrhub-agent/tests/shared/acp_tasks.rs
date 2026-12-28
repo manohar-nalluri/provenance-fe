@@ -1,6 +1,5 @@
-//! Tasks over ACP at the Agent interface, against a scripted Agent.
-
-mod common;
+// Tasks over ACP at the Agent interface, against a scripted Agent.
+// Included once per Agent, which names itself in `AGENT`.
 
 use std::sync::Arc;
 
@@ -8,7 +7,7 @@ use adrhub_agent::{
     fake::{FakeDriver, FakeScript},
     fake_acp::{FakeAcpAgent, Step},
     records::InMemoryRecordStore,
-    Agent, AgentError, Connection, ConversationEvent, ConversationState, Project, ProjectId,
+    Agent, AgentError, ConversationEvent, ConversationState, Project, ProjectId,
 };
 use common::*;
 use serde_json::json;
@@ -23,7 +22,7 @@ fn shop() -> (tempfile::TempDir, Project) {
 fn agent_over(acp: &FakeAcpAgent, records: &Arc<InMemoryRecordStore>) -> Agent {
     let mut config = config(&Arc::new(FakeDriver::new()));
     config.driver = Arc::new(acp.clone());
-    config.connection = Connection::Acp;
+    run_over_acp(&mut config, AGENT);
     config.records = records.clone();
     config.task_env = Some("ADRHUB_TASK".into());
     config.acp_task_headers = vec![("x-adrhub-import-conflicts".into(), "1".into())];

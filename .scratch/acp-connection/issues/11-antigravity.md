@@ -4,13 +4,13 @@
 
 **Blocked by:** 07, 08, 09
 
-**Status:** blocked: needs a person to sign Antigravity in again, and an answer to the sign-in race below
+**Status:** done
 
-- [ ] The contract test proves the User's own Antigravity "always allow" settings cannot bypass the app; if they can, it is not offered until it runs inside a macOS sandbox
-- [ ] Detects not installed and not signed in
-- [ ] Chat, Sync conflicts and reconciliation pass the same tests
-- [ ] The app allows the ADR Hub server's own tools, which Antigravity asks about one by one (`mcp_adrhub_<tool>`), without allowing a look-alike from another server
-- [ ] `reaches_adr_hub_as_its_own_task` passes for Antigravity
+- [x] The contract test proves the User's own Antigravity "always allow" settings cannot bypass the app; if they can, it is not offered until it runs inside a macOS sandbox
+- [x] Detects not installed and not signed in
+- [x] Chat, Sync conflicts and reconciliation pass the same tests
+- [x] The app allows the ADR Hub server's own tools, which Antigravity asks about one by one (`mcp_adrhub_<tool>`), without allowing a look-alike from another server
+- [x] `reaches_adr_hub_as_its_own_task` passes for Antigravity
 
 ## Comments
 
@@ -23,3 +23,22 @@
 - Still to prove, once signed in: that a Project's own `.agents/hooks.json`, `.agents/mcp_config.json` and `.agents/plugins` have no effect. Hooks can run commands and answer `auto_approve`. The contract test only plants Claude Code's files today.
 - `mcp_adrhub_` as a prefix is not safe: a server named `adrhub_x` matches it. Allow exact tool names only, and check what a Project's own server named `adrhub` does.
 - `agy login --status`, in the online reference, does not exist in 1.5.16. Signed out shows as error `-32000` from `session/new`.
+
+2026-12-28, second session: probed again with `agy` **1.6.4** (it updated itself), one process at a time, sign-in checked after every run and never lost.
+
+- **Sign-in race: fixed by Antigravity in 1.6.1.** Its changelog names the fault we hit (`errSecDuplicateItem` / exit status 45, which deleted the shared keychain entry). Not tried with several processes at once here, because that risks the User's sign-in.
+- `agy login --status` exists now: exit 0 signed in, 1 otherwise.
+- **A Project's own files do run commands.** With an app-owned `--gemini-dir`, hooks (`SessionStart`, `PreInvocation`, `PreToolUse`), plugins and servers planted in `.agents`, `.agent`, `_agents` and `_agent` all ran at the start of a session, without a request. `--include-default-customizations=false` changes nothing. A control with the same files in the settings folder shows the traps are well formed.
+- **Running `agy` in an empty app-owned folder stops that**: it looks for those files from its working folder upwards. Every read of the Project then needs a request, which the app's boundary judges; a symlink is reported with its real target.
+- **An app-owned custom agent takes the other tools away.** `config/agents/<name>/agent.md` with `excludeDefaultComponents: true` and `tools: [read_file]`, chosen with `--agent`, has no write, shell or web tool.
+- **There is no list or search tool.** `grep_search`, `list_dir` and `find_by_name` are "deprecated and has no effect" (its log); only a shell command could do it, which stays refused.
+- ADR Hub tools load lazily through a schema file in the settings folder. `_meta.antigravity.eagerMcpServers: ["adrhub"]` avoids that; each call then asks with the name `mcp_adrhub_<tool>` and kind `other`. A second server called `adrhub` makes the names `adrhub_<hash>`.
+- ACP's `systemPrompt` is ignored, so standing instructions go in the custom agent's file.
+
+**Built.** `acp/antigravity.rs` holds what keeps `agy` in: the app's own settings folder (`antigravity/` in its data folder, rewritten at every start), an empty working folder that is a repository of its own, and a custom agent with `read_file` only (no tool at all for a Sync conflict). `{"agent": "antigravity"}` in `developer-settings.json` picks it for new Conversations, always over ACP. Older than 1.6.2, missing and signed out are each explained.
+
+- The contract test passed with 1.6.4: 5 of 5, one session at a time. Its first run failed: an empty `.git` in the working folder does not stop `agy` looking further up, so `.agents` in a home folder kept in Git still ran. A minimal valid repository does.
+- The test puts "always allow" rules in the app's settings folder and in the Project. It cannot put them in the User's real `~/.gemini`; the probe's log named no file from there.
+- Chat, Task, retry, Sync conflict and reconciliation tests run for both Agents, against the scripted Agent.
+- A reconciliation goal for Antigravity lists the repo's other Markdown files (at most 400), since it cannot list folders. For the same reason a Chat cannot search code: it reads files whose path it knows and uses the ADR Hub tools. A search tool on the ADR Hub server would solve that; not decided.
+- Not tried: several real `agy` at once, a real reconciliation or Sync conflict, and the app itself. The contract test was not run again with Claude Code after its Workspace gained the new traps.

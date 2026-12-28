@@ -51,6 +51,8 @@ pub struct HubServer {
     pub name: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
+    /// Its tools' names, for an Agent that asks about each one.
+    pub tools: Vec<String>,
 }
 
 /// Who answers a request that is neither plainly allowed nor refused.
@@ -66,8 +68,10 @@ pub struct SessionSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
-    /// The Project's folder; the Agent runs in it and reads nothing outside it.
+    /// The Project's folder; the Agent reads nothing outside it.
     pub folder: PathBuf,
+    /// Where the Agent runs: the Project's folder, unless files in it could change the Agent.
+    pub working_folder: PathBuf,
     /// Built-in tools the Agent may use at all, where it lets the app choose. With none, every
     /// request to use a tool is refused.
     pub tools: Vec<String>,
@@ -141,7 +145,7 @@ impl Session {
         let process = driver.spawn(&LaunchSpec {
             program: spec.program.clone(),
             args: spec.args.clone(),
-            working_folder: spec.folder.clone(),
+            working_folder: spec.working_folder.clone(),
             env: spec.env.clone(),
         })?;
         let (commands, inbox) = async_channel::unbounded();
@@ -150,6 +154,8 @@ impl Session {
         let shared = Arc::new(Shared {
             on_event: Box::new(on_event),
             folder: spec.folder.clone(),
+            working_folder: spec.working_folder.clone(),
+            hub_tools: hub_tools(&spec),
             undecided: spec.undecided,
             toolless: spec.tools.is_empty(),
             session_id: OnceLock::new(),
@@ -238,6 +244,10 @@ struct Waiting {
 struct Shared {
     on_event: Box<dyn Fn(SessionEvent) + Send + Sync>,
     folder: PathBuf,
+    working_folder: PathBuf,
+    /// The exact names the ADR Hub server's tools are asked about with. They run without the
+    /// User, as they do where the Agent takes the whole server as allowed.
+    hub_tools: Vec<String>,
     undecided: Undecided,
     /// No tool may be used at all, not even to read inside the Project.
     toolless: bool,
@@ -337,7 +347,13 @@ impl Shared {
         let locations: Vec<PathBuf> = call.locations.into_iter().flatten().map(|l| l.path).collect();
         let input = call.raw_input.unwrap_or(Value::Null);
         let asks_user = self.undecided == Undecided::AskUser && self.is_ours(&request.session_id);
-        match judge(call.kind, &locations, &input, &self.folder) {
+        let hub_tool = call.name.as_ref().is_some_and(|name| self.hub_tools.contains(name));
+        let verdict = if hub_tool {
+            Verdict::Allow
+        } else {
+            judge(call.kind, &locations, &input, &self.folder, &self.working_folder)
+        };
+        match verdict {
             // Before the mode is confirmed nothing has been asked of the Agent.
             _ if self.toolless || !self.confirmed.load(Ordering::SeqCst) => {
                 responder.respond(decision(false, &request.options))
@@ -558,12 +574,12 @@ async fn prepare(shared: &Shared, spec: &SessionSpec, cx: &ConnectionTo<Agent>) 
         .map(|text| SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(text.clone()))]));
     let (session_id, modes): (SessionId, Option<SessionModeState>) = match &spec.resume {
         None => {
-            let request = NewSessionRequest::new(&spec.folder).mcp_servers(servers).system_prompt(instructions).meta(limits(spec));
+            let request = NewSessionRequest::new(&spec.working_folder).mcp_servers(servers).system_prompt(instructions).meta(limits(spec));
             let new = cx.send_request(request).block_task().await.map_err(fail)?;
             (new.session_id, new.modes)
         }
         Some(id) => {
-            let request = ResumeSessionRequest::new(id.clone(), &spec.folder)
+            let request = ResumeSessionRequest::new(id.clone(), &spec.working_folder)
                 .mcp_servers(servers)
                 .system_prompt(instructions)
                 .meta(limits(spec));
@@ -587,6 +603,15 @@ async fn prepare(shared: &Shared, spec: &SessionSpec, cx: &ConnectionTo<Agent>) 
     Ok(session_id)
 }
 
+/// Antigravity asks about every tool of a server by a name made of the server's and the tool's.
+/// Names are matched whole: a server called `adrhub_x` would share the beginning.
+fn hub_tools(spec: &SessionSpec) -> Vec<String> {
+    match (spec.agent, &spec.hub) {
+        (AgentKind::Antigravity, Some(hub)) => hub.tools.iter().map(|tool| format!("mcp_{}_{tool}", hub.name)).collect(),
+        _ => vec![],
+    }
+}
+
 fn hub_server(hub: &HubServer) -> McpServer {
     let headers = hub.headers.iter().map(|(name, value)| HttpHeader::new(name, value)).collect();
     McpServer::Http(McpServerHttp::new(&hub.name, &hub.url).headers(headers))
@@ -595,9 +620,12 @@ fn hub_server(hub: &HubServer) -> McpServer {
 /// The limits an Agent takes at the start of a session, beside the mode. They are not kept
 /// when a session resumes, so they are sent every time.
 fn limits(spec: &SessionSpec) -> Option<Meta> {
-    let AgentKind::ClaudeCode = spec.agent else {
-        return None;
-    };
+    if spec.agent == AgentKind::Antigravity {
+        // Otherwise it first reads each tool's description from its settings folder, which is
+        // outside the Project.
+        let hub = spec.hub.as_ref()?;
+        return json!({"antigravity": {"eagerMcpServers": [hub.name]}}).as_object().cloned();
+    }
     let mut allowed = vec![];
     if spec.tools.iter().any(|t| t == "Read") {
         // `//` marks an absolute path. The rule covers Grep and Glob too.
