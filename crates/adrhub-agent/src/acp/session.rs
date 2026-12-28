@@ -68,7 +68,8 @@ pub struct SessionSpec {
     pub env: Vec<(String, String)>,
     /// The Project's folder; the Agent runs in it and reads nothing outside it.
     pub folder: PathBuf,
-    /// Built-in tools the Agent may use at all, where it lets the app choose.
+    /// Built-in tools the Agent may use at all, where it lets the app choose. With none, every
+    /// request to use a tool is refused.
     pub tools: Vec<String>,
     pub hub: Option<HubServer>,
     /// Added to the Agent's own standing instructions.
@@ -146,6 +147,7 @@ impl Session {
             on_event: Box::new(on_event),
             folder: spec.folder.clone(),
             undecided: spec.undecided,
+            toolless: spec.tools.is_empty(),
             session_id: OnceLock::new(),
             mode: Mutex::new(None),
             confirmed: AtomicBool::new(false),
@@ -233,6 +235,8 @@ struct Shared {
     on_event: Box<dyn Fn(SessionEvent) + Send + Sync>,
     folder: PathBuf,
     undecided: Undecided,
+    /// No tool may be used at all, not even to read inside the Project.
+    toolless: bool,
     session_id: OnceLock<SessionId>,
     /// The mode the Agent last reported.
     mode: Mutex<Option<String>>,
@@ -328,7 +332,9 @@ impl Shared {
         let asks_user = self.undecided == Undecided::AskUser && self.is_ours(&request.session_id);
         match judge(call.kind, &locations, &input, &self.folder) {
             // Before the mode is confirmed nothing has been asked of the Agent.
-            _ if !self.confirmed.load(Ordering::SeqCst) => responder.respond(decision(false, &request.options)),
+            _ if self.toolless || !self.confirmed.load(Ordering::SeqCst) => {
+                responder.respond(decision(false, &request.options))
+            }
             Verdict::Allow => responder.respond(decision(true, &request.options)),
             Verdict::Ask if asks_user => {
                 let id = {

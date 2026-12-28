@@ -17,6 +17,8 @@ use serde_json::Value;
 /// How long the Agent has to answer before the conflict is left open.
 pub const AGENT_WAIT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// How long a Task that is being stopped gets to end, so the next conflict can start one.
+const STOP_WAIT: Duration = Duration::from_secs(6);
 const RESOLVER_PROJECT: &str = "conflict-resolver";
 
 /// What the resolver decided about one conflict.
@@ -44,7 +46,7 @@ impl ConflictResolver for UnavailableConflictResolver {
     }
 }
 
-/// Runs one headless Task per conflict through `Agent::start_toolless_task`. What is enforced:
+/// Runs one Task per conflict through `Agent::start_toolless_task`. What is enforced:
 /// the Task is launched with no built-in tools, nothing pre-approved and no MCP server, and any
 /// permission request is denied, so it can only reply with text. It also runs in an empty
 /// folder. Everything it needs is in its prompt. What is not enforced: the reply itself is
@@ -90,7 +92,9 @@ impl AgentConflictResolver {
             }
             match started.events.try_recv() {
                 Ok(ConversationEvent::TextDelta(delta)) => text.push_str(&delta),
-                Ok(ConversationEvent::TurnEnded { interrupted: false }) => break Ok(text),
+                // Only once the Task has ended well: it may still fail after its reply, and the
+                // next conflict cannot start before this Task is over.
+                Ok(ConversationEvent::StateChanged(ConversationState::Done)) => break Ok(text),
                 Ok(ConversationEvent::TurnEnded { interrupted: true }) => {
                     break Err("the Agent was interrupted".to_owned());
                 }
@@ -114,6 +118,10 @@ impl AgentConflictResolver {
         };
         if outcome.is_err() {
             let _ = self.agent.cancel(&started.id);
+            let stopped = Instant::now() + STOP_WAIT;
+            while Instant::now() < stopped && self.agent.state(&started.id).is_some_and(|s| !s.is_final()) {
+                thread::sleep(POLL_INTERVAL);
+            }
         }
         outcome
     }
@@ -271,8 +279,11 @@ mod tests {
     use std::sync::Arc;
 
     use adrhub_agent::{
-        AgentConfig, HookCommand, McpServer,
+        AgentConfig, Connection, HookCommand, McpServer,
+        acp::adapter::Adapter,
+        driver::ProcessDriver,
         fake::{FakeDriver, FakeScript},
+        fake_acp::{Behaviour, FakeAcpAgent, SetMode, Step},
     };
     use adrhub_mcp::{ObjectId, conflict::ConflictState};
     use serde_json::json;
@@ -310,13 +321,19 @@ mod tests {
     fn resolver(script: FakeScript, wait: Duration) -> (AgentConflictResolver, Arc<FakeDriver>) {
         let driver = Arc::new(FakeDriver::new());
         driver.push_script(script);
+        (resolver_on(driver.clone(), Connection::Headless, wait), driver)
+    }
+
+    fn resolver_on(driver: Arc<dyn ProcessDriver>, connection: Connection, wait: Duration) -> AgentConflictResolver {
         let mcp = McpServer {
             url: "http://127.0.0.1:7419/mcp".into(),
             task_header: adrhub_mcp::TASK_HEADER.into(),
             project_header: adrhub_mcp::PROJECT_HEADER.into(),
             permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
         };
-        let mut config = AgentConfig::new(driver.clone(), mcp);
+        let mut config = AgentConfig::new(driver, mcp);
+        config.connection = connection;
+        config.adapter = Arc::new(Adapter::at("claude-agent-acp"));
         config.program = "claude".into();
         config.hook = HookCommand {
             program: "/app/provenance".into(),
@@ -325,10 +342,7 @@ mod tests {
         config.answers_dir = tempfile::tempdir().unwrap().keep();
         let agent = Agent::new(config).unwrap();
         let workspace = tempfile::tempdir().unwrap().keep();
-        (
-            AgentConflictResolver::new(agent, workspace).with_wait(wait),
-            driver,
-        )
+        AgentConflictResolver::new(agent, workspace).with_wait(wait)
     }
 
     fn reply_lines(text: &str) -> Vec<String> {
@@ -484,6 +498,70 @@ mod tests {
             resolver.decide(&conflict()),
             Verdict::Unresolved { .. }
         ));
+    }
+
+    fn over_acp(agent: &FakeAcpAgent) -> AgentConflictResolver {
+        resolver_on(Arc::new(agent.clone()), Connection::Acp, Duration::from_secs(10))
+    }
+
+    #[test]
+    fn both_connections_give_the_same_verdict_for_the_same_reply() {
+        for reply in [
+            r#"{"decision":"theirs","reason":"wording only"}"#,
+            r#"{"decision":"superseded","reason":"newer"}"#,
+            r#"{"decision":"unresolved","reason":"they differ"}"#,
+            r#"Here you go: {"decision":"THEIRS","reason":"same"}"#,
+            r#"{"decision":"mine","reason":"x"}"#,
+            "I think they are the same.",
+        ] {
+            let (headless, _) = resolver(FakeScript::new().on_user_message(reply_lines(reply)), Duration::from_secs(10));
+            let acp = over_acp(&FakeAcpAgent::with_turns([vec![Step::text(reply)]]));
+            assert_eq!(acp.decide(&conflict()), headless.decide(&conflict()), "{reply}");
+        }
+    }
+
+    #[test]
+    fn over_acp_the_agent_gets_no_tool_and_no_server_and_every_request_is_refused() {
+        let agent = FakeAcpAgent::with_turns([vec![
+            Step::Ask(json!({"title": "Read", "kind": "read", "rawInput": {"file_path": "notes.txt"}})),
+            Step::Ask(json!({"title": "Look it up", "kind": "other"})),
+            Step::Ask(json!({"title": "Edit", "kind": "edit"})),
+            Step::text(r#"{"decision":"theirs","reason":"wording only"}"#),
+        ]]);
+        assert!(matches!(over_acp(&agent).decide(&conflict()), Verdict::Resolve { .. }));
+        assert_eq!(agent.decisions(), ["reject", "reject", "reject"]);
+        let new = &agent.params("session/new")[0];
+        assert_eq!(new["mcpServers"], json!([]));
+        assert_eq!(new["_meta"]["claudeCode"]["options"]["tools"], json!([]));
+        assert_eq!(new["_meta"]["claudeCode"]["options"]["allowedTools"], json!([]));
+    }
+
+    #[test]
+    fn over_acp_any_failure_leaves_the_conflict_open_even_after_a_decision() {
+        let decision = || Step::text(r#"{"decision":"theirs","reason":"wording only"}"#);
+        let failing = [
+            FakeAcpAgent::with_turns([vec![decision(), Step::Fail { code: -32603, message: "boom".into() }]]),
+            FakeAcpAgent::with_turns([vec![decision(), Step::Fail { code: -32000, message: "sign in".into() }]]),
+            FakeAcpAgent::with_turns([vec![decision(), Step::ChangeMode("auto".into()), Step::UntilCancelled]]),
+            FakeAcpAgent::new(Behaviour { set_mode: SetMode::Refused, ..Behaviour::default() }),
+        ];
+        for agent in failing {
+            let verdict = over_acp(&agent).decide(&conflict());
+            assert!(matches!(verdict, Verdict::Unresolved { .. }), "{verdict:?}");
+        }
+        let silent = FakeAcpAgent::with_turns([vec![Step::UntilCancelled]]);
+        let resolver = resolver_on(Arc::new(silent), Connection::Acp, Duration::from_millis(100));
+        assert!(matches!(resolver.decide(&conflict()), Verdict::Unresolved { reason } if reason.contains("in time")));
+    }
+
+    #[test]
+    fn conflicts_are_settled_one_after_another_also_after_one_that_timed_out() {
+        let reply = || vec![Step::text(r#"{"decision":"theirs","reason":"wording only"}"#)];
+        let agent = FakeAcpAgent::with_turns([reply(), vec![Step::UntilCancelled], reply()]);
+        let resolver = resolver_on(Arc::new(agent), Connection::Acp, Duration::from_millis(500));
+        let settled: Vec<bool> =
+            (0..3).map(|_| matches!(resolver.decide(&conflict()), Verdict::Resolve { .. })).collect();
+        assert_eq!(settled, [true, false, true]);
     }
 
     #[test]
