@@ -36,9 +36,15 @@ Run on 2026-12-28 with a throwaway script, before any code was written. The fake
 - After a refusal an Agent often will not try again, so some tries after a resume used no tool. The first try of each kind did use one.
 - Claude Code announces a tool call before its input is known and sends the input in an update.
 
+## Later findings
+
+- Antigravity (`agy` 1.5.16): the User's own `allow` rules bypass the client, and several processes at once can sign the User out. Details in ticket 11.
+- Claude Code (2.1.358) passed the contract test again after the app's session gained a setup limit, a no-tools mode and retries.
+- The Claude adapter outlives the `claude` it runs. When that dies, the adapter answers with an ordinary error saying "process exited unexpectedly". A reached usage limit is error `-32003`.
+
 ## Not tested
 
-- Whether a User's own Antigravity "always allow" settings bypass the client.
+- Whether a Project's own `.agents/` hooks, servers and plugins take effect in Antigravity.
 - Codex: not installed. Its `read-only` mode blocks writes; its docs describe no limit on reads.
 
 ## Sources

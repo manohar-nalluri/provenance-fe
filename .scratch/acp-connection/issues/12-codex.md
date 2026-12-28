@@ -8,3 +8,7 @@
 
 - [ ] The contract test proves it cannot read outside the Project
 - [ ] Chat, Sync conflicts and reconciliation pass the same tests
+
+## Comments
+
+2026-12-28: not started. It is blocked by 11, and neither `codex` nor `codex-acp` is installed on this Mac.
