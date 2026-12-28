@@ -27,7 +27,7 @@ impl Shared {
                 stats.retries += 1;
             }
             let due = c.next_generation;
-            let retry = (Agent { shared: self.clone() }, c.record.id.clone());
+            let retry = (Agent { shared: self.clone(), pinned: None }, c.record.id.clone());
             let timer = thread::Builder::new().name("agent-retry".into()).spawn(move || {
                 thread::sleep(wait);
                 retry.0.retry(&retry.1, due);

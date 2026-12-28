@@ -10,7 +10,7 @@ The app runs only Claude Code, through its headless mode. A User who prefers Cod
 
 ## Solution
 
-- A second Connection, ACP, sits behind the existing Agent interface. A developer setting picks it for new Conversations; Headless stays the default.
+- A second Connection, ACP, sits behind the existing Agent interface. A switch in Settings picks it for new Conversations with Claude Code; Headless stays the default. The User also picks the Agent there (ticket 14).
 - Chat, Sync conflicts and reconciliation work the same on both.
 - Over ACP, reconciliation never asks. What it cannot decide becomes an Import conflict that the User settles on a card.
 - Headless is retired once ACP meets the bar below.

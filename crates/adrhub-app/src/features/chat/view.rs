@@ -68,6 +68,12 @@ impl ChatPane {
         cx.stop_propagation();
     }
 
+    /// Names the Agent, since Chats may run different ones.
+    fn subtitle(&self) -> String {
+        let text = "Answers from this repository's decisions";
+        self.agent_kind().map_or(text.to_owned(), |agent| format!("{} · {text}", agent.name()))
+    }
+
     fn title(&self) -> String {
         match &self.selection {
             Some(s) => format!(
@@ -180,7 +186,7 @@ impl Render for ChatPane {
                                     .text_xs()
                                     .text_color(theme::muted())
                                     .truncate()
-                                    .child("Answers from this repository's decisions"),
+                                    .child(self.subtitle()),
                             ),
                     ),
             )
@@ -228,7 +234,7 @@ impl Render for ChatPane {
             .overflow_y_scroll()
             .children(lines);
 
-        let footer = match (&self.availability, selected) {
+        let footer = match (self.availability(), selected) {
             (Availability::Unavailable(why), _) => div()
                 .debug_selector(|| "chat-unavailable".to_owned())
                 .px_3()

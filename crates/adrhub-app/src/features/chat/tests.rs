@@ -597,3 +597,46 @@ fn waiting_to_try_again_is_shown_until_something_happens() {
     t.apply(ConversationEvent::TextDelta("Because".into()));
     assert_eq!(t.waiting, None);
 }
+
+/// Runs Claude Code as scripted; Antigravity is not installed.
+struct OnlyClaude(Arc<adrhub_agent::fake_acp::FakeAcpAgent>);
+
+impl adrhub_agent::driver::ProcessDriver for OnlyClaude {
+    fn spawn(&self, spec: &adrhub_agent::driver::LaunchSpec) -> Result<adrhub_agent::driver::Spawned, adrhub_agent::driver::SpawnError> {
+        self.0.spawn(spec)
+    }
+
+    fn run(&self, program: &Path, args: &[&str]) -> Result<adrhub_agent::driver::CommandOutput, adrhub_agent::driver::SpawnError> {
+        if program == Path::new("agy") {
+            return Err(adrhub_agent::driver::SpawnError::NotFound("agy".into()));
+        }
+        self.0.run(program, args)
+    }
+}
+
+#[gpui::test]
+fn choosing_another_agent_checks_it_for_new_chats_and_leaves_an_existing_chat_alone(cx: &mut TestAppContext) {
+    use adrhub_agent::{AgentChoice, AgentKind, Connection, fake_acp::{FakeAcpAgent, Step}};
+    let acp = Arc::new(FakeAcpAgent::with_turns([vec![Step::text("One")], vec![Step::text("Two")]]));
+    let mut config = agent_config(&Arc::new(OnlyClaude(acp)));
+    config.connection = Connection::Acp;
+    config.antigravity.program = "agy".into();
+    let agent = Agent::new(config).unwrap();
+    let pane = open(cx, Ok(agent.clone()), None);
+    select(cx, &pane, Some("/r/shop"));
+    send(cx, &pane, "1");
+    settle(cx, &pane, turn_over);
+
+    agent.choose(AgentChoice { agent: AgentKind::Antigravity, connection: Connection::Acp });
+    pane.update(cx, |p, cx| p.agent_changed(cx));
+    assert_eq!(pane.read_with(cx, |p, _| p.agent_kind()), Some(AgentKind::ClaudeCode));
+    assert!(pane.read_with(cx, |p, _| p.can_send()), "its own Agent still works");
+    send(cx, &pane, "2");
+    settle(cx, &pane, |p| p.transcript().is_some_and(|t| !t.running && t.entries.len() == 4));
+
+    select(cx, &pane, Some("/r/bank"));
+    settle(cx, &pane, |p| *p.availability() != Availability::Checking);
+    assert_eq!(pane.read_with(cx, |p, _| p.agent_kind()), Some(AgentKind::Antigravity));
+    let availability = pane.read_with(cx, |p, _| p.availability().clone());
+    assert!(matches!(&availability, Availability::Unavailable(why) if why.contains("Antigravity is not installed")), "{availability:?}");
+}

@@ -58,6 +58,16 @@ pub enum AgentKind {
     Antigravity,
 }
 
+impl AgentKind {
+    /// Its name as the User knows it.
+    pub fn name(self) -> &'static str {
+        match self {
+            AgentKind::ClaudeCode => "Claude Code",
+            AgentKind::Antigravity => "Antigravity",
+        }
+    }
+}
+
 /// How the app talks to the Agent. A Conversation stays on the one it started with.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -67,6 +77,25 @@ pub enum Connection {
     Headless,
     /// The Agent Client Protocol (Manohar-ADR-005).
     Acp,
+}
+
+/// What new Conversations run on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentChoice {
+    pub agent: AgentKind,
+    /// Claude Code's Connection. Antigravity is always reached over ACP.
+    pub connection: Connection,
+}
+
+impl AgentChoice {
+    /// The Connection this Agent is reached over.
+    pub fn effective_connection(self) -> Connection {
+        match self.agent {
+            AgentKind::ClaudeCode => self.connection,
+            AgentKind::Antigravity => Connection::Acp,
+        }
+    }
 }
 
 /// What an Agent may do in a Conversation.

@@ -24,7 +24,7 @@ use crate::{
     },
     experiment_log::{ErrorType, ExperimentLog, Outcome, Stats},
     conversation::{
-        AccessLevel, AgentKind, Connection, ConversationEvent, ConversationId, ConversationKind, ConversationState,
+        AccessLevel, AgentChoice, AgentKind, Connection, ConversationEvent, ConversationId, ConversationKind, ConversationState,
         Project, QuestionBatch,
     },
     driver::{LaunchSpec, ProcessDriver},
@@ -83,7 +83,8 @@ impl Clock for SystemClock {
 }
 
 pub struct AgentConfig {
-    /// The Agent new Conversations run. Existing ones keep their own.
+    /// The Agent new Conversations run at first; see [`Agent::choose`]. Existing ones keep their
+    /// own.
     pub agent: AgentKind,
     /// The Connection new Conversations start on. Existing ones stay on their own. Antigravity
     /// is always reached over ACP.
@@ -166,10 +167,13 @@ pub struct Started {
 #[derive(Clone)]
 pub struct Agent {
     shared: Arc<Shared>,
+    /// Set on a handle from [`Agent::pinned`].
+    pinned: Option<AgentChoice>,
 }
 
 struct Shared {
     config: AgentConfig,
+    choice: Mutex<AgentChoice>,
     claude: OnceLock<Installation>,
     antigravity: OnceLock<Installation>,
     log: Option<ExperimentLog>,
@@ -310,8 +314,10 @@ impl Agent {
             }
             conversations.insert(record.id.clone(), Conversation::new(record, &config, log.clone()));
         }
+        let choice = Mutex::new(AgentChoice { agent: config.agent, connection: config.connection });
         let agent = Self {
-            shared: Arc::new(Shared { config, log, claude: OnceLock::new(), antigravity: OnceLock::new(), conversations: Mutex::new(conversations) }),
+            pinned: None,
+            shared: Arc::new(Shared { choice, config, log, claude: OnceLock::new(), antigravity: OnceLock::new(), conversations: Mutex::new(conversations) }),
         };
         agent.tick();
         Ok(agent)
@@ -342,15 +348,38 @@ impl Agent {
 
     /// The Connection new Conversations start on.
     pub fn connection(&self) -> Connection {
-        match self.agent_kind() {
-            AgentKind::ClaudeCode => self.shared.config.connection,
-            AgentKind::Antigravity => Connection::Acp,
-        }
+        self.choice().effective_connection()
+    }
+
+    /// What new Conversations run on.
+    pub fn choice(&self) -> AgentChoice {
+        self.pinned.unwrap_or_else(|| *self.shared.choice.lock().unwrap())
+    }
+
+    /// Makes new Conversations run on `choice`. Existing ones keep their Agent and Connection.
+    pub fn choose(&self, choice: AgentChoice) {
+        *self.shared.choice.lock().unwrap() = choice;
+    }
+
+    /// A handle that stays on today's choice, for steps that belong together.
+    pub fn pinned(&self) -> Self {
+        Self { shared: self.shared.clone(), pinned: Some(self.choice()) }
     }
 
     /// The Agent new Conversations run.
     pub fn agent_kind(&self) -> AgentKind {
-        self.shared.config.agent
+        self.choice().agent
+    }
+
+    /// Looks at `agent` on this Mac now, whatever an earlier check found.
+    pub fn inspect(&self, agent: AgentKind) -> Result<Installation, AgentError> {
+        let config = &self.shared.config;
+        match agent {
+            AgentKind::ClaudeCode => {
+                installation::check(config.driver.as_ref(), &config.program, installation::MINIMUM_VERSION)
+            }
+            AgentKind::Antigravity => config.antigravity.check(config.driver.as_ref()),
+        }
     }
 
     /// Check that the Agent is installed, new enough for new Conversations and signed in.
@@ -402,16 +431,18 @@ impl Agent {
 
     /// Start a Chat in `project`; the Agent waits for the first message.
     pub fn start_chat(&self, project: Project) -> Result<Started, AgentError> {
-        self.prepare(None, &|_| {})?;
+        let this = self.pinned();
+        this.prepare(None, &|_| {})?;
         let id = ConversationId::new();
         let setup = self.chat_setup(&project);
         let mut conversations = self.shared.conversations.lock().unwrap();
-        self.start(&mut conversations, id, ConversationKind::Chat, project, setup, None)
+        this.start(&mut conversations, id, ConversationKind::Chat, project, setup, None)
     }
 
     /// Start a Task in `project` working towards `goal`, with nobody watching.
     pub fn start_task(&self, project: Project, goal: &str) -> Result<Started, AgentError> {
-        self.prepare(None, &|_| {})?;
+        let this = self.pinned();
+        this.prepare(None, &|_| {})?;
         let id = ConversationId::new();
         let setup = self.task_setup(&id, &project);
         let mut conversations = self.shared.conversations.lock().unwrap();
@@ -419,19 +450,20 @@ impl Agent {
         if conversations.values().any(|c| c.is_task() && c.record.project.id == project.id && !c.record.state.is_final()) {
             return Err(AgentError::TaskAlreadyRunning);
         }
-        self.start(&mut conversations, id, ConversationKind::Task, project, setup, Some(goal))
+        this.start(&mut conversations, id, ConversationKind::Task, project, setup, Some(goal))
     }
 
     /// Start a Task that can use no tool and reach no MCP server: it can only reply with text.
     /// Otherwise like [`Agent::start_task`].
     pub fn start_toolless_task(&self, project: Project, goal: &str) -> Result<Started, AgentError> {
-        self.prepare(None, &|_| {})?;
+        let this = self.pinned();
+        this.prepare(None, &|_| {})?;
         let id = ConversationId::new();
         let mut conversations = self.shared.conversations.lock().unwrap();
         if conversations.values().any(|c| c.is_task() && c.record.project.id == project.id && !c.record.state.is_final()) {
             return Err(AgentError::TaskAlreadyRunning);
         }
-        self.start(&mut conversations, id, ConversationKind::Task, project, setup::toolless_setup(), Some(goal))
+        this.start(&mut conversations, id, ConversationKind::Task, project, setup::toolless_setup(), Some(goal))
     }
 
     fn start(

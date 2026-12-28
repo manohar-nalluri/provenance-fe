@@ -22,7 +22,7 @@ pub mod records;
 
 pub use agent::{Agent, AgentConfig, Clock, Events, HookCommand, McpServer, ResumeNotice, Started, SystemClock};
 pub use conversation::{
-    AccessLevel, AgentKind, Choice, Connection, ConversationEvent, ConversationId, ConversationKind, ConversationState, PermissionRequest, Project,
+    AccessLevel, AgentChoice, AgentKind, Choice, Connection, ConversationEvent, ConversationId, ConversationKind, ConversationState, PermissionRequest, Project,
     ProjectId, Question, QuestionBatch,
 };
 pub use error::AgentError;

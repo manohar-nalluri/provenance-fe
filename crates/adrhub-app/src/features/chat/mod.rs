@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use adrhub_agent::{acp::adapter::Progress, Agent, AgentError, ConversationEvent, ConversationId, Events, Project, ProjectId};
+use adrhub_agent::{acp::adapter::Progress, Agent, AgentError, AgentKind, ConversationEvent, ConversationId, Events, Project, ProjectId};
 use gpui::{AppContext, Context, FocusHandle, ScrollHandle, Task, Window};
 
 use self::draft::Draft;
@@ -56,6 +56,8 @@ pub struct Selection {
 #[derive(Default)]
 struct Chat {
     conversation: Option<ConversationId>,
+    /// The Agent its Conversation runs, once it has one.
+    agent: Option<AgentKind>,
     transcript: Transcript,
     draft: Draft,
     /// Shown instead of "Thinking…" while the Agent is being made ready.
@@ -90,8 +92,10 @@ impl ChatPane {
             .unwrap_or_default()
             .into_iter()
             .map(|(path, saved)| {
+                let conversation = saved.conversation.map(ConversationId);
                 let chat = Chat {
-                    conversation: saved.conversation.map(ConversationId),
+                    agent: agent.as_ref().ok().and_then(|agent| agent_of(agent, conversation.as_ref())),
+                    conversation,
                     transcript: saved.transcript,
                     ..Chat::default()
                 };
@@ -101,18 +105,7 @@ impl ChatPane {
         let (agent, availability, checking) = match agent {
             Err(why) => (None, Availability::Unavailable(format!("The Agent is unavailable: {why}")), None),
             Ok(agent) => {
-                let probe = agent.clone();
-                let check = cx.background_spawn(async move { probe.check_installation().map(|_| ()) });
-                let task = cx.spawn(async move |this, cx| {
-                    let result = check.await;
-                    let _ = this.update(cx, |pane, cx| {
-                        pane.availability = match result {
-                            Ok(()) => Availability::Ready,
-                            Err(e) => Availability::Unavailable(e.to_string()),
-                        };
-                        cx.notify();
-                    });
-                });
+                let task = check(&agent, cx);
                 (Some(agent), Availability::Checking, Some(task))
             }
         };
@@ -130,8 +123,27 @@ impl ChatPane {
         }
     }
 
+    /// Whether the Selected repository's Chat can go on. One that runs another Agent than new
+    /// Chats do is not held up by theirs; sending checks its own.
     pub fn availability(&self) -> &Availability {
-        &self.availability
+        match (&self.agent, self.current().and_then(|chat| chat.agent)) {
+            (Some(agent), Some(own)) if own != agent.agent_kind() => &Availability::Ready,
+            _ => &self.availability,
+        }
+    }
+
+    /// The Agent the Selected repository's Chat runs, or would.
+    pub fn agent_kind(&self) -> Option<AgentKind> {
+        self.current().and_then(|chat| chat.agent).or(self.agent.as_ref().map(Agent::agent_kind))
+    }
+
+    /// Call after the User chose another Agent for new Chats.
+    pub fn agent_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(agent) = &self.agent {
+            self._checking = Some(check(agent, cx));
+            self.availability = Availability::Checking;
+            cx.notify();
+        }
     }
 
     pub fn selection(&self) -> Option<&Selection> {
@@ -191,7 +203,7 @@ impl ChatPane {
 
     /// Whether the caret is drawn: the box can take text and has the keyboard focus.
     pub fn caret_shown(&self, window: &Window) -> bool {
-        self.selection.is_some() && self.availability == Availability::Ready && self.focus.is_focused(window)
+        self.selection.is_some() && *self.availability() == Availability::Ready && self.focus.is_focused(window)
     }
 
     fn selected_path(&self) -> Option<PathBuf> {
@@ -208,7 +220,7 @@ impl ChatPane {
 
     /// Whether the User can type and send right now.
     pub fn can_send(&self) -> bool {
-        self.selection.is_some() && self.availability == Availability::Ready && !self.is_running()
+        self.selection.is_some() && *self.availability() == Availability::Ready && !self.is_running()
     }
 
     /// Sends the draft.
@@ -296,6 +308,7 @@ impl ChatPane {
         chat.preparing = None;
         if let Some(id) = opened.conversation {
             chat.conversation = Some(id.clone());
+            chat.agent = opened.agent;
             if let Some(events) = opened.events {
                 chat.pump = Some(follow(path.to_owned(), id, events, cx));
             }
@@ -403,9 +416,31 @@ impl ChatPane {
 /// What opening a Chat and sending to it produced.
 struct Opened {
     conversation: Option<ConversationId>,
+    /// The Agent that Conversation runs.
+    agent: Option<AgentKind>,
     /// A fresh event stream, when the Chat was not already followed.
     events: Option<Events>,
     result: Result<(), AgentError>,
+}
+
+fn agent_of(agent: &Agent, conversation: Option<&ConversationId>) -> Option<AgentKind> {
+    conversation.and_then(|id| agent.conversation(id)).map(|record| record.agent)
+}
+
+/// Checks off the UI thread whether new Chats can run.
+fn check(agent: &Agent, cx: &mut Context<ChatPane>) -> Task<()> {
+    let probe = agent.pinned();
+    let check = cx.background_spawn(async move { probe.check_installation().map(|_| ()) });
+    cx.spawn(async move |this, cx| {
+        let result = check.await;
+        let _ = this.update(cx, |pane, cx| {
+            pane.availability = match result {
+                Ok(()) => Availability::Ready,
+                Err(e) => Availability::Unavailable(e.to_string()),
+            };
+            cx.notify();
+        });
+    })
 }
 
 fn preparing_label(progress: Progress) -> String {
@@ -424,9 +459,11 @@ fn open_and_send(
     text: &str,
     on_progress: &dyn Fn(Progress),
 ) -> Opened {
+    // One Agent from here on, even if the User picks another meanwhile.
+    let agent = &agent.pinned();
     let known = conversation.filter(|id| agent.conversation(id).is_some());
     if let Err(e) = agent.prepare(known.as_ref(), on_progress) {
-        return Opened { conversation: None, events: None, result: Err(e) };
+        return Opened { conversation: None, agent: None, events: None, result: Err(e) };
     }
     let opened = match known {
         Some(id) if followed => Ok((id, None)),
@@ -437,9 +474,9 @@ fn open_and_send(
     match opened {
         Ok((id, events)) => {
             let result = agent.send(&id, text);
-            Opened { conversation: Some(id), events, result }
+            Opened { agent: agent_of(agent, Some(&id)), conversation: Some(id), events, result }
         }
-        Err(e) => Opened { conversation: None, events: None, result: Err(e) },
+        Err(e) => Opened { conversation: None, agent: None, events: None, result: Err(e) },
     }
 }
 

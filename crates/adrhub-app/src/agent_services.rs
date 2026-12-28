@@ -18,9 +18,8 @@
 //!   User's own;
 //! - `experiment-log.jsonl`: how each Conversation went, without its contents, to compare the
 //!   Connections (`adrhub_agent::experiment_log`); never uploaded;
-//! - `developer-settings.json`: optional, written by hand. `{"connection": "acp"}` starts new
-//!   Conversations over ACP instead of Headless, `{"agent": "antigravity"}` with Antigravity
-//!   instead of Claude Code, always over ACP (Manohar-ADR-005). Read at launch.
+//! - `settings.json`: what the User chose in Settings: the Agent new Conversations run, and
+//!   whether Claude Code is reached over ACP instead of Headless (Manohar-ADR-005).
 
 use std::{
     fs, io,
@@ -33,7 +32,7 @@ use std::{
 };
 
 use adrhub_agent::{
-    acp::adapter::Adapter, driver::SystemDriver, records::JsonFileRecordStore, Agent, AgentConfig, AgentError, AgentKind, Connection, HookCommand,
+    acp::adapter::Adapter, driver::SystemDriver, records::JsonFileRecordStore, Agent, AgentConfig, AgentChoice, AgentError, HookCommand,
     McpServer,
 };
 
@@ -57,6 +56,7 @@ pub struct AgentServices {
     server: Option<EmbeddedServer>,
     /// The ADR Hub settings the server runs with, to start it again from the menu bar.
     config: adrhub_mcp::Config,
+    settings: SettingsFile,
 }
 
 struct EmbeddedServer {
@@ -101,33 +101,36 @@ pub fn data_dir() -> PathBuf {
     home.join("Library/Application Support/Provenance")
 }
 
-/// The developer's own switches, in `developer-settings.json`.
-#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(default)]
-struct DeveloperSettings {
-    /// The Agent new Conversations run.
-    agent: AgentKind,
-    /// The Connection new Conversations start on.
-    connection: Connection,
-}
+/// The User's choice in Settings, kept in the app's data folder.
+struct SettingsFile(PathBuf);
 
-impl DeveloperSettings {
+impl SettingsFile {
+    fn in_folder(data_dir: &Path) -> Self {
+        Self(data_dir.join("settings.json"))
+    }
+
     /// The defaults when there is no file, or one that cannot be read.
-    fn load(data_dir: &Path) -> Self {
-        let file = data_dir.join("developer-settings.json");
-        let bytes = match fs::read(&file) {
+    fn load(&self) -> AgentChoice {
+        let bytes = match fs::read(&self.0) {
             Ok(bytes) => bytes,
             Err(e) => {
                 if e.kind() != io::ErrorKind::NotFound {
-                    eprintln!("provenance: could not read {}: {e}", file.display());
+                    eprintln!("provenance: could not read {}: {e}", self.0.display());
                 }
-                return Self::default();
+                return AgentChoice::default();
             }
         };
         serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            eprintln!("provenance: {} is ignored: {e}", file.display());
-            Self::default()
+            eprintln!("provenance: {} is ignored: {e}", self.0.display());
+            AgentChoice::default()
         })
+    }
+
+    /// In one step, so that a crash never leaves half a file.
+    fn save(&self, choice: AgentChoice) -> io::Result<()> {
+        let draft = self.0.with_extension("json.new");
+        fs::write(&draft, serde_json::to_vec_pretty(&choice)?)?;
+        fs::rename(draft, &self.0)
     }
 }
 
@@ -159,9 +162,10 @@ impl AgentServices {
             permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
         };
         let mut agent_config = AgentConfig::new(Arc::new(SystemDriver), mcp);
-        let settings = DeveloperSettings::load(data_dir);
-        agent_config.agent = settings.agent;
-        agent_config.connection = settings.connection;
+        let settings = SettingsFile::in_folder(data_dir);
+        let choice = settings.load();
+        agent_config.agent = choice.agent;
+        agent_config.connection = choice.connection;
         agent_config.antigravity.home = data_dir.join("antigravity");
         agent_config.hub_tools = adrhub_mcp::tool_catalog().into_iter().map(|tool| tool.name).collect();
         agent_config.adapter = Arc::new(Adapter::pinned(data_dir.join("acp-adapter")));
@@ -192,7 +196,14 @@ impl AgentServices {
             ticker.tick();
         })?;
 
-        Ok(Self { agent, gate, reconciliation, conflict_resolver, hub, server, config: server_config })
+        Ok(Self { agent, gate, reconciliation, conflict_resolver, hub, server, config: server_config, settings })
+    }
+
+    /// Saves what new Conversations run on and puts it to use at once.
+    pub fn choose_agent(&self, choice: AgentChoice) -> io::Result<()> {
+        self.settings.save(choice)?;
+        self.agent.choose(choice);
+        Ok(())
     }
 
     /// Where the ADR Hub server listens.
@@ -286,6 +297,8 @@ fn serve(config: adrhub_mcp::Config) -> Result<(String, Option<EmbeddedServer>),
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
+    use adrhub_agent::{AgentKind, Connection};
+
     use super::*;
 
     #[test]
@@ -302,35 +315,31 @@ mod tests {
     }
 
     #[test]
-    fn the_developer_setting_picks_the_connection_and_defaults_to_headless() {
+    fn a_choice_is_used_at_once_and_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let connection = || DeveloperSettings::load(dir.path()).connection;
-        assert_eq!(connection(), Connection::Headless);
-        for (text, expected) in [
-            (r#"{"connection": "acp"}"#, Connection::Acp),
-            (r#"{"connection": "headless"}"#, Connection::Headless),
-            ("{}", Connection::Headless),
-            (r#"{"connection": "telepathy"}"#, Connection::Headless),
-            ("not json", Connection::Headless),
-        ] {
-            fs::write(dir.path().join("developer-settings.json"), text).unwrap();
-            assert_eq!(connection(), expected, "{text}");
-        }
+        let start = || {
+            let backend = adrhub_mcp::Backend::File(dir.path().join("local.db"));
+            AgentServices::start_with(dir.path(), adrhub_mcp::Config { backend, port: 0, git_global_config: None }).unwrap()
+        };
+        let services = start();
+        assert_eq!(services.agent.choice(), AgentChoice::default());
+        let choice = AgentChoice { agent: AgentKind::Antigravity, connection: Connection::Acp };
+        services.choose_agent(choice).unwrap();
+        assert_eq!(services.agent.choice(), choice);
+        drop(services);
+        assert_eq!(start().agent.choice(), choice);
     }
 
     #[test]
-    fn the_developer_setting_picks_the_agent_and_defaults_to_claude_code() {
+    fn a_missing_or_damaged_settings_file_means_claude_code_on_headless() {
         let dir = tempfile::tempdir().unwrap();
-        let settings = || DeveloperSettings::load(dir.path());
-        assert_eq!(settings().agent, AgentKind::ClaudeCode);
-        for (text, expected) in [
-            (r#"{"agent": "antigravity"}"#, AgentKind::Antigravity),
-            (r#"{"agent": "claude_code", "connection": "acp"}"#, AgentKind::ClaudeCode),
-            (r#"{"agent": "hal"}"#, AgentKind::ClaudeCode),
-        ] {
-            fs::write(dir.path().join("developer-settings.json"), text).unwrap();
-            assert_eq!(settings().agent, expected, "{text}");
+        let file = SettingsFile::in_folder(dir.path());
+        assert_eq!(file.load(), AgentChoice::default());
+        for text in ["not json", r#"{"agent": "hal"}"#, "{}"] {
+            fs::write(&file.0, text).unwrap();
+            assert_eq!(file.load(), AgentChoice::default(), "{text}");
         }
+        assert_eq!(AgentChoice::default(), AgentChoice { agent: AgentKind::ClaudeCode, connection: Connection::Headless });
     }
 
     #[test]

@@ -219,14 +219,16 @@ impl Reconciliation {
     pub fn start(&self, project: &Project) -> Result<Started, ReconcileError> {
         let files = adr_files(&project.working_folder).map_err(ReconcileError::Files)?;
         let hub = self.hub.records(project).map_err(ReconcileError::Hub)?;
-        let mut goal = match self.agent.connection() {
+        // The goal is written for the Agent that gets it.
+        let agent = self.agent.pinned();
+        let mut goal = match agent.connection() {
             Connection::Headless => reconciliation_goal(&project.working_folder, &files, &hub),
             Connection::Acp => reconciliation_goal_without_questions(&project.working_folder, &files, &hub),
         };
-        if self.agent.agent_kind() == AgentKind::Antigravity {
+        if agent.agent_kind() == AgentKind::Antigravity {
             goal.push_str(&documents_note(documents(&project.working_folder).as_deref()));
         }
-        let started = self.agent.start_task(project.clone(), &goal)?;
+        let started = agent.start_task(project.clone(), &goal)?;
         self.gate.hold(&project.id, started.id.clone());
         let events = self.follow(project.id.clone(), started.id.clone(), started.events);
         Ok(Started { id: started.id, events })
