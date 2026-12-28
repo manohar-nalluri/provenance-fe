@@ -511,6 +511,7 @@ type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 // ADR: Sam-ADR-011
 fn brand_header(product_name: &'static str) -> impl IntoElement {
     div()
+        .debug_selector(|| "brand-header".to_owned())
         .flex()
         .items_center()
         .gap_3()
@@ -627,7 +628,8 @@ fn left_panel(
         .flex_col()
         .gap_4()
         .px_4()
-        .pt_5()
+        // Clears the window buttons, which sit over this panel.
+        .pt(px(theme::TITLE_BAR_HEIGHT + 12.0))
         .pb_4()
         .bg(theme::bg())
         .child(brand_header(model.product_name))
@@ -2162,6 +2164,15 @@ mod tests {
         cx.simulate_click(button.center(), Modifiers::none());
         assert_eq!(sign_outs.get(), 1);
         assert!(cx.debug_bounds("profile-menu").is_none(), "the menu stays open after Sign out");
+    }
+
+    #[gpui::test]
+    fn the_brand_header_should_sit_below_the_window_buttons(cx: &mut TestAppContext) {
+        let (_, cx) = open_profile(cx, google_profile());
+        let panel = cx.debug_bounds("left-panel").unwrap();
+        let brand = cx.debug_bounds("brand-header").unwrap();
+        assert_eq!(panel.top(), px(0.0));
+        assert!(brand.top() >= px(theme::TITLE_BAR_HEIGHT), "{brand:?}");
     }
 
     #[gpui::test]

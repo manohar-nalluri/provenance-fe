@@ -3,6 +3,10 @@
 
 use gpui::{Rgba, rgb};
 
+/// The strip at the top of the window that macOS draws the close, minimize and zoom buttons
+/// over. Screens paint their own background under it and keep their content below it.
+pub const TITLE_BAR_HEIGHT: f32 = 28.0;
+
 pub fn bg() -> Rgba {
     rgb(0xF6F2EE)
 }

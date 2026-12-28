@@ -19,8 +19,8 @@ use adrhub_mcp::Choice;
 use adrhub_git::{GitRunner, SystemGit, normalize_remote_url, redact_credentials};
 use adrhub_sync_client::RejectReason;
 use gpui::{
-    App, Bounds, ClickEvent, Context, Entity, IntoElement, Render, SharedString,
-    Subscription, Task, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    App, Bounds, ClickEvent, Context, Entity, IntoElement, MouseButton, Render, SharedString,
+    Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use gpui_platform::application;
 
@@ -1114,7 +1114,8 @@ fn centered(text: impl Into<SharedString>) -> gpui::Div {
 fn notice_stack(notices: &[SharedString], cx: &mut Context<Root>) -> impl IntoElement {
     div()
         .absolute()
-        .top_3()
+        // Below the title bar, which would take a press on the notice as a window drag.
+        .top(px(theme::TITLE_BAR_HEIGHT))
         .right_3()
         .w(px(NOTICE_WIDTH))
         .flex()
@@ -1174,6 +1175,25 @@ fn notice_stack(notices: &[SharedString], cx: &mut Context<Root>) -> impl IntoEl
         }))
 }
 
+/// The see-through strip the window buttons sit on: drags the window, and a double-click does
+/// what the User chose for title bars in System Settings.
+fn title_bar() -> impl IntoElement {
+    div()
+        .debug_selector(|| "title-bar".to_owned())
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(theme::TITLE_BAR_HEIGHT))
+        .on_mouse_down(MouseButton::Left, |event, window, _| {
+            if event.click_count == 2 {
+                window.titlebar_double_click();
+            } else {
+                window.start_window_move();
+            }
+        })
+}
+
 impl Render for Root {
     // ADR: Sam-ADR-014
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1183,7 +1203,7 @@ impl Render for Root {
             cx.observe(&search, |_, _, cx| cx.notify()).detach();
             self.search = Some(search);
         }
-        match &self.screen {
+        let screen = match &self.screen {
             Screen::Restoring => centered("Checking your session…").into_any_element(),
             Screen::SignedOut(login) => login.clone().into_any_element(),
             Screen::Starting { view, .. } => view.clone().into_any_element(),
@@ -1374,7 +1394,8 @@ impl Render for Root {
                     })
                     .into_any_element()
             }
-        }
+        };
+        div().size_full().relative().child(screen).child(title_bar())
     }
 }
 
@@ -1402,6 +1423,11 @@ fn open_main_window(cx: &mut App) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(980.0), px(600.0))),
+            // The screens show through the title bar, so it matches them in Dark Mode too.
+            titlebar: Some(TitlebarOptions {
+                appears_transparent: true,
+                ..Default::default()
+            }),
             ..Default::default()
         },
         |_, cx| cx.new(Root::new),
