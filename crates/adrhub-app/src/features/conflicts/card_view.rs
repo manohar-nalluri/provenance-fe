@@ -11,6 +11,7 @@ use std::{
 };
 
 use adrhub_agent::{Project, ProjectId};
+use adrhub_mcp::{ImportChoice, ImportConflict};
 use gpui::{
     ClickEvent, Context, FontWeight, IntoElement, PathPromptOptions, Render, SharedString, Task, Window, div,
     prelude::*,
@@ -18,8 +19,8 @@ use gpui::{
 
 use super::{
     card::{
-        card_model, CardInputs, CardModel, Cleanup, Enforcement, Tone, ADD_PATH_LABEL, CANCEL_LABEL, CARD_TITLE,
-        CONFIRM_CLEANUP_LABEL, NO_PATHS_LABEL, PATHS_LABEL,
+        card_model, CardInputs, CardModel, Cleanup, Enforcement, ImportConflictRow, Tone, ADD_PATH_LABEL, CANCEL_LABEL, CARD_TITLE,
+        CONFIRM_CLEANUP_LABEL, NO_PATHS_LABEL, PATHS_LABEL, SETTLING_LABEL,
     },
     cleanup_commit, GateStatus, InitialUploadGate, LocalDbRecords, Reconciliation,
 };
@@ -33,6 +34,8 @@ pub trait CardBackend: Send + Sync + 'static {
     fn gate(&self, project: &ProjectId) -> GateStatus;
     fn undecided(&self, project: &ProjectId) -> Option<Vec<String>>;
     fn enforcement(&self, repo: &Path) -> Result<Enforcement, String>;
+    fn import_conflicts(&self, repo: &Path) -> Result<Vec<ImportConflict>, String>;
+    fn settle(&self, project: &Project, conflict: &str, choice: ImportChoice) -> Result<(), String>;
     fn set_blocked_paths(&self, repo: &Path, paths: &[String]) -> Result<(), String>;
     fn reconcile(&self, project: &Project) -> Result<(), String>;
     fn cleanup(&self, repo: &Path, files: &[String]) -> Result<(), String>;
@@ -43,6 +46,8 @@ pub struct AppCardBackend {
     pub reconciliation: Arc<Reconciliation>,
     pub gate: Arc<InitialUploadGate>,
     pub hub: Arc<LocalDbRecords>,
+    /// The ADR Hub server's `/mcp` endpoint.
+    pub server_url: String,
 }
 
 impl CardBackend for AppCardBackend {
@@ -56,6 +61,16 @@ impl CardBackend for AppCardBackend {
 
     fn enforcement(&self, repo: &Path) -> Result<Enforcement, String> {
         self.hub.enforcement(repo)
+    }
+
+    fn import_conflicts(&self, repo: &Path) -> Result<Vec<ImportConflict>, String> {
+        self.hub.import_conflicts(repo)
+    }
+
+    fn settle(&self, project: &Project, conflict: &str, choice: ImportChoice) -> Result<(), String> {
+        self.hub.settle_import_conflict(&self.server_url, &project.working_folder, conflict, choice)?;
+        self.reconciliation.import_conflict_settled(project);
+        Ok(())
     }
 
     fn set_blocked_paths(&self, repo: &Path, paths: &[String]) -> Result<(), String> {
@@ -96,6 +111,7 @@ struct Snapshot {
     gate: GateStatus,
     undecided: Option<Vec<String>>,
     enforcement: Option<Enforcement>,
+    conflicts: Vec<ImportConflict>,
 }
 
 pub struct ReconciliationCard {
@@ -103,6 +119,8 @@ pub struct ReconciliationCard {
     project: Option<Project>,
     snapshot: Option<Snapshot>,
     confirming_cleanup: bool,
+    /// The Import conflict being settled.
+    settling: Option<String>,
     message: Option<String>,
     _refresh: Option<Task<()>>,
     _poll: Option<Task<()>>,
@@ -111,7 +129,7 @@ pub struct ReconciliationCard {
 impl ReconciliationCard {
     /// `backend` is `None` when the Agent could not start; the card then draws nothing.
     pub fn new(backend: Option<Arc<dyn CardBackend>>) -> Self {
-        Self { backend, project: None, snapshot: None, confirming_cleanup: false, message: None, _refresh: None, _poll: None }
+        Self { backend, project: None, snapshot: None, confirming_cleanup: false, settling: None, message: None, _refresh: None, _poll: None }
     }
 
     pub fn project(&self) -> Option<&Project> {
@@ -126,6 +144,7 @@ impl ReconciliationCard {
         self.project = project;
         self.snapshot = None;
         self.confirming_cleanup = false;
+        self.settling = None;
         self.message = None;
         self.refresh(cx);
     }
@@ -140,6 +159,8 @@ impl ReconciliationCard {
             gate: &gate,
             undecided: snapshot.and_then(|s| s.undecided.as_deref()),
             enforcement: snapshot.and_then(|s| s.enforcement.as_ref()),
+            conflicts: snapshot.map_or(&[], |s| &s.conflicts),
+            settling: self.settling.as_deref(),
             confirming_cleanup: self.confirming_cleanup,
             message: self.message.as_deref(),
         }))
@@ -156,6 +177,7 @@ impl ReconciliationCard {
                 gate: backend.gate(&project.id),
                 undecided: backend.undecided(&project.id),
                 enforcement: backend.enforcement(&project.working_folder).ok(),
+                conflicts: backend.import_conflicts(&project.working_folder).unwrap_or_default(),
             }
         });
         let for_project = self.project.clone();
@@ -166,6 +188,10 @@ impl ReconciliationCard {
                     return;
                 }
                 let running = matches!(snapshot.gate, GateStatus::Held { .. });
+                // Settled ones are gone from what was just read.
+                if !card.settling.as_ref().is_some_and(|id| snapshot.conflicts.iter().any(|c| c.id == *id)) {
+                    card.settling = None;
+                }
                 card.snapshot = Some(snapshot);
                 card._poll = running.then(|| {
                     cx.spawn(async move |this, cx| {
@@ -198,7 +224,11 @@ impl ReconciliationCard {
                 }
                 card.message = match result {
                     Ok(()) => done.map(str::to_owned),
-                    Err(e) => Some(e),
+                    Err(e) => {
+                        // Offer the choices again.
+                        card.settling = None;
+                        Some(e)
+                    }
                 };
                 card.refresh(cx);
                 cx.notify();
@@ -214,6 +244,18 @@ impl ReconciliationCard {
         }
         self.message = None;
         self.run(None, |backend, project| backend.reconcile(project), cx);
+        cx.notify();
+    }
+
+    /// Carries out the User's choice for an Import conflict, one at a time.
+    pub fn settle(&mut self, conflict: &str, choice: ImportChoice, cx: &mut Context<Self>) {
+        if self.settling.is_some() {
+            return;
+        }
+        self.settling = Some(conflict.to_owned());
+        self.message = None;
+        let conflict = conflict.to_owned();
+        self.run(None, move |backend, project| backend.settle(project, &conflict, choice), cx);
         cx.notify();
     }
 
@@ -326,6 +368,43 @@ fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, primary: 
         .child(label.into())
 }
 
+/// One Import conflict: the file, the Agent's reason, the decisions side by side, the choices.
+fn conflict_view(row: &ImportConflictRow, cx: &mut Context<ReconciliationCard>) -> impl IntoElement {
+    let muted = |text: String| div().text_xs().text_color(theme::muted()).child(text);
+    let sides = row.sides.iter().map(|side| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(muted(side.heading.clone()))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(side.title.clone()))
+            .child(div().text_xs().child(side.decision.clone()))
+    });
+    let choices = row.choices.iter().map(|(choice, label)| {
+        let (id, choice) = (row.id.clone(), *choice);
+        button(format!("import-conflict-{}-{}", row.id, choice.as_str()), *label, false)
+            .on_click(cx.listener(move |card, _: &ClickEvent, _, cx| card.settle(&id, choice, cx)))
+    });
+    div()
+        .debug_selector(|| "import-conflict".to_owned())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded_lg()
+        .bg(theme::surface())
+        .text_color(theme::text())
+        .border_1()
+        .border_color(theme::border())
+        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(row.file.clone()))
+        .child(muted(format!("Agent: {}", row.reason)))
+        .child(div().flex().gap_3().children(sides))
+        .child(div().flex().flex_wrap().gap_2().children(choices))
+        .when(row.choices.is_empty(), |c| c.child(muted(SETTLING_LABEL.to_owned())))
+}
+
 impl Render for ReconciliationCard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(model) = self.model() else {
@@ -381,6 +460,7 @@ impl Render for ReconciliationCard {
                     }),
             )
             .child(div().text_sm().text_color(text).child(model.status.clone()))
+            .children(model.conflicts.iter().map(|row| conflict_view(row, cx).into_any_element()).collect::<Vec<_>>())
             .children(model.undecided.iter().map(|f| div().text_xs().text_color(theme::muted()).child(f.clone())))
             .child(div().pt_2().text_xs().font_weight(FontWeight::SEMIBOLD).child(PATHS_LABEL))
             .when(model.paths.is_empty(), |c| c.child(div().text_xs().text_color(theme::muted()).child(NO_PATHS_LABEL)))
@@ -437,6 +517,9 @@ mod tests {
         reconciled_for: Mutex<Vec<ProjectId>>,
         cleaned: Mutex<Vec<Vec<String>>>,
         fail_cleanup: bool,
+        conflicts: Mutex<Vec<ImportConflict>>,
+        settled: Mutex<Vec<(String, ImportChoice)>>,
+        fail_settling: bool,
     }
 
     impl CardBackend for FakeBackend {
@@ -448,6 +531,17 @@ mod tests {
         }
         fn enforcement(&self, _: &Path) -> Result<Enforcement, String> {
             Ok(self.enforcement.lock().unwrap().clone())
+        }
+        fn import_conflicts(&self, _: &Path) -> Result<Vec<ImportConflict>, String> {
+            Ok(self.conflicts.lock().unwrap().clone())
+        }
+        fn settle(&self, _: &Project, conflict: &str, choice: ImportChoice) -> Result<(), String> {
+            if self.fail_settling {
+                return Err("the record is already Superseded".into());
+            }
+            self.settled.lock().unwrap().push((conflict.to_owned(), choice));
+            self.conflicts.lock().unwrap().retain(|c| c.id != conflict);
+            Ok(())
         }
         fn set_blocked_paths(&self, _: &Path, paths: &[String]) -> Result<(), String> {
             self.enforcement.lock().unwrap().blocked =
@@ -551,6 +645,51 @@ mod tests {
         card.update(cx, |c, cx| c.confirm_cleanup(cx));
         cx.run_until_parked();
         assert!(texts(cx, &card).contains(&"git said no".to_owned()));
+    }
+
+    fn conflict(id: &str) -> ImportConflict {
+        ImportConflict {
+            id: id.into(),
+            file: format!("docs/adr/{id}.md"),
+            reason: "Nothing says which is current".into(),
+            title: "Use Postgres".into(),
+            status: "accepted".into(),
+            problem_statement: String::new(),
+            decisions_taken: "Postgres.".into(),
+            clashes_with: None,
+            clash: None,
+        }
+    }
+
+    #[gpui::test]
+    fn settling_a_conflict_carries_out_the_choice_and_removes_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(FakeBackend::default());
+        *backend.conflicts.lock().unwrap() = vec![conflict("one"), conflict("two")];
+        let card = open(cx, backend.clone(), dir.path());
+        card.update(cx, |c, cx| {
+            c.settle("one", ImportChoice::Import, cx);
+            c.settle("one", ImportChoice::LeaveOut, cx);
+        });
+        assert!(texts(cx, &card).contains(&SETTLING_LABEL.to_owned()));
+        cx.run_until_parked();
+        assert_eq!(*backend.settled.lock().unwrap(), [("one".to_owned(), ImportChoice::Import)], "a second click does nothing");
+        let shown = texts(cx, &card);
+        assert!(!shown.contains(&"docs/adr/one.md".to_owned()) && shown.contains(&"docs/adr/two.md".to_owned()), "{shown:?}");
+        assert!(!shown.contains(&SETTLING_LABEL.to_owned()));
+    }
+
+    #[gpui::test]
+    fn a_choice_that_fails_says_why_and_can_be_made_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(FakeBackend { fail_settling: true, ..Default::default() });
+        *backend.conflicts.lock().unwrap() = vec![conflict("one")];
+        let card = open(cx, backend, dir.path());
+        card.update(cx, |c, cx| c.settle("one", ImportChoice::Import, cx));
+        cx.run_until_parked();
+        let shown = texts(cx, &card);
+        assert!(shown.contains(&"the record is already Superseded".to_owned()), "{shown:?}");
+        assert!(shown.contains(&"Leave out".to_owned()), "{shown:?}");
     }
 
     #[test]

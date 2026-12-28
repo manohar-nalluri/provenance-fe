@@ -30,7 +30,7 @@ use crate::{
         auth::{Auth, EndReason, LoginView, SessionEvent},
         chat::{self, ChatPane, ChatStore},
         conflicts::{
-            AppCardBackend, CardBackend, ConflictResolver, GateStatus, ReconciliationCard,
+            AppCardBackend, CardBackend, ConflictResolver, ReconciliationCard,
             UnavailableConflictResolver,
         },
         guardrails::{
@@ -494,6 +494,7 @@ impl Root {
                 reconciliation: services.reconciliation.clone(),
                 gate: services.gate.clone(),
                 hub: services.hub.clone(),
+                server_url: format!("http://{}/mcp", services.server_addr()),
             }) as Arc<dyn CardBackend>
         });
         self.reconciliation = Some(cx.new(|_| ReconciliationCard::new(backend)));
@@ -545,7 +546,7 @@ impl Root {
                     .iter()
                     .filter(|repository| {
                         let project = ProjectId(redact_credentials(&repository.remote_url));
-                        matches!(agent.gate.status(&project), GateStatus::Held { .. })
+                        agent.gate.holds(&project)
                     })
                     .map(|repository| repository.remote_url.clone())
                     .collect()

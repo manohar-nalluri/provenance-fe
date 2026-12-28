@@ -55,9 +55,10 @@ fn handoffs_in(dir: &Path) -> Vec<hook::Handoff> {
         .unwrap_or_default()
 }
 
-/// Records in ADR Hub (`.0`) and the files `mark_reconciled` reports as undecided (`.1`).
+/// Records in ADR Hub (`.0`), the files `mark_reconciled` reports as undecided (`.1`), and
+/// whether Import conflicts are open (`.2`).
 #[derive(Default)]
-struct FakeHub(Mutex<Vec<HubRecord>>, Mutex<Vec<String>>);
+struct FakeHub(Mutex<Vec<HubRecord>>, Mutex<Vec<String>>, Mutex<bool>);
 
 impl HubRecords for FakeHub {
     fn records(&self, _: &Project) -> Result<Vec<HubRecord>, String> {
@@ -66,6 +67,10 @@ impl HubRecords for FakeHub {
 
     fn mark_reconciled(&self, _: &Project) -> Result<Vec<String>, String> {
         Ok(self.1.lock().unwrap().clone())
+    }
+
+    fn has_import_conflicts(&self, _: &Project) -> Result<bool, String> {
+        Ok(*self.2.lock().unwrap())
     }
 }
 
@@ -314,6 +319,58 @@ fn the_gate_is_held_until_done_and_then_the_upload_runs() {
     until_state(&second.events, ConversationState::Done);
     eventually("upload released", || world.gate.may_upload(&pid()));
     assert_eq!(*world.uploads.lock().unwrap(), [ORIGIN]);
+}
+
+#[test]
+fn open_import_conflicts_hold_the_upload_until_the_last_is_settled_even_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Arc::new(FakeHub::default());
+    *hub.2.lock().unwrap() = true;
+    *hub.1.lock().unwrap() = vec!["docs/adr/0001.md".into()];
+    let records = Arc::new(InMemoryRecordStore::new());
+    let options = |repo| Options {
+        hub: hub.clone(),
+        records: Some(records.clone()),
+        gate_file: Some(dir.path().join("gate.json")),
+        repo: Some(repo),
+        ..Default::default()
+    };
+    let (task, repo) = {
+        let world = World::build(options(tempfile::tempdir().unwrap()), |_| {});
+        world.driver.push_script(FakeScript::new().on_user_message(fixture("chat_permission_allowed")));
+        let task = world.reconciliation.start(&world.project()).unwrap();
+        until_state(&task.events, ConversationState::Done);
+        assert_eq!(world.gate.status(&pid()), GateStatus::AwaitingUser { task: task.id.clone() });
+        assert!(world.gate.holds(&pid()));
+        assert!(world.uploads.lock().unwrap().is_empty());
+        (task.id, world.repo)
+    };
+
+    let after = World::build(options(repo), |_| {});
+    after.reconciliation.reattach();
+    assert_eq!(after.gate.status(&pid()), GateStatus::AwaitingUser { task });
+    // One of two settled.
+    after.reconciliation.import_conflict_settled(&after.project());
+    assert!(after.gate.holds(&pid()));
+
+    *hub.2.lock().unwrap() = false;
+    hub.1.lock().unwrap().clear();
+    after.reconciliation.import_conflict_settled(&after.project());
+    assert!(after.gate.may_upload(&pid()));
+    assert_eq!(*after.uploads.lock().unwrap(), [ORIGIN]);
+    assert_eq!(after.reconciliation.undecided(&pid()), Some(vec![]), "marked Reconciled");
+    after.reconciliation.import_conflict_settled(&after.project());
+    assert_eq!(after.uploads.lock().unwrap().len(), 1, "released once");
+}
+
+#[test]
+fn settling_does_not_release_an_upload_whose_task_has_not_finished() {
+    let world = World::new();
+    world.driver.push_script(FakeScript::new().on_user_message(vec![]).then_exit(1));
+    let task = world.reconciliation.start(&world.project()).unwrap();
+    until_state(&task.events, ConversationState::Failed { reason: "the Agent stopped unexpectedly (exit code 1)".into() });
+    world.reconciliation.import_conflict_settled(&world.project());
+    assert_eq!(world.gate.status(&pid()), GateStatus::Held { task: task.id });
 }
 
 #[test]
@@ -687,6 +744,55 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
 
     eventually("upload released", || world.gate.may_upload(&pid()));
     assert_eq!(*world.uploads.lock().unwrap(), [ORIGIN]);
+}
+
+/// The card's own backend against the real server: what an ACP Task marks, the User settles.
+#[test]
+fn settling_the_last_import_conflict_through_the_server_marks_the_project_reconciled() {
+    use adrhub_mcp::ImportChoice;
+    let real = RealHub::start();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().canonicalize().unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["remote", "add", "origin", ORIGIN]);
+    git(&repo, &["config", "user.email", "sam@example.com"]);
+    write(&repo, "docs/adr/0001-db.md", "title: Use Postgres\n");
+    write(&repo, "docs/adr/0002-ui.md", "title: Use Tailwind\n");
+
+    let hub = Arc::new(LocalDbRecords::open(&real.backend).unwrap());
+    let world = World::build(Options { hub: hub.clone(), repo: Some(repo_dir), ..Default::default() }, |_| {});
+    let (url, r) = (real.url.clone(), repo.clone());
+    world.driver.push_script(FakeScript::new().on_user_message(fixture("chat_permission_allowed")).with_action(move || {
+        let agent = McpClient::connect(
+            &url,
+            vec![(adrhub_mcp::TASK_HEADER.into(), "t".into()), (adrhub_mcp::IMPORT_CONFLICTS_HEADER.into(), "1".into())],
+        );
+        for (file, name) in [("docs/adr/0001-db.md", "use-postgres"), ("docs/adr/0002-ui.md", "use-tailwind")] {
+            agent.call("mark_conflict", adr_args(&r, name, name, json!({"file": file, "status": "accepted", "reason": "Unsure"})));
+        }
+        agent.call("record_blocked_paths", json!({"repo_path": r, "paths": [{"path": "docs/adr/", "reason": "ADRs"}]}));
+    }));
+    let task = world.reconciliation.start(&world.project()).unwrap();
+    until_state(&task.events, ConversationState::Done);
+    assert!(world.gate.holds(&pid()));
+
+    let backend = AppCardBackend {
+        reconciliation: Arc::new(world.reconciliation),
+        gate: world.gate.clone(),
+        hub: hub.clone(),
+        server_url: real.url.clone(),
+    };
+    let project = Project { id: pid(), working_folder: repo.clone() };
+    let conflicts = backend.import_conflicts(&repo).unwrap();
+    assert_eq!(conflicts.iter().map(|c| c.file.as_str()).collect::<Vec<_>>(), ["docs/adr/0001-db.md", "docs/adr/0002-ui.md"]);
+    backend.settle(&project, &conflicts[0].id, ImportChoice::Import).unwrap();
+    assert!(world.gate.holds(&pid()), "one is still open");
+    assert!(!hub.enforcement(&repo).unwrap().reconciled);
+    backend.settle(&project, &conflicts[1].id, ImportChoice::LeaveOut).unwrap();
+    assert!(world.gate.may_upload(&pid()));
+    let enforcement = hub.enforcement(&repo).unwrap();
+    assert!(enforcement.reconciled);
+    assert_eq!(enforcement.imported, ["docs/adr/0001-db.md"]);
 }
 
 // ---- the clean-up commit after reconciliation ---------------------------------------------

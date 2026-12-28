@@ -3,6 +3,8 @@
 //! Paths the developer can edit (ADR 0012), and the clean-up commit, which runs only after
 //! the developer confirms it. GPUI-free; `card_view` draws it.
 
+use adrhub_mcp::{ImportChoice, ImportConflict};
+
 use super::gate::GateStatus;
 
 pub const CARD_TITLE: &str = "Reconciliation";
@@ -13,6 +15,7 @@ pub const NO_PATHS_LABEL: &str = "None yet. Reconciliation finds them, or add on
 pub const ADD_PATH_LABEL: &str = "Add path…";
 pub const CONFIRM_CLEANUP_LABEL: &str = "Delete and commit";
 pub const CANCEL_LABEL: &str = "Cancel";
+pub const SETTLING_LABEL: &str = "Settling…";
 
 /// One Blocked Path as the card lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +34,61 @@ pub struct Enforcement {
     pub imported: Vec<String>,
 }
 
+/// One side of an Import conflict: a decision and where it stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Side {
+    pub heading: String,
+    pub title: String,
+    pub decision: String,
+}
+
+/// An Import conflict (adrhub-mcp ADR 0015) as the card lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportConflictRow {
+    pub id: String,
+    pub file: String,
+    /// Why the Agent could not decide.
+    pub reason: String,
+    /// The record in ADR Hub first, when the file clashes with one; then the repo's file.
+    pub sides: Vec<Side>,
+    /// What the User can choose; empty while a choice is being carried out.
+    pub choices: Vec<(ImportChoice, &'static str)>,
+}
+
+fn choice_label(choice: ImportChoice) -> &'static str {
+    match choice {
+        ImportChoice::KeepAdrHub => "Keep ADR Hub's",
+        ImportChoice::UseRepo => "Use the repo's",
+        ImportChoice::KeepBoth => "Keep both",
+        ImportChoice::Import => "Import",
+        ImportChoice::LeaveOut => "Leave out",
+    }
+}
+
+fn conflict_row(conflict: &ImportConflict, settling: bool) -> ImportConflictRow {
+    let repo = Side {
+        heading: format!("In the repo ({})", conflict.status),
+        title: conflict.title.clone(),
+        decision: conflict.decisions_taken.clone(),
+    };
+    let hub = conflict.clashes_with.as_ref().map(|id| match &conflict.clash {
+        Some(record) => Side {
+            heading: format!("In ADR Hub ({})", record.status),
+            title: format!("{id}: {}", record.title),
+            decision: record.decisions_taken.clone(),
+        },
+        None => Side { heading: "In ADR Hub".to_owned(), title: format!("{id} is no longer there"), decision: String::new() },
+    });
+    let offered = ImportChoice::offered(conflict.clashes_with.is_some());
+    ImportConflictRow {
+        id: conflict.id.clone(),
+        file: conflict.file.clone(),
+        reason: conflict.reason.clone(),
+        sides: hub.into_iter().chain([repo]).collect(),
+        choices: if settling { vec![] } else { offered.iter().map(|c| (*c, choice_label(*c))).collect() },
+    }
+}
+
 /// Everything the card is drawn from.
 #[derive(Debug, Clone, Copy)]
 pub struct CardInputs<'a> {
@@ -39,6 +97,10 @@ pub struct CardInputs<'a> {
     pub undecided: Option<&'a [String]>,
     /// `None` while it is being read, or if it could not be.
     pub enforcement: Option<&'a Enforcement>,
+    /// The Import conflicts the User has not settled.
+    pub conflicts: &'a [ImportConflict],
+    /// The one being settled right now.
+    pub settling: Option<&'a str>,
     pub confirming_cleanup: bool,
     /// The outcome of the developer's last action, e.g. an error.
     pub message: Option<&'a str>,
@@ -64,6 +126,7 @@ pub enum Cleanup {
 pub struct CardModel {
     pub tone: Tone,
     pub status: String,
+    pub conflicts: Vec<ImportConflictRow>,
     pub undecided: Vec<String>,
     /// The Reconcile button's label; `None` while a Task runs.
     pub reconcile: Option<&'static str>,
@@ -76,6 +139,16 @@ impl CardModel {
     /// Every text the card draws.
     pub fn texts(&self) -> Vec<String> {
         let mut texts = vec![CARD_TITLE.to_owned(), self.status.clone()];
+        for row in &self.conflicts {
+            texts.extend([row.file.clone(), row.reason.clone()]);
+            for side in &row.sides {
+                texts.extend([side.heading.clone(), side.title.clone(), side.decision.clone()]);
+            }
+            if row.choices.is_empty() {
+                texts.push(SETTLING_LABEL.to_owned());
+            }
+            texts.extend(row.choices.iter().map(|(_, label)| (*label).to_owned()));
+        }
         texts.extend(self.undecided.iter().cloned());
         texts.extend(self.reconcile.map(str::to_owned));
         texts.push(PATHS_LABEL.to_owned());
@@ -107,7 +180,10 @@ pub fn card_model(inputs: CardInputs) -> CardModel {
     let running = matches!(inputs.gate, GateStatus::Held { .. });
     let reconciled = inputs.enforcement.is_some_and(|e| e.reconciled);
     let undecided: Vec<String> = match inputs.undecided {
-        Some(files) if !reconciled => files.to_vec(),
+        // The files of Import conflicts are shown with their conflict.
+        Some(files) if !reconciled => {
+            files.iter().filter(|f| !inputs.conflicts.iter().any(|c| c.file == **f)).cloned().collect()
+        }
         _ => vec![],
     };
     let (tone, status) = if running {
@@ -117,6 +193,12 @@ pub fn card_model(inputs: CardInputs) -> CardModel {
         )
     } else if inputs.enforcement.is_none() {
         (Tone::Warning, "Could not read this repository's reconciliation from the Local DB.".to_owned())
+    } else if !inputs.conflicts.is_empty() {
+        let (n, them) = match inputs.conflicts.len() {
+            1 => ("1 file needs".to_owned(), "it"),
+            n => (format!("{n} files need"), "each"),
+        };
+        (Tone::Warning, format!("{n} your decision. The Initial Upload waits until you have settled {them}."))
     } else if reconciled {
         (
             Tone::Done,
@@ -161,6 +243,7 @@ pub fn card_model(inputs: CardInputs) -> CardModel {
     CardModel {
         tone,
         status,
+        conflicts: inputs.conflicts.iter().map(|c| conflict_row(c, inputs.settling == Some(c.id.as_str()))).collect(),
         undecided,
         reconcile,
         paths: inputs.enforcement.map(|e| e.blocked.clone()).unwrap_or_default(),
@@ -181,7 +264,7 @@ mod tests {
     }
 
     fn inputs<'a>(gate: &'a GateStatus, enforcement: Option<&'a Enforcement>) -> CardInputs<'a> {
-        CardInputs { gate, undecided: None, enforcement, confirming_cleanup: false, message: None }
+        CardInputs { gate, undecided: None, enforcement, conflicts: &[], settling: None, confirming_cleanup: false, message: None }
     }
 
     #[test]
@@ -203,6 +286,51 @@ mod tests {
         assert_eq!(model.tone, Tone::Working);
         assert!(model.status.contains("Reconciling"), "{}", model.status);
         assert_eq!(model.reconcile, None);
+    }
+
+    fn conflict(file: &str, clash: bool) -> ImportConflict {
+        ImportConflict {
+            id: format!("id-{file}"),
+            file: file.into(),
+            reason: "Both look current".into(),
+            title: "Use Postgres".into(),
+            status: "accepted".into(),
+            problem_statement: "Why".into(),
+            decisions_taken: "Postgres for orders.".into(),
+            clashes_with: clash.then(|| "x_ADR_1_mongo".into()),
+            clash: None,
+        }
+    }
+
+    #[test]
+    fn a_clash_shows_both_decisions_and_a_lone_file_only_its_own_with_the_choices_that_fit() {
+        let conflicts = [conflict("a.md", true), conflict("b.md", false)];
+        let local = Enforcement::default();
+        let undecided = vec!["a.md".to_owned(), "specs/x.md".to_owned()];
+        let gate = GateStatus::AwaitingUser { task: ConversationId("t".into()) };
+        let model = card_model(CardInputs { conflicts: &conflicts, undecided: Some(&undecided), ..inputs(&gate, Some(&local)) });
+        assert_eq!(model.tone, Tone::Warning);
+        assert!(model.status.contains("2 files need your decision") && model.status.contains("Initial Upload waits"), "{}", model.status);
+        let labels = |i: usize| model.conflicts[i].choices.iter().map(|(_, l)| *l).collect::<Vec<_>>();
+        assert_eq!(labels(0), ["Keep ADR Hub's", "Use the repo's", "Keep both"]);
+        assert_eq!(labels(1), ["Import", "Leave out"]);
+        assert_eq!((model.conflicts[0].sides.len(), model.conflicts[1].sides.len()), (2, 1));
+        assert_eq!(model.conflicts[0].reason, "Both look current");
+        assert_eq!(model.undecided, ["specs/x.md"], "a conflict's file is not listed twice");
+        assert_eq!(model.reconcile, Some(RECONCILE_AGAIN_LABEL));
+    }
+
+    #[test]
+    fn a_conflict_being_settled_offers_no_choice() {
+        let conflicts = [conflict("a.md", true), conflict("b.md", false)];
+        let local = Enforcement::default();
+        let model = card_model(CardInputs {
+            conflicts: &conflicts,
+            settling: Some("id-a.md"),
+            ..inputs(&GateStatus::NotStarted, Some(&local))
+        });
+        assert!(model.conflicts[0].choices.is_empty() && !model.conflicts[1].choices.is_empty());
+        assert!(model.texts().contains(&SETTLING_LABEL.to_owned()));
     }
 
     #[test]

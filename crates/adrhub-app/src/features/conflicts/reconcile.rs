@@ -19,7 +19,7 @@ use adrhub_domain::ProjectId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::gate::InitialUploadGate;
+use super::gate::{GateStatus, InitialUploadGate};
 
 /// Where a Project keeps its ADR files, relative to the repo root.
 pub const ADR_FOLDER: &str = "docs/adr";
@@ -65,6 +65,9 @@ pub trait HubRecords: Send + Sync {
     /// Paths has been imported or left out. Returns the files still undecided; empty means it
     /// is now Reconciled and the Enforcement Hooks apply.
     fn mark_reconciled(&self, project: &Project) -> Result<Vec<String>, String>;
+
+    /// Whether the Project has Import conflicts the User has not settled (adrhub-mcp ADR 0015).
+    fn has_import_conflicts(&self, project: &Project) -> Result<bool, String>;
 }
 
 /// The repo's ADR files, sorted by path. A missing ADR folder means none.
@@ -120,21 +123,74 @@ fn hex(bytes: &[u8]) -> String {
 /// never spent without them.
 pub struct Reconciliation {
     agent: Agent,
+    outcome: Arc<TaskOutcome>,
+    hub: Arc<dyn HubRecords>,
+    gate: Arc<InitialUploadGate>,
+}
+
+/// What a finished Task means for its Project.
+struct TaskOutcome {
     hub: Arc<dyn HubRecords>,
     gate: Arc<InitialUploadGate>,
     /// Per Project, the files the last Done Task left undecided (empty: Reconciled).
-    undecided: Arc<Mutex<BTreeMap<ProjectId, Vec<String>>>>,
+    undecided: Mutex<BTreeMap<ProjectId, Vec<String>>>,
+}
+
+impl TaskOutcome {
+    fn on_state(&self, project: &ProjectId, checkout: Option<&Project>, task: &ConversationId, state: &ConversationState) {
+        let done = *state == ConversationState::Done;
+        match checkout {
+            Some(checkout) if done && self.waits_for_user(checkout) => self.gate.await_user(project, task),
+            _ => self.gate.observe(project, task, state),
+        }
+        if done && let Some(checkout) = checkout {
+            self.mark_reconciled(checkout);
+        }
+    }
+
+    /// The User settled an Import conflict: the last one lets the Project go on.
+    fn on_settled(&self, checkout: &Project) {
+        if !self.waits_for_user(checkout) && matches!(self.gate.status(&checkout.id), GateStatus::AwaitingUser { .. }) {
+            self.mark_reconciled(checkout);
+            self.gate.settled(&checkout.id);
+        }
+    }
+
+    /// Whether Import conflicts are open. When that cannot be read the upload stays held.
+    fn waits_for_user(&self, checkout: &Project) -> bool {
+        self.hub.has_import_conflicts(checkout).unwrap_or_else(|e| {
+            eprintln!("provenance: could not read the Import conflicts of {}: {e}", checkout.id.0);
+            true
+        })
+    }
+
+    fn mark_reconciled(&self, checkout: &Project) {
+        match self.hub.mark_reconciled(checkout) {
+            Ok(files) => {
+                self.undecided.lock().unwrap().insert(checkout.id.clone(), files);
+            }
+            Err(e) => eprintln!("provenance: could not mark {} reconciled: {e}", checkout.id.0),
+        }
+    }
 }
 
 impl Reconciliation {
     pub fn new(agent: Agent, hub: Arc<dyn HubRecords>, gate: Arc<InitialUploadGate>) -> Self {
-        Self { agent, hub, gate, undecided: Default::default() }
+        let outcome = TaskOutcome { hub: hub.clone(), gate: gate.clone(), undecided: Default::default() };
+        Self { agent, outcome: Arc::new(outcome), hub, gate }
     }
 
     /// The files under the Project's Blocked Paths that its last finished reconciliation
     /// Task left undecided: empty once it is Reconciled; `None` before any Task finished.
     pub fn undecided(&self, project: &ProjectId) -> Option<Vec<String>> {
-        self.undecided.lock().unwrap().get(project).cloned()
+        self.outcome.undecided.lock().unwrap().get(project).cloned()
+    }
+
+    /// Call after the User settles an Import conflict of `project`: once none is open, the
+    /// Initial Upload is released and the Project is marked Reconciled if nothing else is
+    /// undecided.
+    pub fn import_conflict_settled(&self, project: &Project) {
+        self.outcome.on_settled(project);
     }
 
     /// Start reconciling `project` (an explicit User action). The returned stream
@@ -154,8 +210,16 @@ impl Reconciliation {
     pub fn reattach(&self) {
         for (project, task) in self.gate.held() {
             let Ok(events) = self.agent.subscribe(&task) else { continue };
-            if let Some(state) = self.agent.state(&task) {
-                self.gate.observe(&project, &task, &state);
+            let checkout = self.agent.conversation(&task).map(|c| c.project);
+            if let GateStatus::AwaitingUser { .. } = self.gate.status(&project) {
+                if let Some(checkout) = &checkout {
+                    self.outcome.on_settled(checkout);
+                }
+                continue;
+            }
+            // Done while the app was quitting; other states change nothing.
+            if self.agent.state(&task) == Some(ConversationState::Done) {
+                self.outcome.on_state(&project, checkout.as_ref(), &task, &ConversationState::Done);
             }
             drop(self.follow(project, task, events));
         }
@@ -164,24 +228,12 @@ impl Reconciliation {
     /// Keep the gate in step with the Task, passing every event on to the caller.
     fn follow(&self, project: ProjectId, task: ConversationId, source: Events) -> Events {
         let (tx, rx) = async_channel::unbounded();
-        let gate = self.gate.clone();
-        let hub = self.hub.clone();
-        let undecided = self.undecided.clone();
+        let outcome = self.outcome.clone();
         let checkout = self.agent.conversation(&task).map(|c| c.project);
         thread::spawn(move || {
             while let Ok(event) = source.recv_blocking() {
                 if let ConversationEvent::StateChanged(state) = &event {
-                    gate.observe(&project, &task, state);
-                    if *state == ConversationState::Done
-                        && let Some(checkout) = &checkout
-                    {
-                        match hub.mark_reconciled(checkout) {
-                            Ok(files) => {
-                                undecided.lock().unwrap().insert(project.clone(), files);
-                            }
-                            Err(e) => eprintln!("provenance: could not mark {} reconciled: {e}", project.0),
-                        }
-                    }
+                    outcome.on_state(&project, checkout.as_ref(), &task, state);
                 }
                 let _ = tx.try_send(event);
             }

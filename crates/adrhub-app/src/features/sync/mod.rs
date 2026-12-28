@@ -3,7 +3,7 @@
 //! to the hub, then pulls what changed on the hub. The shipped app uses the real hub, Local DB
 //! and git; the traits exist so the cycle's ordering and failures are unit-testable.
 
-mod via_server;
+pub(crate) mod via_server;
 pub mod position;
 
 use std::{
