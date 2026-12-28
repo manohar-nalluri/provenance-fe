@@ -5,7 +5,7 @@
 
 use std::thread;
 
-use super::{acp::is_toolless, *};
+use super::*;
 
 /// Sent instead of the goal when a Task goes on in the session it already worked in.
 const CONTINUE: &str = "The connection broke off while you were working, and has been restored. Go on from where you \
@@ -23,6 +23,9 @@ impl Shared {
         let waits = &self.config.retry_waits;
         if let Some(wait) = waits.get(c.turn.retries).copied().filter(|_| may_repeat) {
             c.turn.retries += 1;
+            if let Some(stats) = &mut c.record.stats {
+                stats.retries += 1;
+            }
             let due = c.next_generation;
             let retry = (Agent { shared: self.clone() }, c.record.id.clone());
             let timer = thread::Builder::new().name("agent-retry".into()).spawn(move || {
@@ -31,6 +34,7 @@ impl Shared {
             });
             if timer.is_ok() {
                 c.retry_due = Some(due);
+                c.save();
                 c.emit(ConversationEvent::Retrying {
                     attempt: c.turn.retries as u32,
                     of: waits.len() as u32,
@@ -44,6 +48,7 @@ impl Shared {
             1 => format!("{reason}, also after trying again"),
             n => format!("{reason}, also after trying {n} more times"),
         };
+        c.failed(FailureKind::Connection.into());
         if c.is_task() {
             c.set_state(ConversationState::Failed { reason });
         } else {
@@ -61,7 +66,7 @@ impl Agent {
         let mut conversations = self.shared.conversations.lock().unwrap();
         let Some(c) = conversations.get_mut(id).filter(|c| c.retry_due == Some(due)) else { return };
         c.retry_due = None;
-        let goes_on = c.is_task() && !is_toolless(&c.record) && c.record.agent_session.is_some();
+        let goes_on = c.is_task() && !c.record.toolless && c.record.agent_session.is_some();
         let prompt = if goes_on { CONTINUE.to_owned() } else { c.turn.prompt.clone() };
         let sent = self.spawn(c, Launch::Resume).and_then(|()| c.link()?.prompt(&prompt));
         if let Err(e) = sent {

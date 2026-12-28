@@ -17,7 +17,11 @@ use std::{
 use serde_json::{json, Value};
 
 use crate::{
-    acp::adapter::{self, Adapter, Progress},
+    acp::{
+        adapter::{self, Adapter, Progress},
+        FailureKind,
+    },
+    experiment_log::{ErrorType, ExperimentLog, Outcome, Stats},
     conversation::{
         AccessLevel, AgentKind, Connection, ConversationEvent, ConversationId, ConversationKind, ConversationState,
         Project, QuestionBatch,
@@ -108,6 +112,8 @@ pub struct AgentConfig {
     /// How long to wait before each new try after an ACP connection broke off. There are as
     /// many tries as waits.
     pub retry_waits: Vec<Duration>,
+    /// Where to log how each Conversation went (see [`crate::experiment_log`]), if anywhere.
+    pub experiment_log: Option<PathBuf>,
 }
 
 impl AgentConfig {
@@ -130,6 +136,7 @@ impl AgentConfig {
             resume_notice: None,
             task_env: None,
             acp_task_headers: vec![],
+            experiment_log: None,
             retry_waits: [5, 30, 120].map(Duration::from_secs).to_vec(),
         }
     }
@@ -151,6 +158,7 @@ pub struct Agent {
 struct Shared {
     config: AgentConfig,
     installation: OnceLock<Installation>,
+    log: Option<ExperimentLog>,
     conversations: Mutex<HashMap<ConversationId, Conversation>>,
 }
 
@@ -163,6 +171,10 @@ struct Conversation {
     turn: Turn,
     /// The try that is due after a wait; anything else that happens meanwhile clears it.
     retry_due: Option<u64>,
+    clock: Arc<dyn Clock>,
+    /// When the Agent started working, while it does.
+    working_since: Option<SystemTime>,
+    log: Option<ExperimentLog>,
 }
 
 /// The turn the Agent is taking, as far as needed to try it again.
@@ -194,8 +206,10 @@ struct Live {
 }
 
 impl Conversation {
-    fn new(record: ConversationRecord, records: Arc<dyn RecordStore>) -> Self {
-        Self { record, records, process: None, next_generation: 0, subscribers: vec![], turn: Turn::default(), retry_due: None }
+    fn new(record: ConversationRecord, config: &AgentConfig, log: Option<ExperimentLog>) -> Self {
+        let clock = config.clock.clone();
+        let working_since = (record.state == ConversationState::Running).then(|| clock.now());
+        Self { record, records: config.records.clone(), clock, working_since, log, process: None, next_generation: 0, subscribers: vec![], turn: Turn::default(), retry_due: None }
     }
 
     fn emit(&mut self, event: ConversationEvent) {
@@ -205,12 +219,31 @@ impl Conversation {
     fn set_state(&mut self, state: ConversationState) {
         if self.record.state != state {
             self.record.state = state.clone();
+            let working = state == ConversationState::Running;
+            let now = self.clock.now();
+            let worked = std::mem::replace(&mut self.working_since, working.then_some(now));
+            let ended = if self.is_task() { Outcome::of_task(&state) } else { None };
+            if let Some(stats) = &mut self.record.stats {
+                let worked = worked.and_then(|since| now.duration_since(since).ok()).unwrap_or_default();
+                stats.worked_ms += worked.as_millis() as u64;
+                stats.ended = ended.or(stats.ended);
+            }
             self.save();
             self.emit(ConversationEvent::StateChanged(state));
         }
     }
 
+    /// Notes for the experiment log that a turn failed.
+    fn failed(&mut self, error: ErrorType) {
+        if let Some(stats) = &mut self.record.stats {
+            stats.error = Some(error);
+        }
+    }
+
     fn save(&mut self) {
+        if let Some(log) = &self.log {
+            log.note(&self.record);
+        }
         if let Err(e) = self.records.save(&self.record) {
             self.emit(ConversationEvent::Error(format!("could not save the Conversation: {e}")));
         }
@@ -238,21 +271,29 @@ impl Agent {
     /// Load the saved Conversations. A turn the app quit in the middle of cannot
     /// continue: a Chat becomes the User's turn again and a running Task is Failed.
     pub fn new(config: AgentConfig) -> Result<Self, AgentError> {
+        let log = config.experiment_log.clone().and_then(ExperimentLog::open);
         let mut conversations = HashMap::new();
         for mut record in config.records.load_all().map_err(|e| AgentError::Store(e.to_string()))? {
             if record.state == ConversationState::Running {
                 record.state = match record.kind {
                     ConversationKind::Chat => ConversationState::Idle,
                     ConversationKind::Task => {
+                        if let Some(stats) = &mut record.stats {
+                            stats.error = Some(ErrorType::AppQuit);
+                            stats.ended = Some(Outcome::Failed);
+                        }
                         ConversationState::Failed { reason: "the app quit while this Task was running".into() }
                     }
                 };
                 config.records.save(&record).map_err(|e| AgentError::Store(e.to_string()))?;
             }
-            conversations.insert(record.id.clone(), Conversation::new(record, config.records.clone()));
+            if let Some(log) = &log {
+                log.note(&record);
+            }
+            conversations.insert(record.id.clone(), Conversation::new(record, &config, log.clone()));
         }
         let agent = Self {
-            shared: Arc::new(Shared { config, installation: OnceLock::new(), conversations: Mutex::new(conversations) }),
+            shared: Arc::new(Shared { config, log, installation: OnceLock::new(), conversations: Mutex::new(conversations) }),
         };
         agent.tick();
         Ok(agent)
@@ -374,6 +415,8 @@ impl Agent {
             connection: self.shared.config.connection,
             access_level: AccessLevel::ReadOnly,
             agent_session: None,
+            toolless: setup.tools.as_ref().is_some_and(Vec::is_empty),
+            stats: Some(Stats { started_at: unix_seconds(self.shared.config.clock.now()), ..Stats::default() }),
             project,
             setup,
             state: match kind {
@@ -385,7 +428,7 @@ impl Agent {
             waiting_since: None,
             expiry_warned: false,
         };
-        let mut conversation = Conversation::new(record, self.shared.config.records.clone());
+        let mut conversation = Conversation::new(record, &self.shared.config, self.shared.log.clone());
         let events = conversation.subscribe();
         self.spawn(&mut conversation, Launch::Start)?;
         if let Some(goal) = goal {

@@ -2,6 +2,7 @@
 //! answers with [`Report`]s. Everything about how the Agent is reached stays behind it.
 
 use crate::{
+    acp::FailureKind,
     conversation::{PermissionRequest, QuestionBatch},
     AgentError,
 };
@@ -29,8 +30,8 @@ pub(super) enum Report {
     Tool { name: String, target: Option<String> },
     PermissionRequested(PermissionRequest),
     TurnEnded { interrupted: bool, outcome: TurnOutcome },
-    /// `lost`: the process or its connection broke off, so trying again may help.
-    Exited { clean: bool, lost: bool, reason: String },
+    /// `kind` and `reason` say what went wrong when it was not `clean`, or the turn was not over.
+    Exited { clean: bool, kind: FailureKind, reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,5 +39,5 @@ pub(super) enum TurnOutcome {
     Finished,
     /// The Agent waits for Answers; only a Task on Headless can.
     Questions(QuestionBatch),
-    Failed(String),
+    Failed { kind: FailureKind, reason: String },
 }

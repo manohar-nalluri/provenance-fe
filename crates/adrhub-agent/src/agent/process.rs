@@ -81,7 +81,8 @@ impl Shared {
                 c.emit(ConversationEvent::TurnEnded { interrupted });
                 match c.record.kind {
                     ConversationKind::Chat => {
-                        if let TurnOutcome::Failed(reason) = outcome {
+                        if let TurnOutcome::Failed { kind, reason } = outcome {
+                            c.failed(kind.into());
                             c.emit(ConversationEvent::Error(reason));
                         }
                         c.set_state(ConversationState::Idle);
@@ -96,17 +97,18 @@ impl Shared {
                     }
                 }
             }
-            Report::Exited { clean, lost, reason } => self.on_exit(c, clean, lost, reason),
+            Report::Exited { clean, kind, reason } => self.on_exit(c, clean, kind, reason),
         }
     }
 
-    fn on_exit(self: &Arc<Self>, c: &mut Conversation, clean: bool, lost: bool, reason: String) {
+    fn on_exit(self: &Arc<Self>, c: &mut Conversation, clean: bool, kind: FailureKind, reason: String) {
         let live = c.process.take().expect("live process");
         if let Some(tool_use_id) = &live.handoff {
             if let Err(e) = hook::remove_handoff(&self.config.answers_dir, tool_use_id) {
                 c.emit(ConversationEvent::Error(format!("could not remove handed-over Answers: {e}")));
             }
         }
+        let lost = !clean && kind == FailureKind::Connection && c.record.connection == Connection::Acp;
         if lost && !live.cancelled {
             self.on_lost(c, reason);
             return;
@@ -114,6 +116,7 @@ impl Shared {
         match c.record.kind {
             ConversationKind::Chat => {
                 if c.record.state == ConversationState::Running {
+                    c.failed(kind.into());
                     c.emit(ConversationEvent::TurnEnded { interrupted: true });
                     c.emit(ConversationEvent::Error(reason));
                 }
@@ -133,8 +136,14 @@ impl Shared {
                     c.set_state(ConversationState::WaitingForAnswers);
                 }
                 Some(TurnOutcome::Finished) if clean => c.set_state(ConversationState::Done),
-                Some(TurnOutcome::Failed(reason)) => c.set_state(ConversationState::Failed { reason }),
-                Some(TurnOutcome::Finished) | None => c.set_state(ConversationState::Failed { reason }),
+                Some(TurnOutcome::Failed { kind, reason }) => {
+                    c.failed(kind.into());
+                    c.set_state(ConversationState::Failed { reason });
+                }
+                Some(TurnOutcome::Finished) | None => {
+                    c.failed(kind.into());
+                    c.set_state(ConversationState::Failed { reason });
+                }
             },
         }
     }

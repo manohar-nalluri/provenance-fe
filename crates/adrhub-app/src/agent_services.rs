@@ -14,6 +14,8 @@
 //! - `waiting/`: what each waiting Task had seen, for the changed-files notice;
 //! - `initial-upload-gate.json`: which Projects' Initial Uploads are held;
 //! - `acp-adapter/`: the Claude adapter the ACP Connection runs, downloaded when first used;
+//! - `experiment-log.jsonl`: how each Conversation went, without its contents, to compare the
+//!   Connections (`adrhub_agent::experiment_log`); never uploaded;
 //! - `developer-settings.json`: optional, written by hand. `{"connection": "acp"}` starts new
 //!   Conversations over ACP instead of Headless (Manohar-ADR-005). Read at launch.
 
@@ -154,6 +156,7 @@ impl AgentServices {
         let mut agent_config = AgentConfig::new(Arc::new(SystemDriver), mcp);
         agent_config.connection = DeveloperSettings::load(data_dir).connection;
         agent_config.adapter = Arc::new(Adapter::pinned(data_dir.join("acp-adapter")));
+        agent_config.experiment_log = Some(data_dir.join("experiment-log.jsonl"));
         agent_config.records = Arc::new(JsonFileRecordStore::new(data_dir.join("conversations")));
         agent_config.answers_dir = answers;
         // Enforcement Hooks in managed settings still run inside Tasks; this lets them skip.

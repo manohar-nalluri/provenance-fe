@@ -11,6 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    experiment_log::Stats,
     conversation::{AccessLevel, AgentKind, Connection, ConversationId, ConversationKind, ConversationState, Project, QuestionBatch},
     hook::Answer,
     launch::PermissionSetup,
@@ -34,6 +35,12 @@ pub struct ConversationRecord {
     /// The Agent's own id for its session, where it issues one (ACP).
     #[serde(default)]
     pub agent_session: Option<String>,
+    /// A Task that may use no tool at all.
+    #[serde(default)]
+    pub toolless: bool,
+    /// For the experiment log; absent for Conversations from before it.
+    #[serde(default)]
+    pub stats: Option<Stats>,
     pub project: Project,
     /// Re-sent on every resume, because Claude Code does not restore it.
     pub setup: PermissionSetup,

@@ -9,6 +9,7 @@ mod agent;
 mod conversation;
 pub mod driver;
 mod error;
+pub mod experiment_log;
 #[cfg(feature = "fake")]
 pub mod fake;
 #[cfg(feature = "fake")]

@@ -13,6 +13,7 @@ use super::{
     setup,
 };
 use crate::{
+    acp::FailureKind,
     conversation::{ConversationKind, PermissionRequest, Project, QuestionBatch},
     driver::{ExitStatus, LaunchSpec, LineReader, LineWriter, ProcessControl, ProcessDriver, Signal, SpawnError},
     hook,
@@ -103,7 +104,7 @@ impl<F: Fn(Report)> Reader<F> {
             }
         }
         let status = control.wait().unwrap_or(ExitStatus { code: None });
-        (self.on_report)(Report::Exited { clean: status.success(), lost: false, reason: exit_reason(status) });
+        (self.on_report)(Report::Exited { clean: status.success(), kind: FailureKind::Connection, reason: exit_reason(status) });
     }
 
     /// Never holds the wire while reporting: the receiver may be writing to it.
@@ -144,18 +145,20 @@ impl<F: Fn(Report)> Reader<F> {
 
     fn outcome(&self, result: TurnResult) -> TurnOutcome {
         let interrupted = result.interrupted();
+        // Claude Code says why only in words, in this mode.
+        let failed = |reason| TurnOutcome::Failed { kind: FailureKind::Agent, reason };
         let error = result.is_error.then(|| result.text.unwrap_or(result.subtype));
         match (self.kind, result.deferred, error) {
             (ConversationKind::Task, Some(d), _) if d.name == hook::QUESTION_TOOL => {
                 TurnOutcome::Questions(QuestionBatch::from_tool_input(&d.id, &d.input))
             }
             (ConversationKind::Task, Some(d), _) => {
-                TurnOutcome::Failed(format!("the Agent paused on an unexpected tool: {}", d.name))
+                failed(format!("the Agent paused on an unexpected tool: {}", d.name))
             }
             (ConversationKind::Task, None, Some(e)) => {
-                TurnOutcome::Failed(format!("the Agent reported an error: {e}"))
+                failed(format!("the Agent reported an error: {e}"))
             }
-            (ConversationKind::Chat, _, Some(e)) if !interrupted => TurnOutcome::Failed(e),
+            (ConversationKind::Chat, _, Some(e)) if !interrupted => failed(e),
             _ => TurnOutcome::Finished,
         }
     }
