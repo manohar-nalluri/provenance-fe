@@ -15,6 +15,7 @@ use crate::{
     config::Backend,
     conflict,
     db::{Db, DbError, FileError},
+    import_conflict,
     project,
     rule_check::RuleCheck,
     store,
@@ -29,6 +30,10 @@ pub const TASK_HEADER: &str = "x-adrhub-task";
 /// Sent by the Mac app on its own calls, for the tools only the app may use (resolving
 /// conflicts, accepting records and Rule Checks).
 pub const APP_HEADER: &str = "x-adrhub-app";
+
+/// Sent beside [`TASK_HEADER`] by a Task that cannot ask Questions (one over ACP): only it is
+/// offered `mark_conflict` (ADR 0015).
+pub const IMPORT_CONFLICTS_HEADER: &str = "x-adrhub-import-conflicts";
 
 /// The tool headless Tasks use as their permission prompt tool; it denies everything.
 pub const PERMISSION_PROMPT_TOOL: &str = "permission_prompt";
@@ -60,6 +65,21 @@ pub enum Outcome {
     GlossaryImported { concepts: Vec<String> },
     /// Recorded as a Blocked Path (`file` is the path): not a decision about a file.
     Blocked,
+    /// Left for the developer as an Import conflict: not a decision either.
+    MarkedConflict { clashes_with: Option<String> },
+}
+
+impl Outcome {
+    /// What was decided about a file, in a few words; `None` for entries that decide nothing.
+    fn decision(&self) -> Option<String> {
+        match self {
+            Outcome::Imported { adr_id, .. } => Some(format!("imported as {adr_id}")),
+            Outcome::NotImported => Some("left out".to_owned()),
+            Outcome::SpecImported { spec_id } => Some(format!("imported as {spec_id}")),
+            Outcome::GlossaryImported { .. } => Some("imported into the Concept Glossary".to_owned()),
+            Outcome::ConflictResolved { .. } | Outcome::Blocked | Outcome::MarkedConflict { .. } => None,
+        }
+    }
 }
 
 /// One entry of a Task's change log.
@@ -155,9 +175,23 @@ async fn decided_files(db: &Db, project_id: ObjectId) -> Result<Vec<String>, DbE
     Ok(project_log(db, project_id)
         .await?
         .into_iter()
-        .filter(|e| e.outcome != Outcome::Blocked)
+        .filter(|e| e.outcome.decision().is_some())
         .map(|e| e.file)
         .collect())
+}
+
+/// What already happened to `file`, in a few words: a file is decided once (ADR 0015).
+/// `None` when it is still to be decided.
+pub(crate) async fn already_decided(
+    db: &Db,
+    project_id: ObjectId,
+    file: &str,
+) -> Result<Option<String>, DbError> {
+    if import_conflict::open(db, project_id).await?.iter().any(|c| c.file == file) {
+        return Ok(Some("marked as an Import conflict, which the User will settle".to_owned()));
+    }
+    let log = project_log(db, project_id).await?;
+    Ok(log.iter().filter(|e| e.file == file).find_map(|e| e.outcome.decision()))
 }
 
 /// The files of the checkout at `root` that `blocked` covers, repo-relative and sorted.
@@ -301,6 +335,54 @@ pub struct AdrBrief {
     pub created_at: String,
     /// `YYYY-MM-DD HH:MM UTC`.
     pub updated_at: String,
+}
+
+impl From<store::AdrDoc> for AdrBrief {
+    fn from(d: store::AdrDoc) -> Self {
+        AdrBrief {
+            pending_rule_checks: d
+                .rule_checks
+                .iter()
+                .filter(|c| c.status == crate::rule_check::CheckStatus::Pending)
+                .count(),
+            adr_id: d.adr_id,
+            title: d.title,
+            status: d.status.as_str().to_owned(),
+            affects: d.affects,
+            problem_statement: d.problem_statement,
+            decisions_taken: d.decisions_taken,
+            alternate_decisions: d.alternate_decisions,
+            consequences: d.consequences,
+            concepts: d.concepts,
+            rules: d.rules,
+            spec: d.spec.unwrap_or_default(),
+            supersedes: d.supersedes,
+            superseded_by: d.superseded_by.unwrap_or_default(),
+            created_by: d.created_by,
+            updated_by: d.updated_by,
+            created_at: short_time(d.created_at),
+            updated_at: short_time(d.updated_at),
+        }
+    }
+}
+
+/// An open Import conflict (ADR 0015) as the Mac app shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportConflict {
+    pub id: String,
+    /// The ADR file, relative to the repo root.
+    pub file: String,
+    /// Why the Agent could not decide, in its words.
+    pub reason: String,
+    pub title: String,
+    /// The status the file records.
+    pub status: String,
+    pub problem_statement: String,
+    pub decisions_taken: String,
+    /// The ADR ID of the record it clashes with; `None` when it stands alone.
+    pub clashes_with: Option<String>,
+    /// That record as it is now, if it is still there.
+    pub clash: Option<AdrBrief>,
 }
 
 /// `YYYY-MM-DD HH:MM UTC`, for showing a record's dates; empty if it cannot be written.
@@ -910,30 +992,7 @@ impl LocalDb {
         Ok(store::all_adrs(&self.db, project.id)
             .await?
             .into_iter()
-            .map(|d| AdrBrief {
-                pending_rule_checks: d
-                    .rule_checks
-                    .iter()
-                    .filter(|c| c.status == crate::rule_check::CheckStatus::Pending)
-                    .count(),
-                adr_id: d.adr_id,
-                title: d.title,
-                status: d.status.as_str().to_owned(),
-                affects: d.affects,
-                problem_statement: d.problem_statement,
-                decisions_taken: d.decisions_taken,
-                alternate_decisions: d.alternate_decisions,
-                consequences: d.consequences,
-                concepts: d.concepts,
-                rules: d.rules,
-                spec: d.spec.unwrap_or_default(),
-                supersedes: d.supersedes,
-                superseded_by: d.superseded_by.unwrap_or_default(),
-                created_by: d.created_by,
-                updated_by: d.updated_by,
-                created_at: short_time(d.created_at),
-                updated_at: short_time(d.updated_at),
-            })
+            .map(AdrBrief::from)
             .collect())
     }
 
@@ -1031,7 +1090,7 @@ impl LocalDb {
     }
 
     /// Marks the Project of the repo at `repo_path` Reconciled (ADR 0013), once every file under
-    /// its Blocked Paths has been imported or left out by a Task. Otherwise refuses with
+    /// its Blocked Paths has been imported or left out, and no Import conflict is open. Otherwise refuses with
     /// [`LocalDbError::Unaccounted`], listing the files still without a decision.
     pub async fn mark_reconciled(&self, repo_path: &Path) -> Result<(), LocalDbError> {
         let repo = project::read_repo(repo_path, self.git_global_config.as_deref())
@@ -1039,14 +1098,42 @@ impl LocalDb {
             .map_err(|e| LocalDbError::Repo(e.to_string()))?;
         let project = self.project_of(&repo.identifier).await?;
         let decided = decided_files(&self.db, project.id).await?;
-        let unaccounted: Vec<String> = files_under(&repo.root, &project.blocked_paths)
+        let open = import_conflict::open(&self.db, project.id).await?;
+        let mut unaccounted: Vec<String> = files_under(&repo.root, &project.blocked_paths)
             .into_iter()
             .filter(|f| !decided.contains(f))
+            .chain(open.into_iter().map(|c| c.file))
             .collect();
+        unaccounted.sort();
+        unaccounted.dedup();
         if !unaccounted.is_empty() {
             return Err(LocalDbError::Unaccounted(unaccounted));
         }
         Ok(store::set_reconciled(&self.db, &repo.identifier).await?)
+    }
+
+    /// The linked Project `identifier`'s open Import conflicts (ADR 0015), oldest first.
+    pub async fn import_conflicts(&self, identifier: &str) -> Result<Vec<ImportConflict>, LocalDbError> {
+        let project = self.project_of(identifier).await?;
+        let mut shown = Vec::new();
+        for c in import_conflict::open(&self.db, project.id).await? {
+            let clash = match &c.clashes_with {
+                Some(id) => store::find_adr(&self.db, project.id, id).await?.map(AdrBrief::from),
+                None => None,
+            };
+            shown.push(ImportConflict {
+                id: c.id.to_hex(),
+                file: c.file,
+                reason: c.reason,
+                title: c.record.title,
+                status: c.status.as_str().to_owned(),
+                problem_statement: c.record.problem_statement,
+                decisions_taken: c.record.decisions_taken,
+                clashes_with: c.clashes_with,
+                clash,
+            });
+        }
+        Ok(shown)
     }
 
     /// Whether the linked Project `identifier` is Reconciled, so the Enforcement Hooks apply.

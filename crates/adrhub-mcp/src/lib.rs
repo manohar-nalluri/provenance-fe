@@ -10,6 +10,7 @@ mod error;
 mod guidance;
 mod hooks;
 mod ids;
+mod import_conflict;
 mod project;
 pub mod reconciliation;
 mod render;
@@ -33,9 +34,10 @@ pub use config::{
 };
 pub use db::{DbError, FileError};
 pub use mongodb::bson::oid::ObjectId;
+pub use import_conflict::ImportChoice;
 pub use reconciliation::{
     AdrBrief, ApplyOutcome, Choice, ConceptBrief, HubAdrRecord, HubConceptRecord, HubSpecRecord, LocalDb, SpecBrief,
-    APP_HEADER, PERMISSION_PROMPT_TOOL, TASK_HEADER, UnsentAdr, UnsentConcept, UnsentSpec,
+    APP_HEADER, IMPORT_CONFLICTS_HEADER, ImportConflict, PERMISSION_PROMPT_TOOL, TASK_HEADER, UnsentAdr, UnsentConcept, UnsentSpec,
 };
 pub use store::AdrDoc;
 pub use server::{CatalogEntry, prompt_catalog, server_instructions, tool_catalog};
@@ -95,6 +97,7 @@ pub async fn start(config: Config, listener: TcpListener) -> Result<RunningServe
         db: db::Db::open(&config.backend).await?,
         git_global_config: config.git_global_config.clone(),
         prepared: Default::default(),
+        deciding: Default::default(),
     });
     // Ready the Local DB now (renaming an old `glossary`, building indexes); if MongoDB is
     // down, the first tool call tries again.

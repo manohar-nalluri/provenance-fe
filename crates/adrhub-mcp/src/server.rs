@@ -8,7 +8,7 @@ use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
         CallToolResult, Extensions, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
-        ListPromptsResult, PaginatedRequestParams, Prompt, PromptMessage, Role, ServerCapabilities,
+        ListPromptsResult, ListToolsResult, PaginatedRequestParams, Prompt, PromptMessage, Role, ServerCapabilities,
         ServerConfig,
     },
     service::RequestContext,
@@ -23,7 +23,8 @@ use crate::{
     guidance::{INSTRUCTIONS, Topic},
     ids,
     project::{self, RepoInfo},
-    reconciliation::{self, APP_HEADER, Choice, LocalDb, LogEntry, Outcome, TASK_HEADER},
+    import_conflict::{self, ImportChoice, ImportConflictDoc},
+    reconciliation::{self, APP_HEADER, Choice, IMPORT_CONFLICTS_HEADER, LocalDb, LogEntry, Outcome, TASK_HEADER},
     PROJECT_HEADER,
     render,
     rule_check::{self, CheckStatus, RuleCheck},
@@ -36,6 +37,8 @@ pub(crate) struct Shared {
     pub git_global_config: Option<PathBuf>,
     /// Set once [`store::prepare`] has readied the Local DB; retried on the next call if it failed.
     pub prepared: tokio::sync::OnceCell<()>,
+    /// Held while a file is decided, so that two calls cannot both decide it (ADR 0015).
+    pub deciding: tokio::sync::Mutex<()>,
 }
 
 impl Shared {
@@ -649,6 +652,36 @@ pub struct ImportAdrFileArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct MarkConflictArgs {
+    /// The ADR file you cannot decide on, relative to the repo root (or absolute).
+    pub file: String,
+    /// What makes you unsure, in one or two plain sentences: the User reads this to decide.
+    pub reason: String,
+    /// The status the file records: pending, accepted or rejected.
+    pub status: String,
+    /// ADR ID of the record already in ADR Hub that this file clashes with. Omit it when the
+    /// file stands alone.
+    #[serde(default)]
+    pub clashes_with: Option<String>,
+    /// The complete record to create if the User imports the file, as for import_adr_file. Do
+    /// not list the record it clashes with in `supersedes`; the User decides that.
+    #[serde(flatten)]
+    pub record: CreateAdrArgs,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SettleImportConflictArgs {
+    /// Absolute path of the repo (or any folder inside it).
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// The Import conflict's id, as shown by the app.
+    pub conflict_id: String,
+    /// For a file that clashes with a record: `keep_adr_hub`, `use_repo` or `keep_both`. For one
+    /// that stands alone: `import` or `leave_out`.
+    pub choice: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SkipAdrFileArgs {
     /// Absolute path of the repo (or any folder inside it) you are working in. Omit only if
     /// your client advertises MCP roots.
@@ -754,17 +787,20 @@ pub struct PermissionPromptArgs {
 /// The Mac app's Task a call is made for, from the `x-adrhub-task` header.
 /// Refuses a call that did not come from the Mac app.
 fn app_only(extensions: &Extensions, tool: &str) -> Result<(), ToolError> {
-    let from_app = extensions
-        .get::<http::request::Parts>()
-        .and_then(|parts| parts.headers.get(APP_HEADER))
-        .is_some();
-    if from_app {
+    if is_app(extensions) {
         Ok(())
     } else {
         Err(ToolError::Invalid(format!(
             "{tool} is only for the ADR Hub Mac app; the User decides this in the app."
         )))
     }
+}
+
+/// Whether the call comes from the Mac app itself.
+fn is_app(extensions: &Extensions) -> bool {
+    extensions
+        .get::<http::request::Parts>()
+        .is_some_and(|parts| parts.headers.contains_key(APP_HEADER))
 }
 
 /// The local version of a conflict as `create_adr` input that Supersedes the hub's record and,
@@ -806,6 +842,31 @@ fn task_of(extensions: &Extensions) -> Option<String> {
     let parts = extensions.get::<http::request::Parts>()?;
     let task = parts.headers.get(TASK_HEADER)?.to_str().ok()?.trim();
     (!task.is_empty()).then(|| task.to_owned())
+}
+
+/// Whether the call is made for a Task that marks Import conflicts (ADR 0015).
+fn marks_conflicts(extensions: &Extensions) -> bool {
+    task_of(extensions).is_some()
+        && extensions
+            .get::<http::request::Parts>()
+            .is_some_and(|parts| parts.headers.contains_key(IMPORT_CONFLICTS_HEADER))
+}
+
+/// The status an ADR file may record.
+fn file_status(status: &str) -> Result<Status, ToolError> {
+    match Status::parse(status) {
+        Some(s @ (Status::Pending | Status::Accepted | Status::Rejected)) => Ok(s),
+        _ => Err(ToolError::Invalid(format!(
+            "`status` must be the file's status: pending, accepted or rejected (got `{}`). \
+             For a decision replaced by a record in ADR Hub, pass that record in `superseded_by`.",
+            status.trim()
+        ))),
+    }
+}
+
+/// The answer when a file was decided before: a retried Task must not decide it again.
+fn nothing_changed(file: &str, decision: &str) -> String {
+    format!("`{file}` was already {decision}. Nothing changed; go on with the next file.")
 }
 
 #[tool_router]
@@ -1073,6 +1134,41 @@ impl AdrHub {
     }
 
     #[tool(
+        description = "Leave one of the repo's ADR files for the User to decide, as an Import \
+        conflict. Use during the ADR Hub app's reconciliation, only when you have read the file \
+        and still cannot tell whether to import it, e.g. it contradicts a record in ADR Hub and \
+        nothing says which is current. Give your reason, the complete record to create if the \
+        User imports it, and the record it clashes with, if any. Nothing is imported; go on with \
+        the next file."
+    )]
+    async fn mark_conflict(
+        &self,
+        Parameters(args): Parameters<MarkConflictArgs>,
+        peer: Peer<RoleServer>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, ErrorData> {
+        let task = task_of(&extensions).filter(|_| marks_conflicts(&extensions));
+        Ok(respond(self.mark(args, &Caller::new(peer, &extensions), task).await))
+    }
+
+    #[tool(
+        description = "Use only from the ADR Hub Mac app, when the User settles an Import \
+        conflict. Agents must not call this; it refuses them."
+    )]
+    async fn settle_import_conflict(
+        &self,
+        Parameters(args): Parameters<SettleImportConflictArgs>,
+        peer: Peer<RoleServer>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = Caller::new(peer, &extensions);
+        Ok(respond(match app_only(&extensions, "settle_import_conflict") {
+            Ok(()) => self.settle(args, &caller).await,
+            Err(e) => Err(e),
+        }))
+    }
+
+    #[tool(
         description = "Record where this repo keeps Decision Records, Specs and glossaries, so \
         that once the Project is reconciled the Agent is kept away from them and uses ADR Hub \
         instead. Use during the ADR Hub app's reconciliation, after working out which \
@@ -1282,16 +1378,7 @@ impl AdrHub {
         task: Option<String>,
     ) -> Result<String, ToolError> {
         let repo_path = args.record.repo_path.clone();
-        let status = match Status::parse(&args.status) {
-            Some(s @ (Status::Pending | Status::Accepted | Status::Rejected)) => s,
-            _ => {
-                return Err(ToolError::Invalid(format!(
-                    "`status` must be the file's status: pending, accepted or rejected (got `{}`). \
-                     For a decision replaced by a record in ADR Hub, pass that record in `superseded_by`.",
-                    args.status.trim()
-                )));
-            }
-        };
+        let status = file_status(&args.status)?;
         let superseded_by = args
             .superseded_by
             .map(|s| s.trim().to_owned())
@@ -1299,6 +1386,10 @@ impl AdrHub {
         let new = args.record.validate()?;
         let ctx = self.resolve_to_write(repo_path.as_deref(), caller).await?;
         let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
+        let _deciding = self.shared.deciding.lock().await;
+        if let Some(decision) = reconciliation::already_decided(self.db(), ctx.project_id, &file).await? {
+            return Ok(nothing_changed(&file, &decision));
+        }
         let import = store::Import {
             status,
             superseded_by,
@@ -1347,6 +1438,10 @@ impl AdrHub {
             .resolve_to_write(args.repo_path.as_deref(), caller)
             .await?;
         let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
+        let _deciding = self.shared.deciding.lock().await;
+        if let Some(decision) = reconciliation::already_decided(self.db(), ctx.project_id, &file).await? {
+            return Ok(nothing_changed(&file, &decision));
+        }
         reconciliation::record(
             self.db(),
             &LogEntry {
@@ -1364,6 +1459,140 @@ impl AdrHub {
         ))
     }
 
+    async fn mark(
+        &self,
+        args: MarkConflictArgs,
+        caller: &Caller,
+        task: Option<String>,
+    ) -> Result<String, ToolError> {
+        let task = task.ok_or_else(|| {
+            ToolError::Invalid(
+                "mark_conflict is only for the ADR Hub app's reconciliation Tasks that cannot ask \
+                 the User."
+                    .to_owned(),
+            )
+        })?;
+        let status = file_status(&args.status)?;
+        let clashes_with = args.clashes_with.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let repo_path = args.record.repo_path.clone();
+        let mut record = args.record.validate()?;
+        record.supersedes.retain(|id| Some(id) != clashes_with.as_ref());
+        let ctx = self.resolve_to_write(repo_path.as_deref(), caller).await?;
+        let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
+        self.check_named(&ctx, &record, clashes_with.as_deref()).await?;
+        let _deciding = self.shared.deciding.lock().await;
+        if let Some(decision) = reconciliation::already_decided(self.db(), ctx.project_id, &file).await? {
+            return Ok(nothing_changed(&file, &decision));
+        }
+        let now = mongodb::bson::DateTime::now();
+        // Logged first: a mark that is logged but not stored is simply made again.
+        let entry = LogEntry {
+            task: task.clone(),
+            project_id: ctx.project_id,
+            file: file.clone(),
+            outcome: Outcome::MarkedConflict { clashes_with: clashes_with.clone() },
+            reason: reason.clone(),
+            at: now,
+        };
+        reconciliation::record(self.db(), &entry).await?;
+        let conflict = ImportConflictDoc {
+            id: ObjectId::new(),
+            project_id: ctx.project_id,
+            task,
+            file: file.clone(),
+            reason,
+            record,
+            status,
+            clashes_with,
+            open: true,
+            created_at: now,
+        };
+        import_conflict::insert(self.db(), &conflict).await?;
+        Ok(format!(
+            "Left `{file}` for the User to decide. Nothing was imported; go on with the next file."
+        ))
+    }
+
+    /// Checks now that everything a prepared record names exists: once the User settles the
+    /// Import conflict, no Agent is there to correct it.
+    async fn check_named(&self, ctx: &Ctx, record: &NewAdr, clashes_with: Option<&str>) -> Result<(), ToolError> {
+        let supersedes = record.supersedes.iter().map(|id| ("supersedes", id.as_str()));
+        for (field, id) in clashes_with.map(|id| ("clashes_with", id)).into_iter().chain(supersedes) {
+            if store::find_adr(self.db(), ctx.project_id, id).await?.is_none() {
+                return Err(ToolError::Invalid(format!(
+                    "`{field}` names `{id}`, which is not a record in ADR Hub. Use list_adrs to find its ADR ID."
+                )));
+            }
+        }
+        if let Some(spec) = &record.spec
+            && store::find_spec(self.db(), ctx.project_id, spec).await?.is_none()
+        {
+            return Err(ToolError::Invalid(format!(
+                "`spec` names `{spec}`, which is not a Spec in ADR Hub. Omit it, or use list_specs to find its Spec ID."
+            )));
+        }
+        Ok(())
+    }
+
+    async fn settle(&self, args: SettleImportConflictArgs, caller: &Caller) -> Result<String, ToolError> {
+        let ctx = self.resolve_to_write(args.repo_path.as_deref(), caller).await?;
+        let _deciding = self.shared.deciding.lock().await;
+        let conflict = match ObjectId::parse_str(args.conflict_id.trim()) {
+            Ok(id) => import_conflict::find(self.db(), id).await?,
+            Err(_) => None,
+        };
+        let conflict = conflict
+            .filter(|c| c.project_id == ctx.project_id)
+            .ok_or_else(|| ToolError::Invalid("No such Import conflict in this Project.".to_owned()))?;
+        let file = &conflict.file;
+        let settling = format!("import-conflict:{}", conflict.id);
+        // Logged but still open: an earlier settling failed at its last step.
+        let logged = !reconciliation::entries(self.db(), &settling).await?.is_empty();
+        if logged && conflict.open {
+            import_conflict::close(self.db(), conflict.id).await?;
+        }
+        if logged || !conflict.open {
+            return Ok(format!("`{file}` was already settled. Nothing changed."));
+        }
+        let offered = ImportChoice::offered(conflict.clashes_with.is_some());
+        let wanted = args.choice.trim();
+        let choice = offered.iter().copied().find(|c| c.as_str() == wanted).ok_or_else(|| {
+            let names: Vec<&str> = offered.iter().map(|c| c.as_str()).collect();
+            ToolError::Invalid(format!("`choice` must be one of {}, not `{wanted}`.", names.join(", ")))
+        })?;
+        let outcome = if choice.imports() {
+            let mut record = conflict.record.clone();
+            if choice == ImportChoice::UseRepo {
+                record.supersedes.extend(conflict.clashes_with.clone());
+            }
+            let import = store::Import { status: conflict.status, superseded_by: None };
+            let adr = store::import_adr(self.db(), ctx.project_id, &ctx.repo.email, &record, &import).await?;
+            Outcome::Imported {
+                adr_id: adr.adr_id,
+                status: adr.status.as_str().to_owned(),
+                supersedes: adr.supersedes,
+                superseded_by: adr.superseded_by,
+            }
+        } else {
+            Outcome::NotImported
+        };
+        let answer = match &outcome {
+            Outcome::Imported { adr_id, .. } => format!("Imported `{file}` as {adr_id}."),
+            _ => format!("Left `{file}` out of ADR Hub; it stays in the repo."),
+        };
+        let entry = LogEntry {
+            task: settling,
+            project_id: ctx.project_id,
+            file: file.clone(),
+            outcome,
+            reason: format!("The User chose {}. The Agent was unsure: {}", choice.as_str(), conflict.reason),
+            at: mongodb::bson::DateTime::now(),
+        };
+        reconciliation::record(self.db(), &entry).await?;
+        import_conflict::close(self.db(), conflict.id).await?;
+        Ok(answer)
+    }
+
     async fn import_spec(
         &self,
         args: ImportSpecFileArgs,
@@ -1379,6 +1608,10 @@ impl AdrHub {
             .resolve_to_write(args.repo_path.as_deref(), caller)
             .await?;
         let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
+        let _deciding = self.shared.deciding.lock().await;
+        if let Some(decision) = reconciliation::already_decided(self.db(), ctx.project_id, &file).await? {
+            return Ok(nothing_changed(&file, &decision));
+        }
         let content = std::fs::read_to_string(ctx.repo.root.join(&file)).map_err(|e| {
             ToolError::Invalid(format!("`{file}` could not be read as text: {e}."))
         })?;
@@ -1436,6 +1669,10 @@ impl AdrHub {
             .resolve_to_write(args.repo_path.as_deref(), caller)
             .await?;
         let (file, reason) = Self::adr_file(&ctx, &args.file, &args.reason)?;
+        let _deciding = self.shared.deciding.lock().await;
+        if let Some(decision) = reconciliation::already_decided(self.db(), ctx.project_id, &file).await? {
+            return Ok(nothing_changed(&file, &decision));
+        }
         let (db, project, email) = (self.db(), ctx.project_id, ctx.repo.email.as_str());
         let owner_of = |known: &[store::ConceptDoc], name: &str| {
             let key = store::concept_key(name);
@@ -2070,6 +2307,23 @@ impl ServerHandler for AdrHub {
                 .build(),
         )
         .with_instructions(INSTRUCTIONS)
+    }
+
+    /// The Import conflict tools are listed only for those who may use them (ADR 0015): Tasks
+    /// that cannot ask the User, and the Mac app.
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let mut tools = self.tool_router.list_all();
+        let (marks, app) = (marks_conflicts(&context.extensions), is_app(&context.extensions));
+        tools.retain(|t| match t.name.as_ref() {
+            "mark_conflict" => marks,
+            "settle_import_conflict" => app,
+            _ => true,
+        });
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     /// One prompt per guide topic, so a developer can start the workflow themselves.

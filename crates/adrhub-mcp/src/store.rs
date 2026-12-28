@@ -370,6 +370,13 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
                 )
                 .build(),
         ),
+        (
+            crate::import_conflict::IMPORT_CONFLICTS,
+            IndexModel::builder()
+                .keys(doc! { "project_id": 1, "file": 1 })
+                .options(unique().partial_filter_expression(doc! { "open": true }).build())
+                .build(),
+        ),
     ];
     for (collection, index) in indexes {
         match db
@@ -1311,7 +1318,7 @@ pub fn covers(entry: &str, path: &str) -> bool {
 }
 
 /// A Decision Record to create, already validated. The server fills in the rest.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewAdr {
     pub functional_name: String,
     pub title: String,
