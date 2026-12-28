@@ -102,6 +102,8 @@ pub struct AgentConfig {
     /// An environment variable a Task's process carries its Conversation id in, so hooks it
     /// runs can tell it is one of the app's Tasks (e.g. `ADRHUB_TASK`). Chats never get it.
     pub task_env: Option<String>,
+    /// More headers for the ADR Hub calls of a Task over ACP, which cannot ask Questions.
+    pub acp_task_headers: Vec<(String, String)>,
 }
 
 impl AgentConfig {
@@ -123,6 +125,7 @@ impl AgentConfig {
             expiry_warning: Duration::from_secs(5 * DAY),
             resume_notice: None,
             task_env: None,
+            acp_task_headers: vec![],
         }
     }
 }
@@ -250,6 +253,11 @@ impl Agent {
                 c.emit(ConversationEvent::ExpiryWarning { expires_at });
             }
         }
+    }
+
+    /// The Connection new Conversations start on.
+    pub fn connection(&self) -> Connection {
+        self.shared.config.connection
     }
 
     /// Check that Claude Code is installed, new enough for new Conversations and signed in.

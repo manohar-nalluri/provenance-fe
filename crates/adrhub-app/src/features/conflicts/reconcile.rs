@@ -13,7 +13,7 @@ use std::{
 };
 
 use adrhub_agent::{
-    Agent, AgentError, ConversationEvent, ConversationId, ConversationState, Events, Project, ResumeNotice, Started,
+    Agent, AgentError, Connection, ConversationEvent, ConversationId, ConversationState, Events, Project, ResumeNotice, Started,
 };
 use adrhub_domain::ProjectId;
 use serde::{Deserialize, Serialize};
@@ -198,7 +198,10 @@ impl Reconciliation {
     pub fn start(&self, project: &Project) -> Result<Started, ReconcileError> {
         let files = adr_files(&project.working_folder).map_err(ReconcileError::Files)?;
         let hub = self.hub.records(project).map_err(ReconcileError::Hub)?;
-        let goal = reconciliation_goal(&project.working_folder, &files, &hub);
+        let goal = match self.agent.connection() {
+            Connection::Headless => reconciliation_goal(&project.working_folder, &files, &hub),
+            Connection::Acp => reconciliation_goal_without_questions(&project.working_folder, &files, &hub),
+        };
         let started = self.agent.start_task(project.clone(), &goal)?;
         self.gate.hold(&project.id, started.id.clone());
         let events = self.follow(project.id.clone(), started.id.clone(), started.events);
@@ -249,6 +252,32 @@ pub fn same_id_conflicts<'a>(files: &'a [AdrFile], hub: &'a [HubRecord]) -> Vec<
 
 /// The Task's goal: what to do, where to look, and the Conflicts known up front.
 pub fn reconciliation_goal(repo: &Path, files: &[AdrFile], hub: &[HubRecord]) -> String {
+    goal(
+        repo,
+        files,
+        hub,
+        "Ask with AskUserQuestion only when you cannot decide. Put all your doubts in one batch, each with choices.\n",
+    )
+}
+
+/// The goal of a Task that cannot ask: what it is unsure about is left for the User as an
+/// Import conflict (adrhub-mcp ADR 0015).
+pub fn reconciliation_goal_without_questions(repo: &Path, files: &[AdrFile], hub: &[HubRecord]) -> String {
+    goal(
+        repo,
+        files,
+        hub,
+        "You cannot ask questions. When you have read an ADR file and still cannot decide, do not guess: \
+         leave it for the User with mark_conflict, giving what makes you unsure, the complete record you would \
+         import and, if there is one, the record it clashes with. Use it only for real doubt; decide the rest \
+         yourself. It is for ADR files only: import a Spec or glossary file or leave it out, and say in the \
+         reason what you were unsure about.\n\
+         A tool that answers that a file was already decided means it is settled: go on with the next file.\n",
+    )
+}
+
+/// `unsure` says what to do about files the Task cannot decide.
+fn goal(repo: &Path, files: &[AdrFile], hub: &[HubRecord], unsure: &str) -> String {
     let repo = repo.display();
     let mut goal = format!(
         "Reconcile this Project's ADR files with the records already in ADR Hub, before the Project's \
@@ -294,10 +323,10 @@ pub fn reconciliation_goal(repo: &Path, files: &[AdrFile], hub: &[HubRecord]) ->
          - import it as Superseded by the record in ADR Hub that replaces it (import_adr_file with that record in superseded_by);\n\
          - leave it out, e.g. because it duplicates a record (skip_adr_file).\n\
          When importing, pass the status the file records (pending, accepted or rejected; pending if it gives none). \
-         Files are never changed or deleted. Give a reason with every decision; it goes in the change log.\n\
-         Ask with AskUserQuestion only when you cannot decide. Put all your doubts in one batch, each with choices.\n\
-         When every file is decided, reply with a short summary of what you did.",
+         Files are never changed or deleted. Give a reason with every decision; it goes in the change log.\n",
     );
+    goal.push_str(unsure);
+    goal.push_str("When every file is decided, reply with a short summary of what you did.");
     goal
 }
 

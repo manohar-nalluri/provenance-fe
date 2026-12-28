@@ -114,9 +114,14 @@ impl Agent {
     pub(super) fn session_spec(&self, record: &ConversationRecord) -> Result<SessionSpec, AgentError> {
         let config = &self.shared.config;
         let project = &record.project;
-        let (header, value) = match record.kind {
-            ConversationKind::Chat => (&config.mcp_server.project_header, project.working_folder.display().to_string()),
-            ConversationKind::Task => (&config.mcp_server.task_header, record.id.to_string()),
+        let headers = match record.kind {
+            ConversationKind::Chat => {
+                vec![(config.mcp_server.project_header.clone(), project.working_folder.display().to_string())]
+            }
+            ConversationKind::Task => [(config.mcp_server.task_header.clone(), record.id.to_string())]
+                .into_iter()
+                .chain(config.acp_task_headers.iter().cloned())
+                .collect(),
         };
         let toolless = record.setup.tools.as_ref().is_some_and(Vec::is_empty);
         let mut env = vec![(CLAUDE_VARIABLE.to_owned(), config.program.display().to_string())];
@@ -133,7 +138,7 @@ impl Agent {
             hub: (!toolless).then(|| HubServer {
                 name: setup::MCP_SERVER_NAME.into(),
                 url: config.mcp_server.url.clone(),
-                headers: vec![(header.clone(), value)],
+                headers,
             }),
             instructions: (record.kind == ConversationKind::Chat).then(|| chat_instructions(project)),
             undecided: match record.kind {

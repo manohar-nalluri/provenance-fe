@@ -28,6 +28,8 @@ pub enum Step {
     /// Asks for permission and waits for the decision. The fields are the tool call's.
     Ask(Value),
     ChangeMode(String),
+    /// Does something of its own, e.g. calls the ADR Hub server as the real Agent would.
+    Do(Action),
     /// Keeps the turn open until the client cancels it.
     UntilCancelled,
     /// Ends the turn with a JSON-RPC error.
@@ -36,7 +38,20 @@ pub enum Step {
     Exit,
 }
 
+#[derive(Clone)]
+pub struct Action(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Action")
+    }
+}
+
 impl Step {
+    pub fn run(action: impl Fn() + Send + Sync + 'static) -> Self {
+        Step::Do(Action(Arc::new(action)))
+    }
+
     pub fn text(text: &str) -> Self {
         Step::Text(text.into())
     }
@@ -279,6 +294,7 @@ impl Process {
                     return;
                 }
                 Step::ChangeMode(mode) => run.update(json!({"sessionUpdate": "current_mode_update", "currentModeId": mode})),
+                Step::Do(action) => (action.0)(),
                 Step::UntilCancelled => return,
                 Step::Fail { code, message } => {
                     run.steps.clear();

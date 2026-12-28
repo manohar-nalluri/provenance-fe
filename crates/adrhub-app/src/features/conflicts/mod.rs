@@ -17,7 +17,7 @@ pub use cleanup::{cleanup_commit, imported_files};
 pub use gate::{GateStatus, InitialUploadGate};
 pub use hub::LocalDbRecords;
 pub use reconcile::{
-    adr_files, reconciliation_goal, same_id_conflicts, AdrFile, ChangedAdrsNotice, HubRecord, HubRecords,
+    adr_files, reconciliation_goal, reconciliation_goal_without_questions, same_id_conflicts, AdrFile, ChangedAdrsNotice, HubRecord, HubRecords,
     ReconcileError, Reconciliation, ADR_FOLDER,
 };
 pub use resolver::{AgentConflictResolver, ConflictResolver, UnavailableConflictResolver, Verdict};

@@ -158,6 +158,8 @@ impl AgentServices {
         agent_config.answers_dir = answers;
         // Enforcement Hooks in managed settings still run inside Tasks; this lets them skip.
         agent_config.task_env = Some(adrhub_mcp::claude_settings::TASK_ENV.into());
+        // Over ACP a Task marks what it cannot decide instead of asking (adrhub-mcp ADR 0015).
+        agent_config.acp_task_headers = vec![(adrhub_mcp::IMPORT_CONFLICTS_HEADER.into(), "1".into())];
         agent_config.hook = HookCommand { program: std::env::current_exe()?, args: vec!["agent-hook".into()] };
         agent_config.resume_notice =
             Some(Arc::new(ChangedAdrsNotice { dir: data_dir.join("waiting"), hub: hub.clone() }));

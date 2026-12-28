@@ -121,6 +121,7 @@ impl World {
         Self::build(Options::default(), |_| {})
     }
 
+    /// `tweak` may also replace the driver, e.g. with an ACP Agent.
     fn build(options: Options, tweak: impl FnOnce(&mut AgentConfig)) -> Self {
         let driver = Arc::new(FakeDriver::new());
         let answers = tempfile::tempdir().unwrap();
@@ -289,6 +290,17 @@ fn a_done_task_marks_the_project_reconciled_or_keeps_the_files_left_undecided() 
     let again = world.reconciliation.start(&world.project()).unwrap();
     until_state(&again.events, ConversationState::Done);
     eventually("reconciled", || world.reconciliation.undecided(&pid()) == Some(vec![]));
+}
+
+#[test]
+fn only_the_goal_of_a_task_that_cannot_ask_mentions_import_conflicts() {
+    let headless = reconciliation_goal(Path::new("/r"), &[], &[]);
+    assert!(headless.contains("Ask with AskUserQuestion only when you cannot decide."), "{headless}");
+    assert!(!headless.contains("mark_conflict"), "{headless}");
+    let acp = reconciliation_goal_without_questions(Path::new("/r"), &[], &[]);
+    assert!(acp.contains("mark_conflict") && !acp.contains("AskUserQuestion"), "{acp}");
+    let end = "When every file is decided, reply with a short summary of what you did.";
+    assert!(headless.ends_with(end) && acp.ends_with(end));
 }
 
 #[test]
@@ -744,6 +756,60 @@ fn demo_reconciliation_imports_the_files_and_releases_the_upload() {
 
     eventually("upload released", || world.gate.may_upload(&pid()));
     assert_eq!(*world.uploads.lock().unwrap(), [ORIGIN]);
+}
+
+/// Reconciliation over ACP: a scripted Agent decides one file, marks another through the ADR Hub
+/// server it was given, and the User settles that one.
+#[test]
+fn a_task_over_acp_marks_what_it_cannot_decide_and_logs_under_its_own_id() {
+    use adrhub_agent::{acp::adapter::Adapter, fake_acp::{FakeAcpAgent, Step}, Connection};
+    use adrhub_mcp::reconciliation::Outcome;
+    let real = RealHub::start();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().canonicalize().unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["remote", "add", "origin", ORIGIN]);
+    git(&repo, &["config", "user.email", "sam@example.com"]);
+    write(&repo, "docs/adr/0001-db.md", "title: Use Postgres\n");
+    write(&repo, "docs/adr/0002-ui.md", "title: Use Tailwind\n");
+
+    let this: Arc<Mutex<Option<FakeAcpAgent>>> = Arc::default();
+    let (me, r) = (this.clone(), repo.clone());
+    let acp = FakeAcpAgent::with_turns([vec![
+        Step::run(move || {
+            let new = me.lock().unwrap().as_ref().unwrap().params("session/new")[0].clone();
+            let server = &new["mcpServers"][0];
+            let text = |v: &Value| v.as_str().unwrap().to_owned();
+            let headers = server["headers"].as_array().unwrap().iter().map(|h| (text(&h["name"]), text(&h["value"]))).collect();
+            let agent = McpClient::connect(server["url"].as_str().unwrap(), headers);
+            agent.call("import_adr_file", adr_args(&r, "use-tailwind", "Use Tailwind", json!({
+                "file": "docs/adr/0002-ui.md", "status": "accepted", "reason": "No record covers it"})));
+            agent.call("mark_conflict", adr_args(&r, "use-postgres", "Use Postgres", json!({
+                "file": "docs/adr/0001-db.md", "status": "accepted", "reason": "Says nothing about its status"})));
+        }),
+        Step::text("One imported, one left for you."),
+    ]]);
+    *this.lock().unwrap() = Some(acp.clone());
+
+    let hub = Arc::new(LocalDbRecords::open(&real.backend).unwrap());
+    let mcp = McpServer { url: real.url.clone(), ..Options::default().mcp };
+    let world = World::build(Options { hub: hub.clone(), mcp, repo: Some(repo_dir), ..Default::default() }, |config| {
+        config.driver = Arc::new(acp.clone());
+        config.connection = Connection::Acp;
+        config.adapter = Arc::new(Adapter::at("claude-agent-acp"));
+        config.acp_task_headers = vec![(adrhub_mcp::IMPORT_CONFLICTS_HEADER.into(), "1".into())];
+    });
+    let task = world.reconciliation.start(&world.project()).unwrap();
+    let events = until_state(&task.events, ConversationState::Done);
+    assert!(!events.iter().any(|e| matches!(e, ConversationEvent::QuestionsAsked(_))));
+
+    let goal = acp.params("session/prompt")[0].to_string();
+    assert!(goal.contains("mark_conflict") && !goal.contains("AskUserQuestion"), "{goal}");
+    assert_eq!(acp.params("session/new")[0]["_meta"]["claudeCode"]["options"]["tools"], json!(["Read", "Grep", "Glob"]));
+    let log = real.runtime.block_on(real.local_db().change_log(task.id.as_str())).unwrap();
+    assert_eq!(log.iter().map(|e| e.file.as_str()).collect::<Vec<_>>(), ["docs/adr/0002-ui.md", "docs/adr/0001-db.md"]);
+    assert_eq!(log[1].outcome, Outcome::MarkedConflict { clashes_with: None });
+    assert_eq!(world.gate.status(&pid()), GateStatus::AwaitingUser { task: task.id });
 }
 
 /// The card's own backend against the real server: what an ACP Task marks, the User settles.
