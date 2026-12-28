@@ -77,6 +77,7 @@ impl<F: Fn(Report)> Reports<F> {
                 Report::Ready { session_id }
             }
             SessionEvent::Text(text) => Report::Text(text),
+            SessionEvent::Working => Report::Working,
             SessionEvent::Tool { name, target } => Report::Tool { name, target },
             SessionEvent::PermissionRequested(request) => Report::PermissionRequested(request),
             SessionEvent::TurnEnded { interrupted } => {

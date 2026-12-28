@@ -19,7 +19,7 @@ impl Shared {
             return;
         }
         // Part of a Chat's reply has been shown; sending again would answer twice.
-        let may_repeat = c.is_task() || !c.turn.replied;
+        let may_repeat = !c.turn.stopped && (c.is_task() || !c.turn.replied);
         let waits = &self.config.retry_waits;
         if let Some(wait) = waits.get(c.turn.retries).copied().filter(|_| may_repeat) {
             c.turn.retries += 1;
@@ -43,6 +43,16 @@ impl Shared {
                 return;
             }
         }
+        self.give_up(c, reason);
+    }
+
+    /// Ends the turn that broke off.
+    fn give_up(&self, c: &mut Conversation, reason: String) {
+        if c.turn.stopped && !c.is_task() {
+            c.emit(ConversationEvent::TurnEnded { interrupted: true });
+            c.set_state(ConversationState::Idle);
+            return;
+        }
         let reason = match c.turn.retries {
             0 => reason,
             1 => format!("{reason}, also after trying again"),
@@ -63,15 +73,18 @@ impl Shared {
 impl Agent {
     /// Takes the turn again, unless it was stopped or overtaken during the wait.
     fn retry(&self, id: &ConversationId, due: u64) {
+        // Before taking the lock, in case it has to be downloaded again.
+        let installed = self.shared.config.adapter.install(&|_| {});
         let mut conversations = self.shared.conversations.lock().unwrap();
         let Some(c) = conversations.get_mut(id).filter(|c| c.retry_due == Some(due)) else { return };
         c.retry_due = None;
         let goes_on = c.is_task() && !c.record.toolless && c.record.agent_session.is_some();
         let prompt = if goes_on { CONTINUE.to_owned() } else { c.turn.prompt.clone() };
-        let sent = self.spawn(c, Launch::Resume).and_then(|()| c.link()?.prompt(&prompt));
+        let sent = installed.and_then(|_| self.spawn(c, Launch::Resume)).and_then(|()| c.link()?.prompt(&prompt));
         if let Err(e) = sent {
+            // Not a broken connection: the Agent could not be started at all.
             c.process = None;
-            self.shared.on_lost(c, e.to_string());
+            self.shared.give_up(c, e.to_string());
         }
     }
 }

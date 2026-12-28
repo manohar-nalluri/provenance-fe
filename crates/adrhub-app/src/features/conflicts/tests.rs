@@ -375,6 +375,31 @@ fn open_import_conflicts_hold_the_upload_until_the_last_is_settled_even_after_a_
     assert_eq!(after.uploads.lock().unwrap().len(), 1, "released once");
 }
 
+/// The User settles the last Import conflict right after the finished Task was found to have one.
+struct SettledMeanwhile(std::sync::atomic::AtomicUsize);
+
+impl HubRecords for SettledMeanwhile {
+    fn records(&self, _: &Project) -> Result<Vec<HubRecord>, String> {
+        Ok(vec![])
+    }
+    fn mark_reconciled(&self, _: &Project) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
+    fn has_import_conflicts(&self, _: &Project) -> Result<bool, String> {
+        Ok(self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
+    }
+}
+
+#[test]
+fn settling_the_last_conflict_as_the_task_ends_does_not_leave_the_upload_held() {
+    let world = World::build(Options { hub: Arc::new(SettledMeanwhile(Default::default())), ..Default::default() }, |_| {});
+    world.driver.push_script(FakeScript::new().on_user_message(fixture("chat_permission_allowed")));
+    let task = world.reconciliation.start(&world.project()).unwrap();
+    until_state(&task.events, ConversationState::Done);
+    eventually("upload released", || world.gate.may_upload(&pid()));
+    assert_eq!(world.uploads.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn settling_does_not_release_an_upload_whose_task_has_not_finished() {
     let world = World::new();

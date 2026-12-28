@@ -784,7 +784,6 @@ pub struct PermissionPromptArgs {
     pub tool_use_id: Option<String>,
 }
 
-/// The Mac app's Task a call is made for, from the `x-adrhub-task` header.
 /// Refuses a call that did not come from the Mac app.
 fn app_only(extensions: &Extensions, tool: &str) -> Result<(), ToolError> {
     if is_app(extensions) {
@@ -838,6 +837,7 @@ fn local_error(e: reconciliation::LocalDbError) -> ToolError {
     ToolError::Invalid(e.to_string())
 }
 
+/// The Mac app's Task a call is made for, from the `x-adrhub-task` header.
 fn task_of(extensions: &Extensions) -> Option<String> {
     let parts = extensions.get::<http::request::Parts>()?;
     let task = parts.headers.get(TASK_HEADER)?.to_str().ok()?.trim();
@@ -1518,9 +1518,14 @@ impl AdrHub {
     async fn check_named(&self, ctx: &Ctx, record: &NewAdr, clashes_with: Option<&str>) -> Result<(), ToolError> {
         let supersedes = record.supersedes.iter().map(|id| ("supersedes", id.as_str()));
         for (field, id) in clashes_with.map(|id| ("clashes_with", id)).into_iter().chain(supersedes) {
-            if store::find_adr(self.db(), ctx.project_id, id).await?.is_none() {
+            let Some(adr) = store::find_adr(self.db(), ctx.project_id, id).await? else {
                 return Err(ToolError::Invalid(format!(
                     "`{field}` names `{id}`, which is not a record in ADR Hub. Use list_adrs to find its ADR ID."
+                )));
+            };
+            if adr.status == Status::Superseded {
+                return Err(ToolError::Invalid(format!(
+                    "`{field}` names `{id}`, which is already Superseded. Name the record that replaced it, if the file clashes with that one (get_adr shows it)."
                 )));
             }
         }
@@ -1565,6 +1570,15 @@ impl AdrHub {
             if choice == ImportChoice::UseRepo {
                 record.supersedes.extend(conflict.clashes_with.clone());
             }
+            // One may have been replaced since, e.g. by another file that clashed with it.
+            let mut current = Vec::new();
+            for id in record.supersedes {
+                let adr = store::find_adr(self.db(), ctx.project_id, &id).await?;
+                if adr.is_some_and(|adr| adr.status != Status::Superseded) {
+                    current.push(id);
+                }
+            }
+            record.supersedes = current;
             let import = store::Import { status: conflict.status, superseded_by: None };
             let adr = store::import_adr(self.db(), ctx.project_id, &ctx.repo.email, &record, &import).await?;
             Outcome::Imported {

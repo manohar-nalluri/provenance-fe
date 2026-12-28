@@ -93,7 +93,7 @@ pub struct AgentConfig {
     pub hook: HookCommand,
     /// Where Answers are handed to the hook, one file per deferred question call.
     pub answers_dir: PathBuf,
-    /// Appended to every launch (e.g. `--model`).
+    /// Appended to every Headless launch (e.g. `--model`).
     pub extra_args: Vec<String>,
     /// Where Conversation records are kept across restarts.
     pub records: Arc<dyn RecordStore>,
@@ -183,6 +183,8 @@ struct Turn {
     prompt: String,
     /// Whether the Agent has said or done anything in it.
     replied: bool,
+    /// The User stopped it, so it is never tried again.
+    stopped: bool,
     retries: usize,
 }
 
@@ -200,6 +202,8 @@ struct Live {
     /// How a Task's run ended, decided from its result and applied once it exits.
     outcome: Option<TurnOutcome>,
     cancelled: bool,
+    /// Whether an ACP session is open; before that nothing has been sent to the Agent.
+    ready: bool,
     /// The Agent's own id for its session, kept once it has done something in it: a session
     /// without a message may not be there to resume.
     session: Option<String>,
@@ -346,8 +350,8 @@ impl Agent {
         Ok(self.shared.installation.get_or_init(|| found).clone())
     }
 
-    /// Get ready to run `conversation`, or a new one: check Claude Code and, for ACP, install
-    /// its adapter, which can take minutes the first time. Starting does this by itself; call
+    /// Get ready to run a new Conversation, or `conversation` if it is on ACP (one on Headless
+    /// needs nothing): check Claude Code and, for ACP, install its adapter, which can take minutes the first time. Starting does this by itself; call
     /// it first to show progress.
     pub fn prepare(
         &self,
@@ -356,7 +360,11 @@ impl Agent {
     ) -> Result<(), AgentError> {
         let connection = conversation
             .and_then(|id| self.conversation(id))
-            .map_or(self.shared.config.connection, |record| record.connection);
+            .map(|record| record.connection);
+        if connection == Some(Connection::Headless) {
+            return Ok(());
+        }
+        let connection = connection.unwrap_or(self.shared.config.connection);
         self.check_installation_for(connection)?;
         if connection == Connection::Acp {
             self.shared.config.adapter.install(on_progress)?;
@@ -483,13 +491,20 @@ impl Agent {
     pub fn interrupt(&self, id: &ConversationId) -> Result<(), AgentError> {
         let mut conversations = self.shared.conversations.lock().unwrap();
         let conversation = conversations.get_mut(id).ok_or(AgentError::UnknownConversation)?;
-        if conversation.retry_due.take().is_some() {
+        let opening = conversation.record.connection == Connection::Acp
+            && conversation.process.as_ref().is_some_and(|live| !live.ready);
+        let running = conversation.record.state == ConversationState::Running;
+        // Nothing has been sent yet, or the next try is still due: there is no turn to stop.
+        if !conversation.is_task() && running && (opening || conversation.retry_due.is_some()) {
+            conversation.retry_due = None;
+            conversation.process = None;
             conversation.emit(ConversationEvent::TurnEnded { interrupted: true });
             conversation.set_state(ConversationState::Idle);
         }
         if conversation.process.is_none() || conversation.record.state != ConversationState::Running {
             return Ok(());
         }
+        conversation.turn.stopped = true;
         conversation.link()?.interrupt()
     }
 

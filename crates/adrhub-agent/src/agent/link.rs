@@ -27,6 +27,8 @@ pub(super) enum Report {
     /// The Agent gave its own id for the session, to resume it by.
     Ready { session_id: String },
     Text(String),
+    /// The Agent has started using a tool that is not shown yet.
+    Working,
     Tool { name: String, target: Option<String> },
     PermissionRequested(PermissionRequest),
     TurnEnded { interrupted: bool, outcome: TurnOutcome },

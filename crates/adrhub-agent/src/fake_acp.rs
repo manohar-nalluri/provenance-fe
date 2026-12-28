@@ -25,6 +25,8 @@ pub enum Step {
     Tool { title: String, input: Value },
     /// Announces a tool call first and sends its input in a later update, as Claude Code does.
     ToolThenInput { title: String, input: Value },
+    /// Announces a tool call whose input never follows.
+    Announce { title: String },
     /// Asks for permission and waits for the decision. The fields are the tool call's.
     Ask(Value),
     ChangeMode(String),
@@ -277,6 +279,8 @@ impl Process {
                     .update(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})),
                 Step::Tool { title, input } => run.update(json!({"sessionUpdate": "tool_call", "toolCallId": "tool",
                     "title": title, "status": "pending", "rawInput": input})),
+                Step::Announce { title } => run.update(json!({"sessionUpdate": "tool_call", "toolCallId": title,
+                    "title": title, "status": "pending", "rawInput": {}})),
                 Step::ToolThenInput { title, input } => {
                     run.update(json!({"sessionUpdate": "tool_call", "toolCallId": title, "title": title, "status": "pending", "rawInput": {}}));
                     for status in ["in_progress", "completed"] {

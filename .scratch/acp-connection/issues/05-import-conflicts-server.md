@@ -15,3 +15,5 @@
 ## Comments
 
 2026-12-28: `mark_conflict` is listed and accepted only when a Task also sends `x-adrhub-import-conflicts`, which only ACP Tasks do, so Headless Tasks keep their tools. The "decided once" rule applies to every Connection and to Spec and glossary files too. A mark naming a record or Spec that does not exist is refused, because the User could not settle it.
+
+After review: "Use the repo's" also works when the record was Superseded in the meantime, for example by another file that clashed with it; the file is then imported beside its replacement. Known limit: the record and its log entry are two writes, so the app quitting exactly between them would let a later Task import that file again.

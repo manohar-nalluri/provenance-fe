@@ -1,4 +1,4 @@
-//! Runs the User's installed Claude Code (the Agent) headless, for Chats and Tasks.
+//! Runs the User's installed Claude Code (the Agent), Headless or over ACP, for Chats and Tasks.
 //!
 //! GPUI-free. Features use [`Agent`]'s operations and one [`Events`] stream per
 //! Conversation; how the Agent is launched stays behind the [`driver`] seam

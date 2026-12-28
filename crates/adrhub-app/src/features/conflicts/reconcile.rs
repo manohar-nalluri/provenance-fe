@@ -62,7 +62,8 @@ pub trait HubRecords: Send + Sync {
     fn records(&self, project: &Project) -> Result<Vec<HubRecord>, String>;
 
     /// Marks the Project Reconciled (adrhub-mcp ADR 0013) once every file under its Blocked
-    /// Paths has been imported or left out. Returns the files still undecided; empty means it
+    /// Paths has been imported or left out and no Import conflict is open. Returns the files
+    /// still undecided, those of open Import conflicts included; empty means it
     /// is now Reconciled and the Enforcement Hooks apply.
     fn mark_reconciled(&self, project: &Project) -> Result<Vec<String>, String>;
 
@@ -140,7 +141,11 @@ impl TaskOutcome {
     fn on_state(&self, project: &ProjectId, checkout: Option<&Project>, task: &ConversationId, state: &ConversationState) {
         let done = *state == ConversationState::Done;
         match checkout {
-            Some(checkout) if done && self.waits_for_user(checkout) => self.gate.await_user(project, task),
+            Some(checkout) if done && self.waits_for_user(checkout) => {
+                self.gate.await_user(project, task);
+                // The last one may have been settled just before the gate began to wait for it.
+                self.on_settled(checkout);
+            }
             _ => self.gate.observe(project, task, state),
         }
         if done && let Some(checkout) = checkout {

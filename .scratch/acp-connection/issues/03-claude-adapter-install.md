@@ -15,3 +15,5 @@
 ## Comments
 
 2026-12-28: `crates/adrhub-agent/src/acp/adapter.rs`, installed in the app's data folder under `acp-adapter/`. The lowest `claude` is 2.1.327, from the adapter's own `package.json`; Headless keeps its own, higher minimum. Older adapter versions are left on disk when the pin changes.
+
+Known limit: the download's progress is shown in the Chat only. A first Reconcile shows "Reconciling…" while it downloads.

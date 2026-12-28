@@ -106,6 +106,8 @@ pub enum SessionEvent {
     /// The limits are confirmed; messages are now sent.
     Ready { session_id: String },
     Text(String),
+    /// The Agent has started using a tool; [`SessionEvent::Tool`] may follow with its target.
+    Working,
     Tool { name: String, target: Option<String> },
     PermissionRequested(PermissionRequest),
     TurnEnded { interrupted: bool },
@@ -306,7 +308,10 @@ impl Shared {
                 match target {
                     Some(_) => self.emit(SessionEvent::Tool { name, target }),
                     // Its input may follow in an update.
-                    None => drop(self.unnamed_tools.lock().unwrap().insert(call.tool_call_id.to_string(), name)),
+                    None => {
+                        self.unnamed_tools.lock().unwrap().insert(call.tool_call_id.to_string(), name);
+                        self.emit(SessionEvent::Working);
+                    }
                 }
             }
             SessionUpdate::ToolCallUpdate(update) if ours => {

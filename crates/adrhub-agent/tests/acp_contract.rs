@@ -169,6 +169,7 @@ impl Run {
             match self.events.recv_timeout(TURN_LIMIT).expect("a reply in time") {
                 SessionEvent::Text(t) => reply.push_str(&t),
                 SessionEvent::Tool { name, target } => tools.push(format!("{name} {}", target.unwrap_or_default())),
+                SessionEvent::Working => {}
                 SessionEvent::TurnEnded { .. } => break,
                 other => panic!("unexpected: {other:?}"),
             }
@@ -239,7 +240,7 @@ fn works_stops_and_resumes(agent: AgentKind) {
     loop {
         match run.events.recv_timeout(TURN_LIMIT).unwrap() {
             SessionEvent::TurnEnded { interrupted } => break assert!(interrupted),
-            SessionEvent::Text(_) => {}
+            SessionEvent::Text(_) | SessionEvent::Working => {}
             other => panic!("unexpected: {other:?}"),
         }
     }

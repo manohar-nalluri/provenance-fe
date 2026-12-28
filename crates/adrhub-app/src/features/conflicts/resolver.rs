@@ -5,11 +5,12 @@
 use std::{
     fmt::Write as _,
     path::PathBuf,
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-use adrhub_agent::{Agent, ConversationEvent, ConversationState, Project, ProjectId};
+use adrhub_agent::{Agent, ConversationEvent, ConversationState, Project, ProjectId, Started};
 use adrhub_mcp::{AdrDoc, Choice, conflict::ConflictDoc, conflict::ConflictKind};
 use async_channel::TryRecvError;
 use serde_json::Value;
@@ -75,17 +76,35 @@ impl AgentConflictResolver {
         self
     }
 
+    /// Starts the Task, waiting no longer than the limit: the first start over ACP may have to
+    /// download the adapter, which goes on in the background for the next Sync.
+    fn start(&self, project: Project, prompt: &str) -> Result<Started, String> {
+        let (tell, started) = mpsc::channel();
+        let (agent, prompt) = (self.agent.clone(), prompt.to_owned());
+        thread::Builder::new()
+            .name("conflict-start".into())
+            .spawn(move || {
+                let result = agent.start_toolless_task(project, &prompt);
+                if let Err(mpsc::SendError(Ok(late))) = tell.send(result) {
+                    // Nobody waits for its answer any more.
+                    let _ = agent.cancel(&late.id);
+                }
+            })
+            .map_err(|error| format!("the Agent could not start: {error}"))?;
+        match started.recv_timeout(self.wait) {
+            Ok(result) => result.map_err(|error| format!("the Agent could not start: {error}")),
+            Err(_) => Err("the Agent was not ready in time".to_owned()),
+        }
+    }
+
     // ADR: Sam-ADR-014
     fn ask(&self, prompt: &str) -> Result<String, String> {
         let project = Project {
             id: ProjectId(RESOLVER_PROJECT.into()),
             working_folder: self.workspace.clone(),
         };
-        let started = self
-            .agent
-            .start_toolless_task(project, prompt)
-            .map_err(|error| format!("the Agent could not start: {error}"))?;
         let deadline = Instant::now() + self.wait;
+        let started = self.start(project, prompt)?;
         let mut text = String::new();
         let outcome = loop {
             if Instant::now() >= deadline {
@@ -594,6 +613,38 @@ mod tests {
         assert!(matches!(resolver.decide(&conflict()), Verdict::Unresolved { reason } if reason.contains("lost")));
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(agent.launches().len(), 1);
+    }
+
+    /// A download that takes longer than the limit.
+    struct SlowDownload;
+
+    impl adrhub_agent::acp::adapter::Download for SlowDownload {
+        fn open(&self, _: &str) -> Result<(Box<dyn std::io::Read>, Option<u64>), String> {
+            thread::sleep(Duration::from_secs(2));
+            Err("too slow".into())
+        }
+    }
+
+    #[test]
+    fn getting_the_adapter_does_not_hold_sync_up_past_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(FakeAcpAgent::default());
+        let mcp = McpServer {
+            url: "http://127.0.0.1:7419/mcp".into(),
+            task_header: adrhub_mcp::TASK_HEADER.into(),
+            project_header: adrhub_mcp::PROJECT_HEADER.into(),
+            permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
+        };
+        let mut config = AgentConfig::new(agent.clone(), mcp);
+        config.connection = Connection::Acp;
+        let release = adrhub_agent::acp::adapter::Release::pinned();
+        config.adapter = Arc::new(Adapter::new(dir.path(), release, Arc::new(SlowDownload)));
+        let resolver = AgentConflictResolver::new(Agent::new(config).unwrap(), dir.path().to_owned())
+            .with_wait(Duration::from_millis(100));
+        let started = Instant::now();
+        assert!(matches!(resolver.decide(&conflict()), Verdict::Unresolved { reason } if reason.contains("in time")));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(agent.launches().is_empty());
     }
 
     #[test]

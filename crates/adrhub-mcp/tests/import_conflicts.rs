@@ -252,3 +252,30 @@ async fn a_mark_the_user_could_not_settle_is_refused() {
     }
     assert!(open(&env).await.is_empty());
 }
+
+#[tokio::test]
+async fn two_files_that_clash_with_the_same_record_can_both_be_used() {
+    let mut env = TestEnv::new().await;
+    let repo = setup(&mut env).await;
+    std::fs::write(repo.join("docs/adr/0003-orders.md"), "title: Orders\n").unwrap();
+    let hub = hub_record(&env, &repo).await;
+    mark(&env, &repo, json!({"clashes_with": hub})).await;
+    let second = json!({"clashes_with": hub, "functional_name": "orders-in-postgres", "title": "Orders in Postgres"});
+    let task = env.connect_as_acp_task("task-1").await;
+    call(&task, "mark_conflict", record(&repo, "docs/adr/0003-orders.md", second)).await.ok();
+    for conflict in open(&env).await {
+        settle(&env, &repo, &conflict.id, "use_repo").await.ok();
+    }
+    assert_eq!(
+        records(&env, &repo).await,
+        [
+            ("orders-in-postgres".into(), "accepted".into()),
+            ("use-mongo".into(), "superseded".into()),
+            ("use-postgres".into(), "accepted".into()),
+        ]
+    );
+    // A record that is already Superseded is no longer something to clash with.
+    std::fs::write(repo.join("docs/adr/0004-late.md"), "title: Late\n").unwrap();
+    let late = record(&repo, "docs/adr/0004-late.md", json!({"clashes_with": hub}));
+    assert!(call(&task, "mark_conflict", late).await.err().contains("already Superseded"));
+}

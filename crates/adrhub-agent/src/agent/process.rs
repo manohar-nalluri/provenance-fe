@@ -27,7 +27,7 @@ impl Agent {
             )?),
         };
         conversation.next_generation += 1;
-        conversation.process = Some(Live { generation, link, handoff: None, outcome: None, cancelled: false, session: None });
+        conversation.process = Some(Live { generation, link, handoff: None, outcome: None, cancelled: false, ready: false, session: None });
         Ok(())
     }
 
@@ -71,10 +71,12 @@ impl Shared {
         match report {
             Report::Ready { session_id } => {
                 if let Some(live) = c.process.as_mut() {
+                    live.ready = true;
                     live.session = Some(session_id);
                 }
             }
             Report::Text(text) => c.emit(ConversationEvent::TextDelta(text)),
+            Report::Working => {}
             Report::Tool { name, target } => c.emit(ConversationEvent::ToolActivity { tool: name, target }),
             Report::PermissionRequested(request) => c.emit(ConversationEvent::PermissionRequested(request)),
             Report::TurnEnded { interrupted, outcome } => {
@@ -102,7 +104,7 @@ impl Shared {
     }
 
     fn on_exit(self: &Arc<Self>, c: &mut Conversation, clean: bool, kind: FailureKind, reason: String) {
-        let live = c.process.take().expect("live process");
+        let Some(live) = c.process.take() else { return };
         if let Some(tool_use_id) = &live.handoff {
             if let Err(e) = hook::remove_handoff(&self.config.answers_dir, tool_use_id) {
                 c.emit(ConversationEvent::Error(format!("could not remove handed-over Answers: {e}")));

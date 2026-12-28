@@ -25,7 +25,7 @@ pub struct ConversationRecord {
     pub kind: ConversationKind,
     /// What the Conversation started as, so a Task stays recognisable after that.
     pub started_as: ConversationKind,
-    // Records from before Connections existed have none of the next four.
+    // Records from before Connections existed have none of the next six.
     #[serde(default)]
     pub agent: AgentKind,
     #[serde(default)]
