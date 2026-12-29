@@ -20,7 +20,7 @@ use serde::{Serialize, de::DeserializeOwned};
 const SCHEMA: &str = include_str!("schema.sql");
 
 /// The document tables `schema.sql` creates: the only names ever put into SQL text.
-const COLLECTIONS: [&str; 8] = [
+const COLLECTIONS: [&str; 9] = [
     "users",
     "projects",
     "links",
@@ -29,6 +29,7 @@ const COLLECTIONS: [&str; 8] = [
     "concepts",
     "reconciliation_log",
     "conflicts",
+    "import_conflicts",
 ];
 
 /// Where an earlier version of the file kept the Concept Glossary (see

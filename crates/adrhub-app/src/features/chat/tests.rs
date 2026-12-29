@@ -31,6 +31,14 @@ fn agent(driver: &Arc<FakeDriver>) -> Agent {
 /// An Agent whose Conversation records live in `records`, so a second one picks them up
 /// the way the app does after a restart.
 fn agent_with(driver: &Arc<FakeDriver>, records: Option<&Path>) -> Agent {
+    let mut config = agent_config(driver);
+    if let Some(dir) = records {
+        config.records = Arc::new(adrhub_agent::records::JsonFileRecordStore::new(dir));
+    }
+    Agent::new(config).unwrap()
+}
+
+fn agent_config(driver: &Arc<impl adrhub_agent::driver::ProcessDriver + 'static>) -> AgentConfig {
     let mut config = AgentConfig::new(
         driver.clone(),
         McpServer {
@@ -41,10 +49,8 @@ fn agent_with(driver: &Arc<FakeDriver>, records: Option<&Path>) -> Agent {
         },
     );
     config.program = "claude".into();
-    if let Some(dir) = records {
-        config.records = Arc::new(adrhub_agent::records::JsonFileRecordStore::new(dir));
-    }
-    Agent::new(config).unwrap()
+    config.adapter = Arc::new(adrhub_agent::acp::adapter::Adapter::at("claude-agent-acp"));
+    config
 }
 
 fn selection(path: &str) -> Selection {
@@ -467,4 +473,170 @@ fn clicking_the_empty_input_should_keep_the_placeholder_and_caret_in_view(cx: &m
     let (offset, max) = pane.read_with(vcx, |p, _| (p.scroll_input.offset(), p.scroll_input.max_offset()));
     assert_eq!(max.y, gpui::px(0.0), "the placeholder wraps and overflows the one-line box");
     assert_eq!(offset.y, gpui::px(0.0), "the box scrolled away from the caret");
+}
+
+#[gpui::test]
+fn a_chat_over_acp_streams_its_reply_and_picks_up_after_a_restart(cx: &mut TestAppContext) {
+    use adrhub_agent::{Connection, fake_acp::{FakeAcpAgent, Step}};
+    let records = TempDir::new().unwrap();
+    let chats = TempDir::new().unwrap();
+    let store = ChatStore::new(chats.path(), "sam@example.com");
+    let acp = Arc::new(FakeAcpAgent::with_turns([
+        vec![Step::Tool { title: "Read".into(), input: serde_json::json!({"file_path": "a.md"}) }, Step::text("Hello.")],
+        vec![Step::text("Still here.")],
+    ]));
+    let start = |connection| {
+        let mut config = agent_config(&acp);
+        config.connection = connection;
+        config.records = Arc::new(adrhub_agent::records::JsonFileRecordStore::new(records.path()));
+        Agent::new(config).unwrap()
+    };
+    let pane = open(cx, Ok(start(Connection::Acp)), Some(store.clone()));
+    select(cx, &pane, Some("/r/shop"));
+    send(cx, &pane, "Hi");
+    settle(cx, &pane, turn_over);
+    let entries = pane.read_with(cx, |p, _| p.transcript().unwrap().entries.clone());
+    assert_eq!(
+        entries,
+        [
+            Entry::User("Hi".into()),
+            Entry::Tool { tool: "Read".into(), target: Some("a.md".into()) },
+            Entry::Agent("Hello.".into()),
+        ]
+    );
+
+    // After a restart the Chat stays on ACP, although new ones would use Headless.
+    let pane = open(cx, Ok(start(Connection::Headless)), Some(store));
+    select(cx, &pane, Some("/r/shop"));
+    send(cx, &pane, "Are you there?");
+    settle(cx, &pane, |p| turn_over(p) && p.transcript().unwrap().entries.len() > 4);
+    let last = pane.read_with(cx, |p, _| p.transcript().unwrap().entries.last().cloned());
+    assert_eq!(last, Some(Entry::Agent("Still here.".into())));
+    assert_eq!(acp.params("session/resume")[0]["sessionId"], "session-1");
+}
+
+/// 84 of 200 bytes arrive, then the connection breaks.
+struct BrokenDownload;
+
+impl adrhub_agent::acp::adapter::Download for BrokenDownload {
+    fn open(&self, _: &str) -> Result<(Box<dyn std::io::Read>, Option<u64>), String> {
+        Ok((Box::new(BrokenBody { sent: false }), Some(200)))
+    }
+}
+
+struct BrokenBody {
+    sent: bool,
+}
+
+impl std::io::Read for BrokenBody {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        if std::mem::replace(&mut self.sent, true) {
+            return Err(std::io::Error::other("connection lost"));
+        }
+        Ok(84)
+    }
+}
+
+#[gpui::test]
+fn getting_the_acp_adapter_shows_progress_and_a_failure_is_explained(cx: &mut TestAppContext) {
+    use adrhub_agent::{Connection, acp::adapter::{Adapter, Release}};
+    let dir = TempDir::new().unwrap();
+    let mut config = agent_config(&Arc::new(FakeDriver::new()));
+    config.connection = Connection::Acp;
+    config.adapter = Arc::new(Adapter::new(dir.path(), Release::pinned(), Arc::new(BrokenDownload)));
+    let pane = open(cx, Ok(Agent::new(config).unwrap()), None);
+    select(cx, &pane, Some("/r/shop"));
+    let shown = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = shown.clone();
+    let _watching = cx.update(|cx| {
+        cx.observe(&pane, move |pane, cx| seen.borrow_mut().push(pane.read(cx).preparing().map(String::from)))
+    });
+
+    send(cx, &pane, "Hello");
+    settle(cx, &pane, turn_over);
+
+    let shown = shown.borrow();
+    assert!(shown.contains(&Some(format!("{PREPARING_LABEL} 0%"))), "{shown:?}");
+    assert!(shown.contains(&Some(format!("{PREPARING_LABEL} 42%"))), "{shown:?}");
+    assert_eq!(shown.last(), Some(&None));
+    let last = pane.read_with(cx, |p, _| p.transcript().unwrap().entries.last().cloned());
+    assert!(matches!(&last, Some(Entry::Error(why)) if why.contains("could not download the Claude adapter")), "{last:?}");
+}
+
+#[gpui::test]
+fn a_reply_that_broke_off_offers_a_retry_that_sends_the_message_again_once(cx: &mut TestAppContext) {
+    use adrhub_agent::{Connection, fake_acp::{FakeAcpAgent, Step}};
+    let acp = Arc::new(FakeAcpAgent::with_turns([vec![Step::text("Beca"), Step::Exit], vec![Step::text("Because.")]]));
+    let mut config = agent_config(&acp);
+    config.connection = Connection::Acp;
+    let pane = open(cx, Ok(Agent::new(config).unwrap()), None);
+    select(cx, &pane, Some("/r/shop"));
+    send(cx, &pane, "Why?");
+    settle(cx, &pane, |p| p.can_retry());
+
+    pane.update(cx, |p, cx| {
+        p.retry(cx);
+        assert!(!p.can_retry() && p.is_running());
+        p.retry(cx);
+    });
+    settle(cx, &pane, |p| !p.is_running());
+    let entries = pane.read_with(cx, |p, _| p.transcript().unwrap().entries.clone());
+    assert_eq!(entries.iter().filter(|e| matches!(e, Entry::User(_))).count(), 1, "the message is not shown twice");
+    assert_eq!(entries.last(), Some(&Entry::Agent("Because.".into())));
+    assert_eq!(acp.params("session/prompt").len(), 2);
+    assert!(!pane.read_with(cx, |p, _| p.can_retry()));
+}
+
+#[test]
+fn waiting_to_try_again_is_shown_until_something_happens() {
+    let mut t = Transcript::default();
+    t.push_user("Why?");
+    t.apply(ConversationEvent::Retrying { attempt: 2, of: 3, after: Duration::from_secs(30) });
+    assert_eq!(t.waiting.as_deref(), Some("Connection lost. Trying again in 30 s (2 of 3)…"));
+    assert!(t.running);
+    t.apply(ConversationEvent::TextDelta("Because".into()));
+    assert_eq!(t.waiting, None);
+}
+
+/// Runs Claude Code as scripted; Antigravity is not installed.
+struct OnlyClaude(Arc<adrhub_agent::fake_acp::FakeAcpAgent>);
+
+impl adrhub_agent::driver::ProcessDriver for OnlyClaude {
+    fn spawn(&self, spec: &adrhub_agent::driver::LaunchSpec) -> Result<adrhub_agent::driver::Spawned, adrhub_agent::driver::SpawnError> {
+        self.0.spawn(spec)
+    }
+
+    fn run(&self, program: &Path, args: &[&str]) -> Result<adrhub_agent::driver::CommandOutput, adrhub_agent::driver::SpawnError> {
+        if program == Path::new("agy") {
+            return Err(adrhub_agent::driver::SpawnError::NotFound("agy".into()));
+        }
+        self.0.run(program, args)
+    }
+}
+
+#[gpui::test]
+fn choosing_another_agent_checks_it_for_new_chats_and_leaves_an_existing_chat_alone(cx: &mut TestAppContext) {
+    use adrhub_agent::{AgentChoice, AgentKind, Connection, fake_acp::{FakeAcpAgent, Step}};
+    let acp = Arc::new(FakeAcpAgent::with_turns([vec![Step::text("One")], vec![Step::text("Two")]]));
+    let mut config = agent_config(&Arc::new(OnlyClaude(acp)));
+    config.connection = Connection::Acp;
+    config.antigravity.program = "agy".into();
+    let agent = Agent::new(config).unwrap();
+    let pane = open(cx, Ok(agent.clone()), None);
+    select(cx, &pane, Some("/r/shop"));
+    send(cx, &pane, "1");
+    settle(cx, &pane, turn_over);
+
+    agent.choose(AgentChoice { agent: AgentKind::Antigravity, connection: Connection::Acp });
+    pane.update(cx, |p, cx| p.agent_changed(cx));
+    assert_eq!(pane.read_with(cx, |p, _| p.agent_kind()), Some(AgentKind::ClaudeCode));
+    assert!(pane.read_with(cx, |p, _| p.can_send()), "its own Agent still works");
+    send(cx, &pane, "2");
+    settle(cx, &pane, |p| p.transcript().is_some_and(|t| !t.running && t.entries.len() == 4));
+
+    select(cx, &pane, Some("/r/bank"));
+    settle(cx, &pane, |p| *p.availability() != Availability::Checking);
+    assert_eq!(pane.read_with(cx, |p, _| p.agent_kind()), Some(AgentKind::Antigravity));
+    let availability = pane.read_with(cx, |p, _| p.availability().clone());
+    assert!(matches!(&availability, Availability::Unavailable(why) if why.contains("Antigravity is not installed")), "{availability:?}");
 }

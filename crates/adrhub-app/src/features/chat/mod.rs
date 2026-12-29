@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use adrhub_agent::{Agent, AgentError, ConversationEvent, ConversationId, Events, Project, ProjectId};
+use adrhub_agent::{acp::adapter::Progress, Agent, AgentError, AgentKind, ConversationEvent, ConversationId, Events, Project, ProjectId};
 use gpui::{AppContext, Context, FocusHandle, ScrollHandle, Task, Window};
 
 use self::draft::Draft;
@@ -31,8 +31,10 @@ pub const INPUT_PLACEHOLDER: &str = "Ask about this repository…";
 pub const NEW_CHAT_LABEL: &str = "New chat";
 pub const SEND_LABEL: &str = "Send";
 pub const STOP_LABEL: &str = "Stop";
-pub const CHECKING_LABEL: &str = "Checking Claude Code…";
+pub const RETRY_LABEL: &str = "Retry";
+pub const CHECKING_LABEL: &str = "Checking the Agent…";
 pub const THINKING_LABEL: &str = "Thinking…";
+pub const PREPARING_LABEL: &str = "Getting the Claude adapter (first use only)…";
 
 /// Whether the Agent can be used at all on this Mac.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +56,12 @@ pub struct Selection {
 #[derive(Default)]
 struct Chat {
     conversation: Option<ConversationId>,
+    /// The Agent its Conversation runs, once it has one.
+    agent: Option<AgentKind>,
     transcript: Transcript,
     draft: Draft,
+    /// Shown instead of "Thinking…" while the Agent is being made ready.
+    preparing: Option<String>,
     /// Forwards the Conversation's events while it is followed.
     pump: Option<Task<()>>,
     sending: Option<Task<()>>,
@@ -86,8 +92,10 @@ impl ChatPane {
             .unwrap_or_default()
             .into_iter()
             .map(|(path, saved)| {
+                let conversation = saved.conversation.map(ConversationId);
                 let chat = Chat {
-                    conversation: saved.conversation.map(ConversationId),
+                    agent: agent.as_ref().ok().and_then(|agent| agent_of(agent, conversation.as_ref())),
+                    conversation,
                     transcript: saved.transcript,
                     ..Chat::default()
                 };
@@ -97,18 +105,7 @@ impl ChatPane {
         let (agent, availability, checking) = match agent {
             Err(why) => (None, Availability::Unavailable(format!("The Agent is unavailable: {why}")), None),
             Ok(agent) => {
-                let probe = agent.clone();
-                let check = cx.background_spawn(async move { probe.check_installation().map(|_| ()) });
-                let task = cx.spawn(async move |this, cx| {
-                    let result = check.await;
-                    let _ = this.update(cx, |pane, cx| {
-                        pane.availability = match result {
-                            Ok(()) => Availability::Ready,
-                            Err(e) => Availability::Unavailable(e.to_string()),
-                        };
-                        cx.notify();
-                    });
-                });
+                let task = check(&agent, cx);
                 (Some(agent), Availability::Checking, Some(task))
             }
         };
@@ -126,8 +123,27 @@ impl ChatPane {
         }
     }
 
+    /// Whether the Selected repository's Chat can go on. One that runs another Agent than new
+    /// Chats do is not held up by theirs; sending checks its own.
     pub fn availability(&self) -> &Availability {
-        &self.availability
+        match (&self.agent, self.current().and_then(|chat| chat.agent)) {
+            (Some(agent), Some(own)) if own != agent.agent_kind() => &Availability::Ready,
+            _ => &self.availability,
+        }
+    }
+
+    /// The Agent the Selected repository's Chat runs, or would.
+    pub fn agent_kind(&self) -> Option<AgentKind> {
+        self.current().and_then(|chat| chat.agent).or(self.agent.as_ref().map(Agent::agent_kind))
+    }
+
+    /// Call after the User chose another Agent for new Chats.
+    pub fn agent_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(agent) = &self.agent {
+            self._checking = Some(check(agent, cx));
+            self.availability = Availability::Checking;
+            cx.notify();
+        }
     }
 
     pub fn selection(&self) -> Option<&Selection> {
@@ -146,6 +162,11 @@ impl ChatPane {
     /// The Selected repository's Current Chat, if it has said anything.
     pub fn transcript(&self) -> Option<&Transcript> {
         self.current().map(|chat| &chat.transcript)
+    }
+
+    /// What is being made ready before the Agent can answer, if anything.
+    pub fn preparing(&self) -> Option<&str> {
+        self.current().and_then(|chat| chat.preparing.as_deref().or(chat.transcript.waiting.as_deref()))
     }
 
     pub fn draft(&self) -> &str {
@@ -182,7 +203,7 @@ impl ChatPane {
 
     /// Whether the caret is drawn: the box can take text and has the keyboard focus.
     pub fn caret_shown(&self, window: &Window) -> bool {
-        self.selection.is_some() && self.availability == Availability::Ready && self.focus.is_focused(window)
+        self.selection.is_some() && *self.availability() == Availability::Ready && self.focus.is_focused(window)
     }
 
     fn selected_path(&self) -> Option<PathBuf> {
@@ -199,7 +220,7 @@ impl ChatPane {
 
     /// Whether the User can type and send right now.
     pub fn can_send(&self) -> bool {
-        self.selection.is_some() && self.availability == Availability::Ready && !self.is_running()
+        self.selection.is_some() && *self.availability() == Availability::Ready && !self.is_running()
     }
 
     /// Sends the draft.
@@ -217,16 +238,60 @@ impl ChatPane {
         let (Some(selection), Some(agent)) = (self.selection.clone(), self.agent.clone()) else {
             return;
         };
-        let path = selection.path.clone();
-        let chat = self.chats.entry(path.clone()).or_default();
+        let chat = self.chats.entry(selection.path.clone()).or_default();
         chat.transcript.push_user(&text);
         chat.draft = Draft::default();
         self.marked = None;
+        self.deliver(selection, agent, text, cx);
+    }
+
+    /// Whether the User may send their last message again, because its turn broke off.
+    pub fn can_retry(&self) -> bool {
+        self.can_send() && self.current().is_some_and(|chat| chat.transcript.can_retry)
+    }
+
+    /// Sends the last message of the Selected repository's Current Chat again.
+    pub fn retry(&mut self, cx: &mut Context<Self>) {
+        if !self.can_retry() {
+            return;
+        }
+        let (Some(selection), Some(agent)) = (self.selection.clone(), self.agent.clone()) else {
+            return;
+        };
+        let Some(chat) = self.chats.get_mut(&selection.path) else {
+            return;
+        };
+        let Some(text) = chat.transcript.last_message().map(str::to_owned) else {
+            return;
+        };
+        chat.transcript.begin_turn();
+        self.deliver(selection, agent, text, cx);
+    }
+
+    /// Hands `text` to the Agent off the UI thread.
+    fn deliver(&mut self, selection: Selection, agent: Agent, text: String, cx: &mut Context<Self>) {
+        let path = selection.path.clone();
+        let chat = self.chats.entry(path.clone()).or_default();
         let conversation = chat.conversation.clone();
         let followed = chat.pump.is_some();
         let project = Project { id: selection.project, working_folder: path.clone() };
-        let job = cx.background_spawn(async move { open_and_send(&agent, conversation, followed, project, &text) });
+        let (tell, progress) = async_channel::unbounded();
+        let job = cx.background_spawn(async move {
+            let on_progress = |p| {
+                let _ = tell.try_send(p);
+            };
+            open_and_send(&agent, conversation, followed, project, &text, &on_progress)
+        });
         chat.sending = Some(cx.spawn(async move |this, cx| {
+            // Ends when the job does: it owns the sender.
+            while let Ok(progress) = progress.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    if let Some(chat) = pane.chats.get_mut(&path) {
+                        chat.preparing = Some(preparing_label(progress));
+                        cx.notify();
+                    }
+                });
+            }
             let opened = job.await;
             let _ = this.update(cx, |pane, cx| pane.sent(&path, opened, cx));
         }));
@@ -240,8 +305,10 @@ impl ChatPane {
             return;
         };
         chat.sending = None;
+        chat.preparing = None;
         if let Some(id) = opened.conversation {
             chat.conversation = Some(id.clone());
+            chat.agent = opened.agent;
             if let Some(events) = opened.events {
                 chat.pump = Some(follow(path.to_owned(), id, events, cx));
             }
@@ -349,9 +416,38 @@ impl ChatPane {
 /// What opening a Chat and sending to it produced.
 struct Opened {
     conversation: Option<ConversationId>,
+    /// The Agent that Conversation runs.
+    agent: Option<AgentKind>,
     /// A fresh event stream, when the Chat was not already followed.
     events: Option<Events>,
     result: Result<(), AgentError>,
+}
+
+fn agent_of(agent: &Agent, conversation: Option<&ConversationId>) -> Option<AgentKind> {
+    conversation.and_then(|id| agent.conversation(id)).map(|record| record.agent)
+}
+
+/// Checks off the UI thread whether new Chats can run.
+fn check(agent: &Agent, cx: &mut Context<ChatPane>) -> Task<()> {
+    let probe = agent.pinned();
+    let check = cx.background_spawn(async move { probe.check_installation().map(|_| ()) });
+    cx.spawn(async move |this, cx| {
+        let result = check.await;
+        let _ = this.update(cx, |pane, cx| {
+            pane.availability = match result {
+                Ok(()) => Availability::Ready,
+                Err(e) => Availability::Unavailable(e.to_string()),
+            };
+            cx.notify();
+        });
+    })
+}
+
+fn preparing_label(progress: Progress) -> String {
+    match progress.total {
+        Some(total) if total > 0 => format!("{PREPARING_LABEL} {}%", progress.done * 100 / total),
+        _ => PREPARING_LABEL.to_owned(),
+    }
 }
 
 /// Starts the Chat or picks up a saved one, then sends `text`. Blocking; runs off the UI.
@@ -361,8 +457,14 @@ fn open_and_send(
     followed: bool,
     project: Project,
     text: &str,
+    on_progress: &dyn Fn(Progress),
 ) -> Opened {
+    // One Agent from here on, even if the User picks another meanwhile.
+    let agent = &agent.pinned();
     let known = conversation.filter(|id| agent.conversation(id).is_some());
+    if let Err(e) = agent.prepare(known.as_ref(), on_progress) {
+        return Opened { conversation: None, agent: None, events: None, result: Err(e) };
+    }
     let opened = match known {
         Some(id) if followed => Ok((id, None)),
         Some(id) => agent.subscribe(&id).map(|events| (id, Some(events))),
@@ -372,9 +474,9 @@ fn open_and_send(
     match opened {
         Ok((id, events)) => {
             let result = agent.send(&id, text);
-            Opened { conversation: Some(id), events, result }
+            Opened { agent: agent_of(agent, Some(&id)), conversation: Some(id), events, result }
         }
-        Err(e) => Opened { conversation: None, events: None, result: Err(e) },
+        Err(e) => Opened { conversation: None, agent: None, events: None, result: Err(e) },
     }
 }
 

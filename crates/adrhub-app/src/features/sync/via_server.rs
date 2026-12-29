@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use adrhub_mcp::{APP_HEADER, Choice};
+use adrhub_mcp::{APP_HEADER, Choice, ImportChoice};
 use rmcp::{
     ServiceExt,
     model::CallToolRequestParams,
@@ -59,6 +59,10 @@ pub fn resolve_conflict_args(repo: &Path, conflict_id: &str, choice: Choice, rea
         map.insert("reason".to_owned(), Value::String(reason.to_owned()));
     }
     args
+}
+
+pub fn settle_import_conflict_args(repo: &Path, id: &str, choice: ImportChoice) -> Value {
+    json!({ "repo_path": repo, "conflict_id": id, "choice": choice.as_str() })
 }
 
 pub fn set_status_args(repo: &Path, adr_id: &str, status: &str) -> Value {

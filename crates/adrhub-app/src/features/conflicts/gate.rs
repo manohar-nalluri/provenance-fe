@@ -1,4 +1,5 @@
-//! Holds a Project's Initial Upload until its reconciliation Task is Done.
+//! Holds a Project's Initial Upload until its reconciliation Task is Done and the User has
+//! settled every Import conflict it left (adrhub-mcp ADR 0015).
 //!
 //! A stand-in until the real Initial Upload exists: it calls `on_release` once the
 //! Project may be uploaded. With a file, the gate survives the app quitting, so a
@@ -17,6 +18,9 @@ pub enum GateStatus {
     NotStarted,
     /// The reconciliation Task (`task`) is not Done; the Initial Upload waits.
     Held { task: ConversationId },
+    /// The Task (`task`) is Done, but the User must still settle Import conflicts; the Initial
+    /// Upload waits.
+    AwaitingUser { task: ConversationId },
     /// The reconciliation Task finished; the Initial Upload may run.
     Released,
 }
@@ -51,14 +55,19 @@ impl InitialUploadGate {
         self.status(project) == GateStatus::Released
     }
 
-    /// Projects held by a reconciliation Task, with that Task.
+    /// Whether the Project's Initial Upload must wait.
+    pub fn holds(&self, project: &ProjectId) -> bool {
+        matches!(self.status(project), GateStatus::Held { .. } | GateStatus::AwaitingUser { .. })
+    }
+
+    /// Projects whose Initial Upload is held, with the reconciliation Task it is held for.
     pub(super) fn held(&self) -> Vec<(ProjectId, ConversationId)> {
         self.projects
             .lock()
             .unwrap()
             .iter()
             .filter_map(|(p, s)| match s {
-                GateStatus::Held { task } => Some((p.clone(), task.clone())),
+                GateStatus::Held { task } | GateStatus::AwaitingUser { task } => Some((p.clone(), task.clone())),
                 _ => None,
             })
             .collect()
@@ -69,6 +78,26 @@ impl InitialUploadGate {
         let mut projects = self.projects.lock().unwrap();
         projects.insert(project.clone(), GateStatus::Held { task });
         self.save(&projects);
+    }
+
+    /// The Task is Done but left Import conflicts: hold until [`Self::settled`].
+    pub(super) fn await_user(&self, project: &ProjectId, task: &ConversationId) {
+        let mut projects = self.projects.lock().unwrap();
+        if projects.get(project) == Some(&GateStatus::Held { task: task.clone() }) {
+            projects.insert(project.clone(), GateStatus::AwaitingUser { task: task.clone() });
+            self.save(&projects);
+        }
+    }
+
+    /// The User has settled every Import conflict. Releases only a Project that waited for that.
+    pub(super) fn settled(&self, project: &ProjectId) {
+        {
+            let mut projects = self.projects.lock().unwrap();
+            let Some(GateStatus::AwaitingUser { .. }) = projects.get(project) else { return };
+            projects.insert(project.clone(), GateStatus::Released);
+            self.save(&projects);
+        }
+        (self.on_release)(project);
     }
 
     /// Follow the Task's state. Only Done releases; Cancelled, Failed or Expired keep

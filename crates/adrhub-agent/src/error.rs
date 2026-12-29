@@ -8,6 +8,18 @@ pub enum AgentError {
     TooOld { found: String, minimum: String },
     #[error("could not check the installed Claude Code: {0}")]
     Installation(String),
+    #[error("Antigravity is not installed. Install its command line tool `agy` from https://antigravity.google and try again.")]
+    AntigravityNotInstalled,
+    #[error("Antigravity is installed but not signed in. Run `agy login` in a terminal to sign in, then try again.")]
+    AntigravitySignedOut,
+    #[error("Antigravity {found} is too old; version {minimum} or newer is needed. Run `agy update` in a terminal.")]
+    AntigravityTooOld { found: String, minimum: String },
+    #[error("could not check the installed Antigravity: {0}")]
+    AntigravityInstallation(String),
+    #[error("could not download the Claude adapter: {0}. Check your internet connection and try again.")]
+    AdapterDownload(String),
+    #[error("the downloaded Claude adapter is not the expected one, so it was deleted and not run. Try again later.")]
+    AdapterChecksum,
     #[error("no such Conversation")]
     UnknownConversation,
     #[error("this Conversation already has an Agent running; only one may run at a time")]

@@ -338,21 +338,34 @@ impl TestEnv {
 
     /// A connection made for one of the Mac app's Tasks (sends the Task header).
     pub async fn connect_as_task(&self, task: &str) -> RunningService<RoleClient, Agent> {
-        self.connect_with_header(adrhub_mcp::TASK_HEADER, task).await
+        self.connect_with_headers(&[(adrhub_mcp::TASK_HEADER, task)]).await
+    }
+
+    /// A Task over ACP, which marks Import conflicts instead of asking (ADR 0015).
+    pub async fn connect_as_acp_task(&self, task: &str) -> RunningService<RoleClient, Agent> {
+        self.connect_with_headers(&[(adrhub_mcp::TASK_HEADER, task), (adrhub_mcp::IMPORT_CONFLICTS_HEADER, "1")])
+            .await
+    }
+
+    /// The Mac app's own connection.
+    pub async fn connect_as_app(&self) -> RunningService<RoleClient, Agent> {
+        self.connect_with_headers(&[(adrhub_mcp::APP_HEADER, "provenance")]).await
     }
 
     /// A connection made for one of the Mac app's Chats, pinned to `repo` (ADR 0008).
     pub async fn connect_pinned(&self, repo: &Path) -> RunningService<RoleClient, Agent> {
-        self.connect_with_header(adrhub_mcp::PROJECT_HEADER, repo.to_str().expect("utf-8 path"))
+        self.connect_with_headers(&[(adrhub_mcp::PROJECT_HEADER, repo.to_str().expect("utf-8 path"))])
             .await
     }
 
-    async fn connect_with_header(&self, name: &'static str, value: &str) -> RunningService<RoleClient, Agent> {
+    async fn connect_with_headers(&self, headers: &[(&'static str, &str)]) -> RunningService<RoleClient, Agent> {
         use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-        let headers = std::collections::HashMap::from([(
-            http::HeaderName::from_static(name),
-            http::HeaderValue::from_str(value).expect("header value"),
-        )]);
+        let headers: std::collections::HashMap<_, _> = headers
+            .iter()
+            .map(|(name, value)| {
+                (http::HeaderName::from_static(name), http::HeaderValue::from_str(value).expect("header value"))
+            })
+            .collect();
         let config = StreamableHttpClientTransportConfig::with_uri(self.url.as_str())
             .custom_headers(headers);
         Agent { roots: None }

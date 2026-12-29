@@ -617,6 +617,7 @@ fn left_panel(
     on_select: &dyn Fn(PathBuf) -> ClickHandler,
     on_sign_out: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_mcp_info: Option<ClickHandler>,
+    on_settings: Option<ClickHandler>,
 ) -> impl IntoElement {
     div()
         .debug_selector(|| "left-panel".to_owned())
@@ -663,7 +664,8 @@ fn left_panel(
         )
         .child(
             ProfileCard::new(model.profile, model.sign_out_label, on_sign_out)
-                .mcp_server(on_mcp_info),
+                .mcp_server(on_mcp_info)
+                .settings(on_settings),
         )
 }
 
@@ -1592,6 +1594,7 @@ fn middle_pane(
 ///     on_resolve: Runs with the conflict id and the User's choice.
 ///     search: The search box, drawn above the tabs while a repository is selected.
 ///     on_mcp_info: Opens the MCP server inspector; `None` hides the row that opens it.
+///     on_settings: Opens Settings; `None` hides the row that opens it.
 ///     mcp: The MCP server inspector, drawn in place of the ADR list while it is open.
 ///     knowledge: The Specs or Glossary list, drawn in place of the tabs and the ADR list.
 // ADR: Sam-ADR-014
@@ -1617,6 +1620,7 @@ pub fn view(
     handlers: ListHandlers,
     search: Option<AnyElement>,
     on_mcp_info: Option<ClickHandler>,
+    on_settings: Option<ClickHandler>,
     mcp: Option<AnyElement>,
     knowledge: Option<AnyElement>,
 ) -> impl IntoElement {
@@ -1632,7 +1636,7 @@ pub fn view(
         .flex()
         .bg(theme::bg())
         .text_color(theme::text())
-        .child(left_panel(left, selected, on_select, on_sign_out, on_mcp_info))
+        .child(left_panel(left, selected, on_select, on_sign_out, on_mcp_info, on_settings))
         .when_some(mcp, |window, mcp| window.child(mcp))
         .when(!mcp_open, |window| window.child(middle_pane(
             middle,
@@ -2065,6 +2069,7 @@ mod tests {
                 ListHandlers::noop(),
                 None,
                 None,
+                Some(Box::new(|_, _, _| {})),
                 None,
                 None,
             )
@@ -2173,6 +2178,15 @@ mod tests {
         let brand = cx.debug_bounds("brand-header").unwrap();
         assert_eq!(panel.top(), px(0.0));
         assert!(brand.top() >= px(theme::TITLE_BAR_HEIGHT), "{brand:?}");
+    }
+
+    #[gpui::test]
+    fn the_menu_should_offer_settings_and_close_when_it_is_clicked(cx: &mut TestAppContext) {
+        let (_, cx) = open_profile(cx, google_profile());
+        open_menu(cx);
+        let item = cx.debug_bounds("settings-open").unwrap();
+        cx.simulate_click(item.center(), Modifiers::none());
+        assert!(cx.debug_bounds("profile-menu").is_none());
     }
 
     #[gpui::test]

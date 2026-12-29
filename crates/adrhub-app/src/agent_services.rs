@@ -12,7 +12,14 @@
 //! - `answers/`: Answers handed to the question hook (owner-only, removed once used);
 //! - `conflict-resolver/`: the empty folder the Agent runs in when it settles a Sync conflict;
 //! - `waiting/`: what each waiting Task had seen, for the changed-files notice;
-//! - `initial-upload-gate.json`: which Projects' Initial Uploads are held.
+//! - `initial-upload-gate.json`: which Projects' Initial Uploads are held;
+//! - `acp-adapter/`: the Claude adapter the ACP Connection runs, downloaded when first used;
+//! - `antigravity/`: Antigravity's settings and history when the app runs it, apart from the
+//!   User's own;
+//! - `experiment-log.jsonl`: how each Conversation went, without its contents, to compare the
+//!   Connections (`adrhub_agent::experiment_log`); never uploaded;
+//! - `settings.json`: what the User chose in Settings: the Agent new Conversations run, and
+//!   whether Claude Code is reached over ACP instead of Headless (Manohar-ADR-005).
 
 use std::{
     fs, io,
@@ -25,7 +32,8 @@ use std::{
 };
 
 use adrhub_agent::{
-    driver::SystemDriver, records::JsonFileRecordStore, Agent, AgentConfig, AgentError, HookCommand, McpServer,
+    acp::adapter::Adapter, driver::SystemDriver, records::JsonFileRecordStore, Agent, AgentConfig, AgentChoice, AgentError, HookCommand,
+    McpServer,
 };
 
 use crate::features::conflicts::{
@@ -48,6 +56,7 @@ pub struct AgentServices {
     server: Option<EmbeddedServer>,
     /// The ADR Hub settings the server runs with, to start it again from the menu bar.
     config: adrhub_mcp::Config,
+    settings: SettingsFile,
 }
 
 struct EmbeddedServer {
@@ -92,6 +101,39 @@ pub fn data_dir() -> PathBuf {
     home.join("Library/Application Support/Provenance")
 }
 
+/// The User's choice in Settings, kept in the app's data folder.
+struct SettingsFile(PathBuf);
+
+impl SettingsFile {
+    fn in_folder(data_dir: &Path) -> Self {
+        Self(data_dir.join("settings.json"))
+    }
+
+    /// The defaults when there is no file, or one that cannot be read.
+    fn load(&self) -> AgentChoice {
+        let bytes = match fs::read(&self.0) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    eprintln!("provenance: could not read {}: {e}", self.0.display());
+                }
+                return AgentChoice::default();
+            }
+        };
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            eprintln!("provenance: {} is ignored: {e}", self.0.display());
+            AgentChoice::default()
+        })
+    }
+
+    /// In one step, so that a crash never leaves half a file.
+    fn save(&self, choice: AgentChoice) -> io::Result<()> {
+        let draft = self.0.with_extension("json.new");
+        fs::write(&draft, serde_json::to_vec_pretty(&choice)?)?;
+        fs::rename(draft, &self.0)
+    }
+}
+
 impl AgentServices {
     /// Start with the ADR Hub settings from the environment.
     pub fn start(data_dir: &Path) -> Result<Self, StartError> {
@@ -120,10 +162,20 @@ impl AgentServices {
             permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
         };
         let mut agent_config = AgentConfig::new(Arc::new(SystemDriver), mcp);
+        let settings = SettingsFile::in_folder(data_dir);
+        let choice = settings.load();
+        agent_config.agent = choice.agent;
+        agent_config.connection = choice.connection;
+        agent_config.antigravity.home = data_dir.join("antigravity");
+        agent_config.hub_tools = adrhub_mcp::tool_catalog().into_iter().map(|tool| tool.name).collect();
+        agent_config.adapter = Arc::new(Adapter::pinned(data_dir.join("acp-adapter")));
+        agent_config.experiment_log = Some(data_dir.join("experiment-log.jsonl"));
         agent_config.records = Arc::new(JsonFileRecordStore::new(data_dir.join("conversations")));
         agent_config.answers_dir = answers;
         // Enforcement Hooks in managed settings still run inside Tasks; this lets them skip.
         agent_config.task_env = Some(adrhub_mcp::claude_settings::TASK_ENV.into());
+        // Over ACP a Task marks what it cannot decide instead of asking (adrhub-mcp ADR 0015).
+        agent_config.acp_task_headers = vec![(adrhub_mcp::IMPORT_CONFLICTS_HEADER.into(), "1".into())];
         agent_config.hook = HookCommand { program: std::env::current_exe()?, args: vec!["agent-hook".into()] };
         agent_config.resume_notice =
             Some(Arc::new(ChangedAdrsNotice { dir: data_dir.join("waiting"), hub: hub.clone() }));
@@ -144,7 +196,14 @@ impl AgentServices {
             ticker.tick();
         })?;
 
-        Ok(Self { agent, gate, reconciliation, conflict_resolver, hub, server, config: server_config })
+        Ok(Self { agent, gate, reconciliation, conflict_resolver, hub, server, config: server_config, settings })
+    }
+
+    /// Saves what new Conversations run on and puts it to use at once.
+    pub fn choose_agent(&self, choice: AgentChoice) -> io::Result<()> {
+        self.settings.save(choice)?;
+        self.agent.choose(choice);
+        Ok(())
     }
 
     /// Where the ADR Hub server listens.
@@ -238,6 +297,8 @@ fn serve(config: adrhub_mcp::Config) -> Result<(String, Option<EmbeddedServer>),
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
+    use adrhub_agent::{AgentKind, Connection};
+
     use super::*;
 
     #[test]
@@ -251,6 +312,34 @@ mod tests {
         };
         let services = AgentServices::start_with(dir.path(), config).unwrap();
         assert!(services.runs_server());
+    }
+
+    #[test]
+    fn a_choice_is_used_at_once_and_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || {
+            let backend = adrhub_mcp::Backend::File(dir.path().join("local.db"));
+            AgentServices::start_with(dir.path(), adrhub_mcp::Config { backend, port: 0, git_global_config: None }).unwrap()
+        };
+        let services = start();
+        assert_eq!(services.agent.choice(), AgentChoice::default());
+        let choice = AgentChoice { agent: AgentKind::Antigravity, connection: Connection::Acp };
+        services.choose_agent(choice).unwrap();
+        assert_eq!(services.agent.choice(), choice);
+        drop(services);
+        assert_eq!(start().agent.choice(), choice);
+    }
+
+    #[test]
+    fn a_missing_or_damaged_settings_file_means_claude_code_on_headless() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = SettingsFile::in_folder(dir.path());
+        assert_eq!(file.load(), AgentChoice::default());
+        for text in ["not json", r#"{"agent": "hal"}"#, "{}"] {
+            fs::write(&file.0, text).unwrap();
+            assert_eq!(file.load(), AgentChoice::default(), "{text}");
+        }
+        assert_eq!(AgentChoice::default(), AgentChoice { agent: AgentKind::ClaudeCode, connection: Connection::Headless });
     }
 
     #[test]

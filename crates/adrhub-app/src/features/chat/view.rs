@@ -17,7 +17,7 @@ use gpui::{
 
 use super::{
     Availability, ChatPane, CHECKING_LABEL, Decision, Entry, INPUT_PLACEHOLDER, NEW_CHAT_LABEL,
-    NO_SELECTION_PLACEHOLDER, Permission, THINKING_LABEL,
+    NO_SELECTION_PLACEHOLDER, Permission, RETRY_LABEL, THINKING_LABEL,
     input::{CaretText, InputCapture},
 };
 use crate::{
@@ -66,6 +66,12 @@ impl ChatPane {
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    /// Names the Agent, since Chats may run different ones.
+    fn subtitle(&self) -> String {
+        let text = "Answers from this repository's decisions";
+        self.agent_kind().map_or(text.to_owned(), |agent| format!("{} · {text}", agent.name()))
     }
 
     fn title(&self) -> String {
@@ -180,7 +186,7 @@ impl Render for ChatPane {
                                     .text_xs()
                                     .text_color(theme::muted())
                                     .truncate()
-                                    .child("Answers from this repository's decisions"),
+                                    .child(self.subtitle()),
                             ),
                     ),
             )
@@ -207,7 +213,13 @@ impl Render for ChatPane {
             });
         }
         if running && !matches!(transcript.entries.last(), Some(Entry::Agent(_))) {
-            lines.push(muted_line(THINKING_LABEL.to_owned()).into_any_element());
+            let label = self.preparing().unwrap_or(THINKING_LABEL).to_owned();
+            lines.push(muted_line(label).into_any_element());
+        }
+        if self.can_retry() {
+            let retry = button("chat-retry", RETRY_LABEL, false)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx)));
+            lines.push(div().flex().child(retry).into_any_element());
         }
 
         let body = div()
@@ -222,7 +234,7 @@ impl Render for ChatPane {
             .overflow_y_scroll()
             .children(lines);
 
-        let footer = match (&self.availability, selected) {
+        let footer = match (self.availability(), selected) {
             (Availability::Unavailable(why), _) => div()
                 .debug_selector(|| "chat-unavailable".to_owned())
                 .px_3()

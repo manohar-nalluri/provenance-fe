@@ -85,3 +85,12 @@ Description: The User's choice on a Conflict to keep the hub ADR and not apply t
 
 Term: Superseded choice
 Description: The User's choice on a Conflict to keep the local ADR as a new ADR that supersedes the hub's. No record is edited or deleted.
+
+Term: Connection
+Description: The way the app talks to an Agent: Headless or ACP. A Conversation stays on the Connection it started with.
+
+Term: Access level
+Description: What an Agent may do in a Conversation. Read-only is the only level today.
+
+Term: Import conflict
+Description: A file in the repo that the Agent could not decide on while Reconciling, left with its reason for the User to settle.

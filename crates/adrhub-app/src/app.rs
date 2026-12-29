@@ -30,7 +30,7 @@ use crate::{
         auth::{Auth, EndReason, LoginView, SessionEvent},
         chat::{self, ChatPane, ChatStore},
         conflicts::{
-            AppCardBackend, CardBackend, ConflictResolver, GateStatus, ReconciliationCard,
+            AppCardBackend, CardBackend, ConflictResolver, ReconciliationCard,
             UnavailableConflictResolver,
         },
         guardrails::{
@@ -40,6 +40,7 @@ use crate::{
         home,
         knowledge, mcp_server,
         search::SearchField,
+        settings::{self, SettingsDialog},
         menu_bar::{self, login_item},
         repo_import::{
             self, ApiLinker, ImportEvent, ImportModel, ImportView, ImportViewEvent, LinkState, Linker,
@@ -129,6 +130,8 @@ struct Root {
     popup: Option<ImportPopup>,
     /// The Add Guardrails dialog, while open.
     guardrails_dialog: Option<(Entity<GuardrailsDialog>, Subscription)>,
+    /// The Settings popup, while open.
+    settings: Option<(Entity<SettingsDialog>, Subscription)>,
     imports: Vec<ImportSession>,
     /// Links that finished while the same email's list was still loading.
     pending: Vec<(SharedString, SavedRepository)>,
@@ -346,6 +349,7 @@ impl Root {
             notices: Vec::new(),
             popup: None,
             guardrails_dialog: None,
+            settings: None,
             imports: Vec::new(),
             pending: Vec::new(),
             syncing: false,
@@ -494,6 +498,7 @@ impl Root {
                 reconciliation: services.reconciliation.clone(),
                 gate: services.gate.clone(),
                 hub: services.hub.clone(),
+                server_url: format!("http://{}/mcp", services.server_addr()),
             }) as Arc<dyn CardBackend>
         });
         self.reconciliation = Some(cx.new(|_| ReconciliationCard::new(backend)));
@@ -545,7 +550,7 @@ impl Root {
                     .iter()
                     .filter(|repository| {
                         let project = ProjectId(redact_credentials(&repository.remote_url));
-                        matches!(agent.gate.status(&project), GateStatus::Held { .. })
+                        agent.gate.holds(&project)
                     })
                     .map(|repository| repository.remote_url.clone())
                     .collect()
@@ -752,6 +757,32 @@ impl Root {
     }
 
     /// Add Guardrails or Remove Guardrails, clicked in the Selected repository's header.
+    /// Opens Settings; does nothing while the Agent is unavailable altogether.
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(agent) = cx.try_global::<AgentServices>().map(|services| services.agent.clone()) else {
+            return;
+        };
+        let choice = agent.choice();
+        let check: settings::Check = Arc::new(move |kind| {
+            agent.inspect(kind).map(|found| found.version).map_err(|why| why.to_string())
+        });
+        let chat = self.chat.clone();
+        let choose: settings::Choose = Rc::new(move |choice, cx| {
+            cx.global::<AgentServices>().choose_agent(choice).map_err(|e| e.to_string())?;
+            if let Some(chat) = &chat {
+                chat.update(cx, |chat, cx| chat.agent_changed(cx));
+            }
+            Ok(())
+        });
+        let dialog = cx.new(|cx| SettingsDialog::new(choice, check, choose, cx));
+        let closing = cx.subscribe(&dialog, |this, _, _: &settings::Close, cx| {
+            this.settings = None;
+            cx.notify();
+        });
+        self.settings = Some((dialog, closing));
+        cx.notify();
+    }
+
     fn guardrails_clicked(&mut self, cx: &mut Context<Self>) {
         let Screen::SignedIn {
             selected: Some(path),
@@ -1079,6 +1110,7 @@ impl Root {
     /// Forgets the in-memory list and closes the popup; the saved file stays.
     fn end_signed_in_state(&mut self, cx: &mut Context<Self>) {
         self.popup = None;
+        self.settings = None;
         self.sync_timer = None;
         self.syncing = false;
         self.sync_generation += 1;
@@ -1375,6 +1407,9 @@ impl Render for Root {
                         this.mcp.get_or_insert_with(mcp_server::Inspector::default);
                         cx.notify();
                     }))),
+                    cx.has_global::<AgentServices>().then(|| {
+                        Box::new(cx.listener(|this, _, _, cx| this.open_settings(cx))) as ClickHandler
+                    }),
                     inspector,
                     knowledge_list,
                 );
@@ -1391,6 +1426,9 @@ impl Render for Root {
                     })
                     .when_some(dialog, |root, dialog| {
                         root.child(guardrails::view::modal(dialog))
+                    })
+                    .when_some(self.settings.as_ref().map(|(d, _)| d.clone()), |root, dialog| {
+                        root.child(settings::modal(dialog))
                     })
                     .into_any_element()
             }

@@ -8,7 +8,7 @@ use adrhub_agent::{
     driver::LaunchSpec,
     fake::{FakeDriver, FakeScript},
     records::{InMemoryRecordStore, JsonFileRecordStore, RecordStore},
-    Agent, AgentError, ConversationKind, ConversationState,
+    AccessLevel, Agent, AgentError, AgentKind, Connection, ConversationId, ConversationKind, ConversationState,
 };
 use common::*;
 
@@ -123,4 +123,64 @@ fn records_can_live_in_json_files() {
     let record = after.conversation(&id).expect("record reloaded from disk");
     assert_eq!(record.project, project("shop"));
     assert_eq!(record.kind, ConversationKind::Chat);
+}
+
+/// A record as the app wrote it before Connections existed.
+fn save_old_record(dir: &std::path::Path, driver: &Arc<FakeDriver>) -> ConversationId {
+    let id = agent_with(driver, Arc::new(JsonFileRecordStore::new(dir))).start_chat(project("shop")).unwrap().id;
+    let file = dir.join(format!("{id}.json"));
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for field in ["agent", "connection", "access_level", "agent_session"] {
+        assert!(record.as_object_mut().unwrap().remove(field).is_some(), "{field} is saved");
+    }
+    std::fs::write(&file, record.to_string()).unwrap();
+    id
+}
+
+#[test]
+fn records_from_before_connections_load_as_claude_code_headless_and_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let id = save_old_record(dir.path(), &driver);
+
+    let record = agent_with(&driver, Arc::new(JsonFileRecordStore::new(dir.path()))).conversation(&id).unwrap();
+    assert_eq!(record.agent, AgentKind::ClaudeCode);
+    assert_eq!(record.connection, Connection::Headless);
+    assert_eq!(record.access_level, AccessLevel::ReadOnly);
+    assert_eq!(record.agent_session, None);
+}
+
+#[test]
+fn a_conversation_resumes_on_its_own_connection_whatever_new_ones_use() {
+    let driver = Arc::new(FakeDriver::new());
+    let records = Arc::new(InMemoryRecordStore::new());
+    let id = agent_with(&driver, records.clone()).start_chat(project("shop")).unwrap().id;
+
+    let mut config = config(&driver);
+    config.records = records;
+    config.connection = Connection::Acp;
+    let after = Agent::new(config).unwrap();
+    after.send(&id, "hi").unwrap();
+
+    assert_eq!(driver.launches()[1].flag_value("--resume"), Some(id.as_str()));
+    assert_eq!(after.conversation(&id).unwrap().connection, Connection::Headless);
+}
+
+#[test]
+fn an_acp_conversation_never_falls_back_to_headless() {
+    let driver = Arc::new(FakeDriver::new());
+    let records = Arc::new(InMemoryRecordStore::new());
+    let id = agent_with(&driver, records.clone()).start_chat(project("shop")).unwrap().id;
+    let mut record = records.load_all().unwrap().remove(0);
+    record.connection = Connection::Acp;
+    records.save(&record).unwrap();
+
+    let after = agent_with(&driver, records);
+    let events = after.subscribe(&id).unwrap();
+    after.send(&id, "hi").unwrap();
+    // This driver does not speak ACP, so the session never gets ready.
+    assert_eq!(driver.launches().len(), 2);
+    assert_eq!(driver.launches()[1].program, std::path::Path::new("claude-agent-acp"));
+    assert!(!driver.launches()[1].has_flag("--resume"));
+    drop((after, events));
 }

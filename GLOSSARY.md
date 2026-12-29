@@ -21,8 +21,16 @@ Ending the Session on purpose and forgetting the stored credential.
 _Avoid_: Logout, disconnect
 
 **Agent**:
-The User's own Claude Code, run by the app on their behalf with their own Claude sign-in.
+The coding agent a User has installed and signed in to themselves, such as Claude Code, Codex or Antigravity, run by the app on their behalf.
 _Avoid_: bot, model, LLM, assistant
+
+**Connection**:
+The way the app talks to an Agent: Headless or ACP. A Conversation stays on the Connection it started with.
+_Avoid_: driver, mode, backend, session
+
+**Access level**:
+What an Agent may do in a Conversation. Read-only, the only level today, lets it read the Project and never change a file.
+_Avoid_: permission mode, role
 
 **Conversation**:
 One continuing exchange with the Agent about a single Project. It survives quitting the app and can be picked up later. Either a Chat or a Task.
@@ -35,6 +43,10 @@ _Avoid_: assistant, Q&A
 **Task**:
 A Conversation the app starts with a goal and nobody watches, such as Reconciling a Project before its Initial Upload.
 _Avoid_: job, run
+
+**Import conflict**:
+A file in the repo that the Agent could not decide on while Reconciling, left with its reason for the User to settle. It may clash with a record in ADR Hub or stand alone. Not the same as a Conflict found by Sync.
+_Avoid_: question, undecided file, Sync conflict
 
 **Current Chat**:
 The one Chat shown for an Imported repository when it is the Selected repository. It stays the Current Chat until the User starts a new one.

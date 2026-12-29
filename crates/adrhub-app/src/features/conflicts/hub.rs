@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use adrhub_agent::Project;
+use adrhub_mcp::{ImportChoice, ImportConflict};
 use adrhub_mcp::reconciliation::{BlockedPath, BlockedPathSource, LocalDbError};
+
+use crate::features::sync::via_server;
 
 use super::{
     card::{BlockedPathRow, Enforcement},
@@ -39,6 +42,23 @@ impl LocalDbRecords {
                 Ok::<_, LocalDbError>(Enforcement { reconciled, blocked, imported })
             })
             .map_err(|e| e.to_string())
+    }
+
+    /// The Import conflicts the User has not settled, oldest first.
+    pub fn import_conflicts(&self, repo: &Path) -> Result<Vec<ImportConflict>, String> {
+        self.runtime
+            .block_on(async {
+                let id = self.db.identifier(repo).await?;
+                self.db.import_conflicts(&id).await
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// Settles an Import conflict through the ADR Hub server at `url`, which applies its rules
+    /// to every write.
+    pub fn settle_import_conflict(&self, url: &str, repo: &Path, id: &str, choice: ImportChoice) -> Result<(), String> {
+        let args = via_server::settle_import_conflict_args(repo, id, choice);
+        self.runtime.block_on(via_server::call_app_tool(url, "settle_import_conflict", args)).map(drop)
     }
 
     /// Replaces the Project's Blocked Paths with `paths`, as the developer edits them.
@@ -77,6 +97,10 @@ impl HubRecords for LocalDbRecords {
             Err(LocalDbError::Unaccounted(files)) => Ok(files),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    fn has_import_conflicts(&self, project: &Project) -> Result<bool, String> {
+        self.import_conflicts(&project.working_folder).map(|open| !open.is_empty())
     }
 }
 

@@ -11,19 +11,36 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    conversation::{ConversationId, ConversationKind, ConversationState, Project, QuestionBatch},
+    experiment_log::Stats,
+    conversation::{AccessLevel, AgentKind, Connection, ConversationId, ConversationKind, ConversationState, Project, QuestionBatch},
     hook::Answer,
     launch::PermissionSetup,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationRecord {
-    /// Chosen by the app; also Claude Code's thread id.
+    /// Chosen by the app; on Headless also Claude Code's thread id.
     pub id: ConversationId,
     /// What the Conversation is now; a finished Task continued by the User is a Chat.
     pub kind: ConversationKind,
     /// What the Conversation started as, so a Task stays recognisable after that.
     pub started_as: ConversationKind,
+    // Records from before Connections existed have none of the next six.
+    #[serde(default)]
+    pub agent: AgentKind,
+    #[serde(default)]
+    pub connection: Connection,
+    #[serde(default)]
+    pub access_level: AccessLevel,
+    /// The Agent's own id for its session, where it issues one (ACP).
+    #[serde(default)]
+    pub agent_session: Option<String>,
+    /// A Task that may use no tool at all.
+    #[serde(default)]
+    pub toolless: bool,
+    /// For the experiment log; absent for Conversations from before it.
+    #[serde(default)]
+    pub stats: Option<Stats>,
     pub project: Project,
     /// Re-sent on every resume, because Claude Code does not restore it.
     pub setup: PermissionSetup,

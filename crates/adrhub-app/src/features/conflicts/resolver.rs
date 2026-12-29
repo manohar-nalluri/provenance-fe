@@ -5,18 +5,22 @@
 use std::{
     fmt::Write as _,
     path::PathBuf,
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-use adrhub_agent::{Agent, ConversationEvent, ConversationState, Project, ProjectId};
+use adrhub_agent::{Agent, ConversationEvent, ConversationState, Project, ProjectId, Started};
 use adrhub_mcp::{AdrDoc, Choice, conflict::ConflictDoc, conflict::ConflictKind};
 use async_channel::TryRecvError;
 use serde_json::Value;
 
-/// How long the Agent has to answer before the conflict is left open.
+/// How long the Agent has to answer, tries after a lost connection included, before the
+/// conflict is left open.
 pub const AGENT_WAIT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// How long a Task that is being stopped gets to end, so the next conflict can start one.
+const STOP_WAIT: Duration = Duration::from_secs(6);
 const RESOLVER_PROJECT: &str = "conflict-resolver";
 
 /// What the resolver decided about one conflict.
@@ -44,7 +48,7 @@ impl ConflictResolver for UnavailableConflictResolver {
     }
 }
 
-/// Runs one headless Task per conflict through `Agent::start_toolless_task`. What is enforced:
+/// Runs one Task per conflict through `Agent::start_toolless_task`. What is enforced:
 /// the Task is launched with no built-in tools, nothing pre-approved and no MCP server, and any
 /// permission request is denied, so it can only reply with text. It also runs in an empty
 /// folder. Everything it needs is in its prompt. What is not enforced: the reply itself is
@@ -72,17 +76,35 @@ impl AgentConflictResolver {
         self
     }
 
+    /// Starts the Task, waiting no longer than the limit: the first start over ACP may have to
+    /// download the adapter, which goes on in the background for the next Sync.
+    fn start(&self, project: Project, prompt: &str) -> Result<Started, String> {
+        let (tell, started) = mpsc::channel();
+        let (agent, prompt) = (self.agent.clone(), prompt.to_owned());
+        thread::Builder::new()
+            .name("conflict-start".into())
+            .spawn(move || {
+                let result = agent.start_toolless_task(project, &prompt);
+                if let Err(mpsc::SendError(Ok(late))) = tell.send(result) {
+                    // Nobody waits for its answer any more.
+                    let _ = agent.cancel(&late.id);
+                }
+            })
+            .map_err(|error| format!("the Agent could not start: {error}"))?;
+        match started.recv_timeout(self.wait) {
+            Ok(result) => result.map_err(|error| format!("the Agent could not start: {error}")),
+            Err(_) => Err("the Agent was not ready in time".to_owned()),
+        }
+    }
+
     // ADR: Sam-ADR-014
     fn ask(&self, prompt: &str) -> Result<String, String> {
         let project = Project {
             id: ProjectId(RESOLVER_PROJECT.into()),
             working_folder: self.workspace.clone(),
         };
-        let started = self
-            .agent
-            .start_toolless_task(project, prompt)
-            .map_err(|error| format!("the Agent could not start: {error}"))?;
         let deadline = Instant::now() + self.wait;
+        let started = self.start(project, prompt)?;
         let mut text = String::new();
         let outcome = loop {
             if Instant::now() >= deadline {
@@ -90,12 +112,22 @@ impl AgentConflictResolver {
             }
             match started.events.try_recv() {
                 Ok(ConversationEvent::TextDelta(delta)) => text.push_str(&delta),
-                Ok(ConversationEvent::TurnEnded { interrupted: false }) => break Ok(text),
+                // Only once the Task has ended well: it may still fail after its reply, and the
+                // next conflict cannot start before this Task is over.
+                Ok(ConversationEvent::StateChanged(ConversationState::Done)) => break Ok(text),
                 Ok(ConversationEvent::TurnEnded { interrupted: true }) => {
                     break Err("the Agent was interrupted".to_owned());
                 }
                 Ok(ConversationEvent::QuestionsAsked(_)) => {
                     break Err("the Agent asked a question instead of deciding".to_owned());
+                }
+                // The limit covers every try, so Sync never waits longer than it did before
+                // there were any: a try that could not start in time is not waited for.
+                Ok(ConversationEvent::Retrying { after, .. }) => {
+                    if Instant::now() + after >= deadline {
+                        break Err("the connection to the Agent was lost".to_owned());
+                    }
+                    text.clear();
                 }
                 Ok(ConversationEvent::Error(message)) => {
                     break Err(format!("the Agent failed: {message}"));
@@ -114,6 +146,10 @@ impl AgentConflictResolver {
         };
         if outcome.is_err() {
             let _ = self.agent.cancel(&started.id);
+            let stopped = Instant::now() + STOP_WAIT;
+            while Instant::now() < stopped && self.agent.state(&started.id).is_some_and(|s| !s.is_final()) {
+                thread::sleep(POLL_INTERVAL);
+            }
         }
         outcome
     }
@@ -271,8 +307,11 @@ mod tests {
     use std::sync::Arc;
 
     use adrhub_agent::{
-        AgentConfig, HookCommand, McpServer,
+        AgentConfig, AgentKind, Connection, HookCommand, McpServer,
+        acp::adapter::Adapter,
+        driver::ProcessDriver,
         fake::{FakeDriver, FakeScript},
+        fake_acp::{Behaviour, FakeAcpAgent, SetMode, Step},
     };
     use adrhub_mcp::{ObjectId, conflict::ConflictState};
     use serde_json::json;
@@ -310,13 +349,41 @@ mod tests {
     fn resolver(script: FakeScript, wait: Duration) -> (AgentConflictResolver, Arc<FakeDriver>) {
         let driver = Arc::new(FakeDriver::new());
         driver.push_script(script);
+        (resolver_on(driver.clone(), Connection::Headless, wait), driver)
+    }
+
+    fn resolver_on(driver: Arc<dyn ProcessDriver>, connection: Connection, wait: Duration) -> AgentConflictResolver {
+        resolver_with(driver, connection, wait, vec![Duration::from_millis(1); 3])
+    }
+
+    fn resolver_with(
+        driver: Arc<dyn ProcessDriver>,
+        connection: Connection,
+        wait: Duration,
+        retry_waits: Vec<Duration>,
+    ) -> AgentConflictResolver {
+        resolver_for(AgentKind::ClaudeCode, driver, connection, wait, retry_waits)
+    }
+
+    fn resolver_for(
+        kind: AgentKind,
+        driver: Arc<dyn ProcessDriver>,
+        connection: Connection,
+        wait: Duration,
+        retry_waits: Vec<Duration>,
+    ) -> AgentConflictResolver {
         let mcp = McpServer {
             url: "http://127.0.0.1:7419/mcp".into(),
             task_header: adrhub_mcp::TASK_HEADER.into(),
             project_header: adrhub_mcp::PROJECT_HEADER.into(),
             permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
         };
-        let mut config = AgentConfig::new(driver.clone(), mcp);
+        let mut config = AgentConfig::new(driver, mcp);
+        config.agent = kind;
+        config.antigravity.home = tempfile::tempdir().unwrap().keep();
+        config.connection = connection;
+        config.retry_waits = retry_waits;
+        config.adapter = Arc::new(Adapter::at("claude-agent-acp"));
         config.program = "claude".into();
         config.hook = HookCommand {
             program: "/app/provenance".into(),
@@ -325,10 +392,7 @@ mod tests {
         config.answers_dir = tempfile::tempdir().unwrap().keep();
         let agent = Agent::new(config).unwrap();
         let workspace = tempfile::tempdir().unwrap().keep();
-        (
-            AgentConflictResolver::new(agent, workspace).with_wait(wait),
-            driver,
-        )
+        AgentConflictResolver::new(agent, workspace).with_wait(wait)
     }
 
     fn reply_lines(text: &str) -> Vec<String> {
@@ -484,6 +548,138 @@ mod tests {
             resolver.decide(&conflict()),
             Verdict::Unresolved { .. }
         ));
+    }
+
+    const AGENTS: [AgentKind; 2] = [AgentKind::ClaudeCode, AgentKind::Antigravity];
+
+    fn over_acp(kind: AgentKind, agent: &FakeAcpAgent) -> AgentConflictResolver {
+        let waits = vec![Duration::from_millis(1); 3];
+        resolver_for(kind, Arc::new(agent.clone()), Connection::Acp, Duration::from_secs(10), waits)
+    }
+
+    #[test]
+    fn both_connections_give_the_same_verdict_for_the_same_reply() {
+        for kind in AGENTS {
+            for reply in [
+                r#"{"decision":"theirs","reason":"wording only"}"#,
+                r#"{"decision":"superseded","reason":"newer"}"#,
+                r#"{"decision":"unresolved","reason":"they differ"}"#,
+                r#"Here you go: {"decision":"THEIRS","reason":"same"}"#,
+                r#"{"decision":"mine","reason":"x"}"#,
+                "I think they are the same.",
+            ] {
+                let (headless, _) = resolver(FakeScript::new().on_user_message(reply_lines(reply)), Duration::from_secs(10));
+                let acp = over_acp(kind, &FakeAcpAgent::with_turns([vec![Step::text(reply)]]));
+                assert_eq!(acp.decide(&conflict()), headless.decide(&conflict()), "{reply}");
+            }
+        }
+    }
+
+    #[test]
+    fn over_acp_the_agent_gets_no_tool_and_no_server_and_every_request_is_refused() {
+        for kind in AGENTS {
+            let agent = FakeAcpAgent::with_turns([vec![
+                Step::Ask(json!({"title": "Read", "kind": "read", "rawInput": {"file_path": "notes.txt"}})),
+                Step::Ask(json!({"title": "Look it up", "kind": "other"})),
+                Step::Ask(json!({"title": "Edit", "kind": "edit"})),
+                Step::text(r#"{"decision":"theirs","reason":"wording only"}"#),
+            ]]);
+            assert!(matches!(over_acp(kind, &agent).decide(&conflict()), Verdict::Resolve { .. }));
+            assert_eq!(agent.decisions(), ["reject", "reject", "reject"]);
+            let new = &agent.params("session/new")[0];
+            assert_eq!(new["mcpServers"], json!([]));
+            if kind == AgentKind::ClaudeCode {
+                assert_eq!(new["_meta"]["claudeCode"]["options"]["tools"], json!([]));
+                assert_eq!(new["_meta"]["claudeCode"]["options"]["allowedTools"], json!([]));
+            }
+        }
+    }
+
+    #[test]
+    fn over_acp_any_failure_leaves_the_conflict_open_even_after_a_decision() {
+        for kind in AGENTS {
+            let decision = || Step::text(r#"{"decision":"theirs","reason":"wording only"}"#);
+            let failing = [
+                FakeAcpAgent::with_turns([vec![decision(), Step::Fail { code: -32603, message: "boom".into() }]]),
+                FakeAcpAgent::with_turns([vec![decision(), Step::Fail { code: -32000, message: "sign in".into() }]]),
+                FakeAcpAgent::with_turns([vec![decision(), Step::ChangeMode("auto".into()), Step::UntilCancelled]]),
+                FakeAcpAgent::new(Behaviour { set_mode: SetMode::Refused, ..Behaviour::default() }),
+            ];
+            for agent in failing {
+                let verdict = over_acp(kind, &agent).decide(&conflict());
+                assert!(matches!(verdict, Verdict::Unresolved { .. }), "{verdict:?}");
+            }
+            let silent = FakeAcpAgent::with_turns([vec![Step::UntilCancelled]]);
+            let resolver = resolver_for(kind, Arc::new(silent), Connection::Acp, Duration::from_millis(100), vec![]);
+            assert!(matches!(resolver.decide(&conflict()), Verdict::Unresolved { reason } if reason.contains("in time")));
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_is_tried_again_and_only_the_last_reply_counts() {
+        for kind in AGENTS {
+            let agent = FakeAcpAgent::with_turns([
+                vec![Step::text(r#"{"decision":"theirs","reason":"half"}"#), Step::Exit],
+                vec![Step::text(r#"{"decision":"unresolved","reason":"they differ"}"#)],
+            ]);
+            assert_eq!(over_acp(kind, &agent).decide(&conflict()), Verdict::Unresolved { reason: "they differ".into() });
+            let lost = FakeAcpAgent::with_turns((0..9).map(|_| vec![Step::Exit]));
+            assert!(matches!(over_acp(kind, &lost).decide(&conflict()), Verdict::Unresolved { .. }));
+            assert_eq!(lost.launches().len(), 4);
+        }
+    }
+
+    #[test]
+    fn a_try_that_cannot_start_within_the_limit_is_not_waited_for() {
+        let agent = Arc::new(FakeAcpAgent::with_turns([vec![Step::Exit]]));
+        let started = Instant::now();
+        let resolver =
+            resolver_with(agent.clone(), Connection::Acp, Duration::from_secs(20), vec![Duration::from_secs(30)]);
+        assert!(matches!(resolver.decide(&conflict()), Verdict::Unresolved { reason } if reason.contains("lost")));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(agent.launches().len(), 1);
+    }
+
+    /// A download that takes longer than the limit.
+    struct SlowDownload;
+
+    impl adrhub_agent::acp::adapter::Download for SlowDownload {
+        fn open(&self, _: &str) -> Result<(Box<dyn std::io::Read>, Option<u64>), String> {
+            thread::sleep(Duration::from_secs(2));
+            Err("too slow".into())
+        }
+    }
+
+    #[test]
+    fn getting_the_adapter_does_not_hold_sync_up_past_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(FakeAcpAgent::default());
+        let mcp = McpServer {
+            url: "http://127.0.0.1:7419/mcp".into(),
+            task_header: adrhub_mcp::TASK_HEADER.into(),
+            project_header: adrhub_mcp::PROJECT_HEADER.into(),
+            permission_prompt_tool: adrhub_mcp::PERMISSION_PROMPT_TOOL.into(),
+        };
+        let mut config = AgentConfig::new(agent.clone(), mcp);
+        config.connection = Connection::Acp;
+        let release = adrhub_agent::acp::adapter::Release::pinned();
+        config.adapter = Arc::new(Adapter::new(dir.path(), release, Arc::new(SlowDownload)));
+        let resolver = AgentConflictResolver::new(Agent::new(config).unwrap(), dir.path().to_owned())
+            .with_wait(Duration::from_millis(100));
+        let started = Instant::now();
+        assert!(matches!(resolver.decide(&conflict()), Verdict::Unresolved { reason } if reason.contains("in time")));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(agent.launches().is_empty());
+    }
+
+    #[test]
+    fn conflicts_are_settled_one_after_another_also_after_one_that_timed_out() {
+        let reply = || vec![Step::text(r#"{"decision":"theirs","reason":"wording only"}"#)];
+        let agent = FakeAcpAgent::with_turns([reply(), vec![Step::UntilCancelled], reply()]);
+        let resolver = resolver_on(Arc::new(agent), Connection::Acp, Duration::from_millis(500));
+        let settled: Vec<bool> =
+            (0..3).map(|_| matches!(resolver.decide(&conflict()), Verdict::Resolve { .. })).collect();
+        assert_eq!(settled, [true, false, true]);
     }
 
     #[test]

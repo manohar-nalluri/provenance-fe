@@ -101,3 +101,13 @@ CREATE TABLE IF NOT EXISTS conflicts (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS conflicts_open_pair ON conflicts (project_id, json_extract(doc, '$.hub.adr_id'), json_extract(doc, '$.local.adr_id'))
     WHERE json_extract(doc, '$.state') = 'open';
+
+-- import_conflicts: ADR files a reconciliation Task could not decide on (ADR 0015). At most one
+-- open per file of a Project.
+CREATE TABLE IF NOT EXISTS import_conflicts (
+    _id TEXT PRIMARY KEY,
+    doc TEXT NOT NULL CHECK (json_valid(doc)),
+    project_id TEXT GENERATED ALWAYS AS (json_extract(doc, '$.project_id."$oid"')) VIRTUAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS import_conflicts_open_file ON import_conflicts (project_id, json_extract(doc, '$.file'))
+    WHERE json_extract(doc, '$.open') = 1;

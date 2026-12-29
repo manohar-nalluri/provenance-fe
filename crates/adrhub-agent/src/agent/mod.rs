@@ -1,31 +1,40 @@
 //! The Agent's operations and the per-Conversation event streams.
 
+mod acp;
+mod headless;
+mod link;
 mod process;
+mod retry;
 mod setup;
 
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
-    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{json, Value};
 
 use crate::{
-    conversation::{
-        ConversationEvent, ConversationId, ConversationKind, ConversationState, PermissionRequest, Project,
-        QuestionBatch,
+    acp::{
+        adapter::{self, Adapter, Progress},
+        antigravity::Antigravity,
+        FailureKind,
     },
-    driver::{ExitStatus, LaunchSpec, LineReader, LineWriter, ProcessControl, ProcessDriver, Signal, SpawnError},
+    experiment_log::{ErrorType, ExperimentLog, Outcome, Stats},
+    conversation::{
+        AccessLevel, AgentChoice, AgentKind, Connection, ConversationEvent, ConversationId, ConversationKind, ConversationState,
+        Project, QuestionBatch,
+    },
+    driver::{LaunchSpec, ProcessDriver},
     hook::{self, Answer, Handoff},
     installation::{self, Installation},
     launch::{self, Launch, PermissionSetup},
-    protocol::{self, Incoming, TurnResult},
     records::{ConversationRecord, InMemoryRecordStore, RecordStore},
     AgentError,
 };
+use link::{Link, TurnOutcome};
 
 /// One Conversation's event stream.
 pub type Events = async_channel::Receiver<ConversationEvent>;
@@ -74,14 +83,23 @@ impl Clock for SystemClock {
 }
 
 pub struct AgentConfig {
+    /// The Agent new Conversations run at first; see [`Agent::choose`]. Existing ones keep their
+    /// own.
+    pub agent: AgentKind,
+    /// The Connection new Conversations start on. Existing ones stay on their own. Antigravity
+    /// is always reached over ACP.
+    pub connection: Connection,
     pub driver: Arc<dyn ProcessDriver>,
     /// The `claude` executable.
     pub program: PathBuf,
+    /// What the ACP Connection runs `program` through; downloaded when first used.
+    pub adapter: Arc<Adapter>,
+    pub antigravity: Antigravity,
     pub mcp_server: McpServer,
     pub hook: HookCommand,
     /// Where Answers are handed to the hook, one file per deferred question call.
     pub answers_dir: PathBuf,
-    /// Appended to every launch (e.g. `--model`).
+    /// Appended to every Headless launch (e.g. `--model`).
     pub extra_args: Vec<String>,
     /// Where Conversation records are kept across restarts.
     pub records: Arc<dyn RecordStore>,
@@ -95,6 +113,15 @@ pub struct AgentConfig {
     /// An environment variable a Task's process carries its Conversation id in, so hooks it
     /// runs can tell it is one of the app's Tasks (e.g. `ADRHUB_TASK`). Chats never get it.
     pub task_env: Option<String>,
+    /// More headers for the ADR Hub calls of a Task over ACP, which cannot ask Questions.
+    pub acp_task_headers: Vec<(String, String)>,
+    /// The ADR Hub server's tools, which Antigravity asks about one by one.
+    pub hub_tools: Vec<String>,
+    /// How long to wait before each new try after an ACP connection broke off. There are as
+    /// many tries as waits.
+    pub retry_waits: Vec<Duration>,
+    /// Where to log how each Conversation went (see [`crate::experiment_log`]), if anywhere.
+    pub experiment_log: Option<PathBuf>,
 }
 
 impl AgentConfig {
@@ -102,8 +129,15 @@ impl AgentConfig {
     pub fn new(driver: Arc<dyn ProcessDriver>, mcp_server: McpServer) -> Self {
         let app = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("provenance"));
         Self {
+            agent: AgentKind::default(),
+            connection: Connection::default(),
             driver,
             program: installation::default_program(),
+            adapter: Arc::new(Adapter::pinned(std::env::temp_dir().join("provenance-acp-adapter"))),
+            antigravity: Antigravity {
+                program: installation::default_antigravity(),
+                home: std::env::temp_dir().join("provenance-antigravity"),
+            },
             mcp_server,
             hook: HookCommand { program: app, args: vec!["agent-hook".into()] },
             answers_dir: std::env::temp_dir().join("provenance-answers"),
@@ -114,6 +148,10 @@ impl AgentConfig {
             expiry_warning: Duration::from_secs(5 * DAY),
             resume_notice: None,
             task_env: None,
+            acp_task_headers: vec![],
+            hub_tools: vec![],
+            experiment_log: None,
+            retry_waits: [5, 30, 120].map(Duration::from_secs).to_vec(),
         }
     }
 }
@@ -129,11 +167,16 @@ pub struct Started {
 #[derive(Clone)]
 pub struct Agent {
     shared: Arc<Shared>,
+    /// Set on a handle from [`Agent::pinned`].
+    pinned: Option<AgentChoice>,
 }
 
 struct Shared {
     config: AgentConfig,
-    installation: OnceLock<Installation>,
+    choice: Mutex<AgentChoice>,
+    claude: OnceLock<Installation>,
+    antigravity: OnceLock<Installation>,
+    log: Option<ExperimentLog>,
     conversations: Mutex<HashMap<ConversationId, Conversation>>,
 }
 
@@ -143,31 +186,52 @@ struct Conversation {
     process: Option<Live>,
     next_generation: u64,
     subscribers: Vec<async_channel::Sender<ConversationEvent>>,
-    /// A Chat's undecided permission requests: request id → the tool's input.
-    permissions: HashMap<String, Value>,
+    turn: Turn,
+    /// The try that is due after a wait; anything else that happens meanwhile clears it.
+    retry_due: Option<u64>,
+    clock: Arc<dyn Clock>,
+    /// When the Agent started working, while it does.
+    working_since: Option<SystemTime>,
+    log: Option<ExperimentLog>,
+}
+
+/// The turn the Agent is taking, as far as needed to try it again.
+#[derive(Default)]
+struct Turn {
+    prompt: String,
+    /// Whether the Agent has said or done anything in it.
+    replied: bool,
+    /// The User stopped it, so it is never tried again.
+    stopped: bool,
+    retries: usize,
+}
+
+impl Turn {
+    fn new(prompt: &str) -> Self {
+        Self { prompt: prompt.to_owned(), ..Self::default() }
+    }
 }
 
 struct Live {
     generation: u64,
-    stdin: Box<dyn LineWriter>,
-    control: Arc<dyn ProcessControl>,
+    link: Box<dyn Link>,
     /// The Answers hand-over this run consumes; removed when it exits.
     handoff: Option<String>,
     /// How a Task's run ended, decided from its result and applied once it exits.
-    outcome: Option<Outcome>,
+    outcome: Option<TurnOutcome>,
     cancelled: bool,
-}
-
-#[derive(Debug, Clone)]
-enum Outcome {
-    Questions(QuestionBatch),
-    Done,
-    Failed(String),
+    /// Whether an ACP session is open; before that nothing has been sent to the Agent.
+    ready: bool,
+    /// The Agent's own id for its session, kept once it has done something in it: a session
+    /// without a message may not be there to resume.
+    session: Option<String>,
 }
 
 impl Conversation {
-    fn new(record: ConversationRecord, records: Arc<dyn RecordStore>) -> Self {
-        Self { record, records, process: None, next_generation: 0, subscribers: vec![], permissions: HashMap::new() }
+    fn new(record: ConversationRecord, config: &AgentConfig, log: Option<ExperimentLog>) -> Self {
+        let clock = config.clock.clone();
+        let working_since = (record.state == ConversationState::Running).then(|| clock.now());
+        Self { record, records: config.records.clone(), clock, working_since, log, process: None, next_generation: 0, subscribers: vec![], turn: Turn::default(), retry_due: None }
     }
 
     fn emit(&mut self, event: ConversationEvent) {
@@ -177,20 +241,41 @@ impl Conversation {
     fn set_state(&mut self, state: ConversationState) {
         if self.record.state != state {
             self.record.state = state.clone();
+            let working = state == ConversationState::Running;
+            let now = self.clock.now();
+            let worked = std::mem::replace(&mut self.working_since, working.then_some(now));
+            let ended = if self.is_task() { Outcome::of_task(&state) } else { None };
+            if let Some(stats) = &mut self.record.stats {
+                let worked = worked.and_then(|since| now.duration_since(since).ok()).unwrap_or_default();
+                stats.worked_ms += worked.as_millis() as u64;
+                stats.ended = ended.or(stats.ended);
+            }
             self.save();
             self.emit(ConversationEvent::StateChanged(state));
         }
     }
 
+    /// Notes for the experiment log that a turn failed.
+    fn failed(&mut self, error: ErrorType) {
+        if let Some(stats) = &mut self.record.stats {
+            stats.error = Some(error);
+        }
+    }
+
     fn save(&mut self) {
+        if let Some(log) = &self.log {
+            log.note(&self.record);
+        }
         if let Err(e) = self.records.save(&self.record) {
             self.emit(ConversationEvent::Error(format!("could not save the Conversation: {e}")));
         }
     }
 
-    fn write(&mut self, line: &str) -> Result<(), AgentError> {
-        let live = self.process.as_mut().ok_or_else(|| AgentError::Io("the Agent is not running".into()))?;
-        live.stdin.write_line(line).map_err(|e| AgentError::Io(e.to_string()))
+    fn link(&mut self) -> Result<&mut dyn Link, AgentError> {
+        match self.process.as_mut() {
+            Some(live) => Ok(live.link.as_mut()),
+            None => Err(AgentError::Io("the Agent is not running".into())),
+        }
     }
 
     fn subscribe(&mut self) -> Events {
@@ -208,21 +293,31 @@ impl Agent {
     /// Load the saved Conversations. A turn the app quit in the middle of cannot
     /// continue: a Chat becomes the User's turn again and a running Task is Failed.
     pub fn new(config: AgentConfig) -> Result<Self, AgentError> {
+        let log = config.experiment_log.clone().and_then(ExperimentLog::open);
         let mut conversations = HashMap::new();
         for mut record in config.records.load_all().map_err(|e| AgentError::Store(e.to_string()))? {
             if record.state == ConversationState::Running {
                 record.state = match record.kind {
                     ConversationKind::Chat => ConversationState::Idle,
                     ConversationKind::Task => {
+                        if let Some(stats) = &mut record.stats {
+                            stats.error = Some(ErrorType::AppQuit);
+                            stats.ended = Some(Outcome::Failed);
+                        }
                         ConversationState::Failed { reason: "the app quit while this Task was running".into() }
                     }
                 };
                 config.records.save(&record).map_err(|e| AgentError::Store(e.to_string()))?;
             }
-            conversations.insert(record.id.clone(), Conversation::new(record, config.records.clone()));
+            if let Some(log) = &log {
+                log.note(&record);
+            }
+            conversations.insert(record.id.clone(), Conversation::new(record, &config, log.clone()));
         }
+        let choice = Mutex::new(AgentChoice { agent: config.agent, connection: config.connection });
         let agent = Self {
-            shared: Arc::new(Shared { config, installation: OnceLock::new(), conversations: Mutex::new(conversations) }),
+            pinned: None,
+            shared: Arc::new(Shared { choice, config, log, claude: OnceLock::new(), antigravity: OnceLock::new(), conversations: Mutex::new(conversations) }),
         };
         agent.tick();
         Ok(agent)
@@ -251,28 +346,103 @@ impl Agent {
         }
     }
 
-    /// Check that Claude Code is installed, new enough and signed in. Runs before the
-    /// first Conversation starts; call it earlier to report problems up front.
+    /// The Connection new Conversations start on.
+    pub fn connection(&self) -> Connection {
+        self.choice().effective_connection()
+    }
+
+    /// What new Conversations run on.
+    pub fn choice(&self) -> AgentChoice {
+        self.pinned.unwrap_or_else(|| *self.shared.choice.lock().unwrap())
+    }
+
+    /// Makes new Conversations run on `choice`. Existing ones keep their Agent and Connection.
+    pub fn choose(&self, choice: AgentChoice) {
+        *self.shared.choice.lock().unwrap() = choice;
+    }
+
+    /// A handle that stays on today's choice, for steps that belong together.
+    pub fn pinned(&self) -> Self {
+        Self { shared: self.shared.clone(), pinned: Some(self.choice()) }
+    }
+
+    /// The Agent new Conversations run.
+    pub fn agent_kind(&self) -> AgentKind {
+        self.choice().agent
+    }
+
+    /// Looks at `agent` on this Mac now, whatever an earlier check found.
+    pub fn inspect(&self, agent: AgentKind) -> Result<Installation, AgentError> {
+        let config = &self.shared.config;
+        match agent {
+            AgentKind::ClaudeCode => {
+                installation::check(config.driver.as_ref(), &config.program, installation::MINIMUM_VERSION)
+            }
+            AgentKind::Antigravity => config.antigravity.check(config.driver.as_ref()),
+        }
+    }
+
+    /// Check that the Agent is installed, new enough for new Conversations and signed in.
+    /// Runs before the first one starts; call it earlier to report problems up front.
     pub fn check_installation(&self) -> Result<Installation, AgentError> {
-        if let Some(i) = self.shared.installation.get() {
+        self.check_installation_for(self.agent_kind(), self.connection())
+    }
+
+    fn check_installation_for(&self, agent: AgentKind, connection: Connection) -> Result<Installation, AgentError> {
+        if agent == AgentKind::Antigravity {
+            if let Some(i) = self.shared.antigravity.get() {
+                return Ok(i.clone());
+            }
+            let found = self.shared.config.antigravity.check(self.shared.config.driver.as_ref())?;
+            return Ok(self.shared.antigravity.get_or_init(|| found).clone());
+        }
+        let minimum = match connection {
+            Connection::Headless => installation::MINIMUM_VERSION,
+            Connection::Acp => adapter::MINIMUM_CLAUDE,
+        };
+        if let Some(i) = self.shared.claude.get() {
+            i.require(minimum)?;
             return Ok(i.clone());
         }
-        let found = installation::check(self.shared.config.driver.as_ref(), &self.shared.config.program)?;
-        Ok(self.shared.installation.get_or_init(|| found).clone())
+        let found = installation::check(self.shared.config.driver.as_ref(), &self.shared.config.program, minimum)?;
+        Ok(self.shared.claude.get_or_init(|| found).clone())
+    }
+
+    /// Get ready to run a new Conversation, or `conversation` if it is on ACP (one on Headless
+    /// needs nothing): check its Agent and, for Claude Code over ACP, install the adapter, which
+    /// can take minutes the first time. Starting does this by itself; call it first to show
+    /// progress.
+    pub fn prepare(
+        &self,
+        conversation: Option<&ConversationId>,
+        on_progress: &dyn Fn(Progress),
+    ) -> Result<(), AgentError> {
+        let (agent, connection) = match conversation.and_then(|id| self.conversation(id)) {
+            Some(record) if record.connection == Connection::Headless => return Ok(()),
+            Some(record) => (record.agent, record.connection),
+            None => (self.agent_kind(), self.connection()),
+        };
+        self.check_installation_for(agent, connection)?;
+        if (agent, connection) == (AgentKind::ClaudeCode, Connection::Acp) {
+            self.shared.config.adapter.install(on_progress)?;
+        }
+        Ok(())
     }
 
     /// Start a Chat in `project`; the Agent waits for the first message.
     pub fn start_chat(&self, project: Project) -> Result<Started, AgentError> {
-        self.check_installation()?;
+        let this = self.pinned();
+        this.prepare(None, &|_| {})?;
         let id = ConversationId::new();
         let setup = self.chat_setup(&project);
         let mut conversations = self.shared.conversations.lock().unwrap();
-        self.start(&mut conversations, id, ConversationKind::Chat, project, setup, None)
+        this.start(&mut conversations, id, ConversationKind::Chat, project, setup, None)
     }
 
     /// Start a Task in `project` working towards `goal`, with nobody watching.
     pub fn start_task(&self, project: Project, goal: &str) -> Result<Started, AgentError> {
-        self.check_installation()?;
+        let this = self.pinned();
+        this.prepare(None, &|_| {})?;
         let id = ConversationId::new();
         let setup = self.task_setup(&id, &project);
         let mut conversations = self.shared.conversations.lock().unwrap();
@@ -280,19 +450,20 @@ impl Agent {
         if conversations.values().any(|c| c.is_task() && c.record.project.id == project.id && !c.record.state.is_final()) {
             return Err(AgentError::TaskAlreadyRunning);
         }
-        self.start(&mut conversations, id, ConversationKind::Task, project, setup, Some(goal))
+        this.start(&mut conversations, id, ConversationKind::Task, project, setup, Some(goal))
     }
 
     /// Start a Task that can use no tool and reach no MCP server: it can only reply with text.
     /// Otherwise like [`Agent::start_task`].
     pub fn start_toolless_task(&self, project: Project, goal: &str) -> Result<Started, AgentError> {
-        self.check_installation()?;
+        let this = self.pinned();
+        this.prepare(None, &|_| {})?;
         let id = ConversationId::new();
         let mut conversations = self.shared.conversations.lock().unwrap();
         if conversations.values().any(|c| c.is_task() && c.record.project.id == project.id && !c.record.state.is_final()) {
             return Err(AgentError::TaskAlreadyRunning);
         }
-        self.start(&mut conversations, id, ConversationKind::Task, project, setup::toolless_setup(), Some(goal))
+        this.start(&mut conversations, id, ConversationKind::Task, project, setup::toolless_setup(), Some(goal))
     }
 
     fn start(
@@ -308,6 +479,12 @@ impl Agent {
             id: id.clone(),
             kind,
             started_as: kind,
+            agent: self.agent_kind(),
+            connection: self.connection(),
+            access_level: AccessLevel::ReadOnly,
+            agent_session: None,
+            toolless: setup.tools.as_ref().is_some_and(Vec::is_empty),
+            stats: Some(Stats { started_at: unix_seconds(self.shared.config.clock.now()), ..Stats::default() }),
             project,
             setup,
             state: match kind {
@@ -319,14 +496,15 @@ impl Agent {
             waiting_since: None,
             expiry_warned: false,
         };
-        let mut conversation = Conversation::new(record, self.shared.config.records.clone());
+        let mut conversation = Conversation::new(record, &self.shared.config, self.shared.log.clone());
         let events = conversation.subscribe();
         self.spawn(&mut conversation, Launch::Start)?;
         if let Some(goal) = goal {
-            if let Err(e) = conversation.write(&protocol::user_message(goal)) {
+            conversation.turn = Turn::new(goal);
+            if let Err(e) = conversation.link()?.prompt(goal) {
                 // Never leave a process running for a Conversation that was not created.
-                if let Some(live) = conversation.process.take() {
-                    let _ = live.control.signal(Signal::Kill);
+                if let Some(mut live) = conversation.process.take() {
+                    let _ = live.link.terminate();
                 }
                 return Err(e);
             }
@@ -339,6 +517,10 @@ impl Agent {
     /// Send the User's message to a Chat, resuming it first if no Agent is running.
     /// A finished Task (Done, Failed or Cancelled) can be continued this way as a Chat.
     pub fn send(&self, id: &ConversationId, text: &str) -> Result<(), AgentError> {
+        if self.conversation(id).is_some_and(|record| record.connection == Connection::Acp) {
+            // Before taking the lock: a new version of the app may need a new adapter.
+            self.prepare(Some(id), &|_| {})?;
+        }
         let mut conversations = self.shared.conversations.lock().unwrap();
         let conversation = conversations.get_mut(id).ok_or(AgentError::UnknownConversation)?;
         if conversation.is_task() {
@@ -358,7 +540,9 @@ impl Agent {
             conversation.save();
             self.spawn(conversation, Launch::Resume)?;
         }
-        conversation.write(&protocol::user_message(text))?;
+        conversation.retry_due = None;
+        conversation.turn = Turn::new(text);
+        conversation.link()?.prompt(text)?;
         conversation.set_state(ConversationState::Running);
         Ok(())
     }
@@ -367,18 +551,30 @@ impl Agent {
     pub fn interrupt(&self, id: &ConversationId) -> Result<(), AgentError> {
         let mut conversations = self.shared.conversations.lock().unwrap();
         let conversation = conversations.get_mut(id).ok_or(AgentError::UnknownConversation)?;
+        let opening = conversation.record.connection == Connection::Acp
+            && conversation.process.as_ref().is_some_and(|live| !live.ready);
+        let running = conversation.record.state == ConversationState::Running;
+        // Nothing has been sent yet, or the next try is still due: there is no turn to stop.
+        if !conversation.is_task() && running && (opening || conversation.retry_due.is_some()) {
+            conversation.retry_due = None;
+            conversation.process = None;
+            conversation.emit(ConversationEvent::TurnEnded { interrupted: true });
+            conversation.set_state(ConversationState::Idle);
+        }
         if conversation.process.is_none() || conversation.record.state != ConversationState::Running {
             return Ok(());
         }
-        conversation.write(&protocol::interrupt_request(&format!("interrupt-{}", uuid::Uuid::new_v4())))
+        conversation.turn.stopped = true;
+        conversation.link()?.interrupt()
     }
 
     /// Approve or deny a Chat's [`ConversationEvent::PermissionRequested`].
     pub fn decide_permission(&self, id: &ConversationId, request_id: &str, allow: bool) -> Result<(), AgentError> {
         let mut conversations = self.shared.conversations.lock().unwrap();
         let conversation = conversations.get_mut(id).ok_or(AgentError::UnknownConversation)?;
-        let input = conversation.permissions.remove(request_id).ok_or(AgentError::UnknownPermissionRequest)?;
-        conversation.write(&protocol::permission_reply(request_id, allow, &input))
+        // A request ends with the process that made it.
+        let live = conversation.process.as_mut().ok_or(AgentError::UnknownPermissionRequest)?;
+        live.link.decide(request_id, allow)
     }
 
     /// Record the Answer to one of a waiting Task's Questions. Once every Question in
@@ -424,7 +620,7 @@ impl Agent {
         conversation.set_state(ConversationState::Running);
         // No prompt: a prompt would be answered instead of the deferred question call.
         if let Some(live) = conversation.process.as_mut() {
-            live.stdin.close();
+            live.link.finish();
         }
         Ok(())
     }
@@ -442,9 +638,10 @@ impl Agent {
         match conversation.process.as_mut() {
             Some(live) => {
                 live.cancelled = true;
-                live.control.signal(Signal::Terminate).map_err(|e| AgentError::Io(e.to_string()))?;
+                live.link.terminate()?;
             }
             None => {
+                conversation.retry_due = None;
                 conversation.record.pending = None;
                 conversation.record.answers.clear();
                 conversation.set_state(ConversationState::Cancelled);

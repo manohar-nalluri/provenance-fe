@@ -304,12 +304,14 @@ async fn an_imported_record_keeps_the_status_its_file_records() {
         ("kept-rejected", "Rejected"),
         ("kept-pending", "pending"),
     ] {
+        let file = format!("docs/adr/{name}.md");
+        write_file(&repo, &file, "title: Use Postgres\n");
         call(
             &task,
             "import_adr_file",
             import_args(
                 &repo,
-                "docs/adr/0001-use-postgres.md",
+                &file,
                 json!({"functional_name": name, "status": status}),
             ),
         )

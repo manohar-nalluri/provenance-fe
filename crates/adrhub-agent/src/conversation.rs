@@ -1,12 +1,12 @@
 //! Conversation identity, states and the event stream's event kinds.
 
-use std::{fmt, path::PathBuf};
+use std::{fmt, path::PathBuf, time::Duration};
 
 pub use adrhub_domain::ProjectId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A Conversation's id: chosen by the app, and passed to Claude Code as its thread id
+/// A Conversation's id, chosen by the app. On Headless it is also Claude Code's thread id
 /// (`--session-id` / `--resume`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -45,6 +45,65 @@ pub struct Project {
 pub enum ConversationKind {
     Chat,
     Task,
+}
+
+/// Which Agent a Conversation runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentKind {
+    #[default]
+    #[serde(alias = "claude_code")]
+    ClaudeCode,
+    /// Over ACP only.
+    #[serde(alias = "antigravity")]
+    Antigravity,
+}
+
+impl AgentKind {
+    /// Its name as the User knows it.
+    pub fn name(self) -> &'static str {
+        match self {
+            AgentKind::ClaudeCode => "Claude Code",
+            AgentKind::Antigravity => "Antigravity",
+        }
+    }
+}
+
+/// How the app talks to the Agent. A Conversation stays on the one it started with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Connection {
+    /// Claude Code's stream-json mode (Manohar-ADR-001).
+    #[default]
+    Headless,
+    /// The Agent Client Protocol (Manohar-ADR-005).
+    Acp,
+}
+
+/// What new Conversations run on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentChoice {
+    pub agent: AgentKind,
+    /// Claude Code's Connection. Antigravity is always reached over ACP.
+    pub connection: Connection,
+}
+
+impl AgentChoice {
+    /// The Connection this Agent is reached over.
+    pub fn effective_connection(self) -> Connection {
+        match self.agent {
+            AgentKind::ClaudeCode => self.connection,
+            AgentKind::Antigravity => Connection::Acp,
+        }
+    }
+}
+
+/// What an Agent may do in a Conversation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccessLevel {
+    /// Reads the Project and never changes a file.
+    #[default]
+    ReadOnly,
 }
 
 /// Where a Conversation stands.
@@ -149,6 +208,11 @@ pub enum ConversationEvent {
     /// A Chat needs the User to approve or deny something (never sent for Tasks).
     PermissionRequested(PermissionRequest),
     StateChanged(ConversationState),
+    /// The connection to the Agent broke off; the turn is tried again after a wait (ACP only).
+    /// Anything the Agent said in it so far will be said again or continued.
+    Retrying { attempt: u32, of: u32, after: Duration },
+    /// A Chat's turn broke off and is not tried again by itself; the User may send it again.
+    RetryOffered,
     /// A Task waiting for Answers will soon be Expired, at `expires_at` (Unix seconds).
     ExpiryWarning { expires_at: u64 },
     Error(String),
