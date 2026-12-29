@@ -2,6 +2,7 @@
 //! Import: choose writable Bitbucket repositories found on disk and link each to a backend Project.
 
 mod model;
+mod scanning;
 mod view;
 
 pub use model::{

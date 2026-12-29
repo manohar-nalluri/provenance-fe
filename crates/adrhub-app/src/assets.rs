@@ -10,6 +10,7 @@ pub const SEND_ICON: &str = "icons/send.svg";
 pub const STOP_ICON: &str = "icons/stop.svg";
 pub const CHEVRON_UP_ICON: &str = "icons/chevron-up.svg";
 pub const SEARCH_ICON: &str = "icons/search.svg";
+pub const FOLDER_ICON: &str = "icons/folder.svg";
 /// Four people (quarters) gathered around a spark.
 pub const LOGO: &str = "brand/logo.svg";
 /// Google's "G", for the Sign in with Google button.
@@ -20,7 +21,7 @@ pub fn brand_mark(size: f32) -> impl IntoElement {
     img(LOGO).size(px(size)).flex_none()
 }
 
-const ICONS: [(&str, &[u8]); 6] = [
+const ICONS: [(&str, &[u8]); 7] = [
     (LOGO, include_bytes!("../assets/brand/logo.svg")),
     (GOOGLE_G, include_bytes!("../assets/brand/google-g.svg")),
     (SEND_ICON, include_bytes!("../assets/icons/send.svg")),
@@ -30,6 +31,7 @@ const ICONS: [(&str, &[u8]); 6] = [
         include_bytes!("../assets/icons/chevron-up.svg"),
     ),
     (SEARCH_ICON, include_bytes!("../assets/icons/search.svg")),
+    (FOLDER_ICON, include_bytes!("../assets/icons/folder.svg")),
 ];
 
 pub struct Assets;
@@ -62,7 +64,7 @@ mod tests {
 
     #[test]
     fn load_should_return_bytes_for_every_asset() {
-        for path in [SEND_ICON, STOP_ICON, CHEVRON_UP_ICON, SEARCH_ICON, LOGO, GOOGLE_G] {
+        for path in [SEND_ICON, STOP_ICON, CHEVRON_UP_ICON, SEARCH_ICON, FOLDER_ICON, LOGO, GOOGLE_G] {
             let bytes = Assets.load(path).unwrap().expect(path);
             assert!(bytes.starts_with(b"<svg"), "{path} is not an svg");
         }
@@ -76,7 +78,7 @@ mod tests {
     #[test]
     fn list_should_name_both_icons() {
         let listed = Assets.list("icons").unwrap();
-        assert_eq!(listed, [SEND_ICON, STOP_ICON, CHEVRON_UP_ICON, SEARCH_ICON]);
+        assert_eq!(listed, [SEND_ICON, STOP_ICON, CHEVRON_UP_ICON, SEARCH_ICON, FOLDER_ICON]);
     }
 
     #[test]

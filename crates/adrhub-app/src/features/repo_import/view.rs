@@ -15,7 +15,10 @@ use gpui::{
     prelude::*, px,
 };
 
-use super::model::{Access, Candidate, ImportModel, LinkState};
+use super::{
+    model::{Access, Candidate, ImportModel, LinkState},
+    scanning,
+};
 use crate::{features::repo_scan::ScanState, theme};
 
 const POPUP_WIDTH: f32 = 480.0;
@@ -45,7 +48,6 @@ pub enum ImportViewEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EmptyState {
-    Looking,
     NoneFound,
     NoneWritable,
     AllImported,
@@ -55,7 +57,6 @@ pub enum EmptyState {
 impl EmptyState {
     pub fn message(&self) -> String {
         match self {
-            Self::Looking => "Looking for Bitbucket repositories…".to_owned(),
             Self::NoneFound => "No Bitbucket repositories found".to_owned(),
             Self::NoneWritable => "No repositories you can push to".to_owned(),
             Self::AllImported => {
@@ -107,11 +108,10 @@ impl RowStatus {
     }
 }
 
-/// Picks what the list area shows when no row can be listed.
+/// Picks what the list area shows when no row can be listed, once everything is checked.
 ///
 /// Args:
 ///     candidates: Every candidate, `Denied` ones included.
-///     checking: Whether the scan or a probe is still running.
 ///     scan_failed: The scan's failure message, if it failed.
 ///     had_imports: Whether the User already has Imported repositories.
 ///
@@ -119,7 +119,6 @@ impl RowStatus {
 ///     `None` when at least one row is listed.
 pub fn empty_state(
     candidates: &[Candidate],
-    checking: bool,
     scan_failed: Option<&str>,
     had_imports: bool,
 ) -> Option<EmptyState> {
@@ -128,9 +127,6 @@ pub fn empty_state(
     }
     if let Some(message) = scan_failed {
         return Some(EmptyState::ScanFailed(message.to_owned()));
-    }
-    if checking {
-        return Some(EmptyState::Looking);
     }
     if !candidates.is_empty() {
         return Some(EmptyState::NoneWritable);
@@ -590,11 +586,15 @@ impl Render for ImportView {
             _ => None,
         };
         let checking = model.is_checking() || model.scan_state().is_none();
+        let progress = scanning::Progress::new(
+            matches!(model.scan_state(), None | Some(ScanState::Running)),
+            candidates,
+        );
         let linking = any_linking(candidates);
         let session_ended = model.session_ended();
         let selected = model.selected_count();
         let visible = visible_candidates(candidates);
-        let empty = empty_state(candidates, checking, scan_failed, self.had_imports);
+        let empty = empty_state(candidates, scan_failed, self.had_imports);
         let rows: Vec<_> = visible
             .iter()
             .map(|candidate| {
@@ -604,7 +604,7 @@ impl Render for ImportView {
             .collect();
         let listed = rows.len();
         let scan_error = scan_failed
-            .filter(|_| empty.is_none())
+            .filter(|_| !checking && empty.is_none())
             .map(|message| message_card(&EmptyState::ScanFailed(message.to_owned())));
         let enabled = button_enabled(selected, linking, session_ended);
         let select_all_model = self.model.clone();
@@ -649,9 +649,9 @@ impl Render for ImportView {
                             .items_center()
                             .gap_2()
                             .child(REPOSITORIES_LABEL)
-                            .child(listed.to_string()),
+                            .when(!checking, |label| label.child(listed.to_string())),
                     )
-                    .when(listed > 0, |header| {
+                    .when(!checking && listed > 0, |header| {
                         header.child(
                             ghost_button("select-all", SELECT_ALL_LABEL, true)
                                 .debug_selector(|| "select-all".to_owned())
@@ -667,6 +667,8 @@ impl Render for ImportView {
             )
             .children(scan_error)
             .child(match &empty {
+                // One screen until every check is done, instead of rows that come and go.
+                _ if checking => scanning::panel(progress).into_any_element(),
                 Some(state) => div().flex_1().child(message_card(state)).into_any_element(),
                 None => div()
                     .id("import-list")
@@ -830,23 +832,19 @@ mod tests {
         let message =
             |state: Option<EmptyState>| state.map(|state| state.message()).unwrap_or_default();
         assert_eq!(
-            message(empty_state(&[], false, None, false)),
+            message(empty_state(&[], None, false)),
             "No Bitbucket repositories found"
         );
         assert_eq!(
-            message(empty_state(&denied, false, None, false)),
+            message(empty_state(&denied, None, false)),
             "No repositories you can push to"
         );
         assert_eq!(
-            message(empty_state(&[], false, None, true)),
+            message(empty_state(&[], None, true)),
             "All your writable Bitbucket repositories are already imported"
         );
         assert_eq!(
-            message(empty_state(&denied, true, None, false)),
-            "Looking for Bitbucket repositories…"
-        );
-        assert_eq!(
-            empty_state(&[], false, Some("disk gone"), false),
+            empty_state(&[], Some("disk gone"), false),
             Some(EmptyState::ScanFailed("disk gone".into()))
         );
     }
@@ -854,8 +852,8 @@ mod tests {
     #[test]
     fn empty_state_should_be_none_when_any_row_is_listed() {
         let rows = [candidate("a", Access::Checking, LinkState::Idle, false)];
-        assert_eq!(empty_state(&rows, true, None, true), None);
-        assert_eq!(empty_state(&rows, false, Some("failed"), false), None);
+        assert_eq!(empty_state(&rows, None, true), None);
+        assert_eq!(empty_state(&rows, Some("failed"), false), None);
     }
 
     #[test]
@@ -1497,6 +1495,40 @@ mod tests {
         assert!(row.right() <= popup.right(), "{row:?} overflows {popup:?}");
         assert!(url.right() <= row.right(), "{url:?} overflows {row:?}");
         assert!(url.size.height < px(30.0), "{url:?} wraps onto more lines");
+    }
+
+    #[gpui::test]
+    fn the_popup_should_show_the_scan_until_every_repository_is_checked(cx: &mut TestAppContext) {
+        let repos: Vec<(&str, String)> = ["a", "b"]
+            .map(|name| (name, format!("git@bitbucket.org:team/{name}.git")))
+            .into();
+        let setup = setup_with_urls(cx, &repos, FakeLinker::default(), false);
+        let model = setup.model.clone();
+        let cx = open(&setup.model, cx);
+        let mut saw_a_row_waiting = false;
+        model.update(cx, |model, cx| model.start(cx));
+        // One task at a time, so every state between the first and the last is drawn.
+        loop {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            let (checking, waiting) = model.read_with(cx, |model, _| {
+                (model.is_checking(), !model.candidates().is_empty())
+            });
+            assert_eq!(cx.debug_bounds("import-scanning").is_some(), checking);
+            assert_eq!(cx.debug_bounds("import-list").is_some(), !checking);
+            assert_eq!(cx.debug_bounds("select-all").is_some(), !checking);
+            assert!(cx.debug_bounds("close-button").is_some());
+            if !checking {
+                break;
+            }
+            saw_a_row_waiting |= waiting;
+            assert!(cx.executor().tick(), "the scan never finished");
+        }
+        assert!(saw_a_row_waiting);
+        assert!(cx.debug_bounds("import-row-a").is_some());
+        assert!(cx.debug_bounds("import-row-b").is_some());
     }
 
     #[gpui::test]
