@@ -43,14 +43,14 @@ If your session expires or the backend rejects your account, you return to the s
 
 ## Connecting to a backend
 
-The backend URL is compiled in from `PROVENANCE_API_URL` (like the client secret, it is read at build time, so changing it means rebuilding). Unset, importing a repository fails with "Backend URL is not configured".
+The backend URL is compiled in from `PROVENANCE_API_URL` (like the client secret, it is read at build time, so changing it means rebuilding). Unset, the app uses a backend on your own Mac, `http://127.0.0.1:8080`.
 
 The app sends your Google ID token with every request, so the URL must use `https://`. Plain `http://` is allowed only for `localhost`, `127.0.0.1` and `[::1]`.
 
 **Backend on your own Mac** (`cargo run --bin provenance-be` in `provenance-be`, port 8080):
 
 ```sh
-PROVENANCE_API_URL=http://127.0.0.1:8080 cargo run
+cargo run
 ```
 
 **Backend on a teammate's Mac, over the office Wi-Fi.** The host serves HTTPS with a certificate from their [mkcert](https://github.com/FiloSottile/mkcert) CA. The app trusts certificates the macOS Keychain trusts, so each person connecting does this once:
@@ -76,7 +76,7 @@ PROVENANCE_API_URL=http://127.0.0.1:8080 cargo run
 | Linker or Metal errors | Install Xcode and open it once to accept the license. |
 | "Google refused the credential" | The stored token was revoked. Sign in again. |
 | Only foxsense.io accounts can sign in | Use your company Google account. |
-| "Backend URL is not configured" | Built without `PROVENANCE_API_URL`. See [Connecting to a backend](#connecting-to-a-backend). |
+| "Backend URL is not configured" | Built with an empty `PROVENANCE_API_URL`. See [Connecting to a backend](#connecting-to-a-backend). |
 | "Backend URL must use https" | `PROVENANCE_API_URL` is `http://` to a host other than localhost. Use the host's `https://` URL. |
 | Import fails with `invalid peer certificate: UnknownIssuer` | The host's `rootCA.pem` isn't trusted in your Keychain. Do step 2 of [Connecting to a backend](#connecting-to-a-backend). |
 
