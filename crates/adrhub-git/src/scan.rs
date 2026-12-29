@@ -46,7 +46,7 @@ impl Default for ScanOptions {
             skip_anywhere: names(["node_modules", "target"]),
             skip_at_root: names(["Library", ".Trash"]),
             skip_hidden_folders: true,
-            keep_only_bitbucket: false, // LOCAL TESTING: was true
+            keep_only_bitbucket: true,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }

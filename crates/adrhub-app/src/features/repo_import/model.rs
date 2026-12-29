@@ -204,8 +204,7 @@ impl ImportModel {
         let Some(remote_url) = repository
             .origin_url
             .as_deref()
-            // LOCAL TESTING: Bitbucket-only filter disabled.
-            .filter(|url| !url.is_empty() || is_bitbucket_remote(url))
+            .filter(|url| is_bitbucket_remote(url))
         else {
             return;
         };
